@@ -512,7 +512,7 @@ pokey_process_audio :: proc(plug: ^sdk.PluginProcessor) {
 timbre_audc_waveform :: proc(t: PokeyTimbre) -> u8 {
 	switch t {
 	case .Pure, .Bass16: return dsp.AUDC_SQUARE | dsp.AUDC_NO_POLY5_DIST
-	case .Gritty, .Buzzy, .Unstable: return dsp.AUDC_NOISE_POLY4 //| dsp.AUDC_NO_POLY5_DIST
+	case .Gritty, .Buzzy, .Unstable: return dsp.AUDC_NOISE_POLY4 | dsp.AUDC_NO_POLY5_DIST
 	}
 	return 0
 }
