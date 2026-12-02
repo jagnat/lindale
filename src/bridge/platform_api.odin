@@ -132,6 +132,7 @@ RendererSize :: struct {
 // Allocated and owned by the static layer, survives hot-reloads.
 HostContext :: struct {
 	params: ^ParamValues,
+	param_descs: []ParamDescriptor, // locked plugin params, survives hot-reloads
 	platform: ^PlatformApi,
 	host_api: ^HostApi,
 	renderer: Renderer,

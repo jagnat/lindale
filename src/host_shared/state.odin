@@ -18,7 +18,7 @@ ParamTable :: struct {
 	plugin_count: int, // framework params follow the plugin's
 }
 
-// Clones descriptor strings so they outlive the hot dll. Logs every invalid id and returns false
+// Clones descriptor strings and labels so they outlive the hot dll. Logs every invalid id and returns false
 param_table_init :: proc(t: ^ParamTable, plugin_descs, framework_descs: []bridge.ParamDescriptor, allocator := context.allocator) -> (ok: bool) {
 	ok = true
 	n := len(plugin_descs) + len(framework_descs)
@@ -32,12 +32,25 @@ param_table_init :: proc(t: ^ParamTable, plugin_descs, framework_descs: []bridge
 		d.id = strings.clone(d.id, allocator)
 		d.name = strings.clone(d.name, allocator)
 		d.short_name = strings.clone(d.short_name, allocator)
+		if len(d.labels) > 0 {
+			cloned := make([]string, len(d.labels), allocator)
+			for lbl, j in d.labels {
+				cloned[j] = strings.clone(lbl, allocator)
+			}
+			d.labels = cloned
+		} else {
+			d.labels = nil
+		}
 		t.descs[i] = d
 
 		if d.id == "" {
 			log.errorf("param %v (%q) has no id", i, d.name)
 			ok = false
 			continue
+		}
+		if d.min > d.max {
+			log.errorf("param %q has min (%v) > max (%v)", d.id, d.min, d.max)
+			ok = false
 		}
 		if !is_framework && strings.has_prefix(d.id, bridge.RESERVED_ID_PREFIX) {
 			log.errorf("param id %q uses the reserved prefix %q", d.id, bridge.RESERVED_ID_PREFIX)
@@ -53,6 +66,22 @@ param_table_init :: proc(t: ^ParamTable, plugin_descs, framework_descs: []bridge
 		t.host_ids[i] = h
 	}
 	return
+}
+
+param_table_destroy :: proc(t: ^ParamTable, allocator := context.allocator) {
+	for d in t.descs {
+		delete(d.id, allocator)
+		delete(d.name, allocator)
+		delete(d.short_name, allocator)
+		for lbl in d.labels {
+			delete(lbl, allocator)
+		}
+		delete(d.labels, allocator)
+	}
+	delete(t.descs, allocator)
+	delete(t.host_ids, allocator)
+	delete(t.index_of)
+	t^ = {}
 }
 
 param_index_by_host_id :: proc(t: ^ParamTable, host_id: u32) -> (int, bool) {
@@ -71,9 +100,18 @@ param_descs_compatible :: proc(old, new: []bridge.ParamDescriptor) -> bool {
 	if len(old) != len(new) do return false
 	for o, i in old {
 		n := new[i]
-		// display names and smoothing can change live
-		n.name, n.short_name, n.smooth_ms = o.name, o.short_name, o.smooth_ms
-		if o != n do return false
+		// display names, labels, and smoothing can change live
+		if o.id != n.id ||
+		   o.min != n.min ||
+		   o.max != n.max ||
+		   o.default_value != n.default_value ||
+		   o.step_count != n.step_count ||
+		   o.unit != n.unit ||
+		   o.curve != n.curve ||
+		   o.skew != n.skew ||
+		   o.flags != n.flags {
+			return false
+		}
 	}
 	return true
 }
@@ -86,6 +124,12 @@ StateStore :: struct {
 
 state_store_init :: proc(s: ^StateStore, allocator := context.allocator) {
 	s.entries = make(map[string][]u8, allocator)
+}
+
+state_store_destroy :: proc(s: ^StateStore) {
+	state_store_clear(s)
+	delete(s.entries)
+	s^ = {}
 }
 
 state_store_set :: proc(s: ^StateStore, key: string, bytes: []u8) -> bool {
@@ -406,4 +450,31 @@ test_state_unknown_and_missing :: proc(t: ^testing.T) {
 	testing.expect_value(t, out.values[0], -12)
 	testing.expect_value(t, out.values[1], 50)
 	testing.expect_value(t, out.values[2], 0)
+}
+
+@test
+test_param_descs_compatible_allows_label_and_name_edits :: proc(t: ^testing.T) {
+	old_labels := [?]string{"A", "B"}
+	new_labels := [?]string{"Alpha", "Beta"}
+	old := []bridge.ParamDescriptor{{
+		id = "mode", name = "Mode", short_name = "M",
+		min = 0, max = 1, default_value = 0, step_count = 1,
+		unit = .None, flags = {.List}, smooth_ms = -1, labels = old_labels[:],
+	}}
+	new_ok := []bridge.ParamDescriptor{{
+		id = "mode", name = "Mode Renamed", short_name = "Md",
+		min = 0, max = 1, default_value = 0, step_count = 1,
+		unit = .None, flags = {.List}, smooth_ms = 5, labels = new_labels[:],
+	}}
+	new_bad_curve := [1]bridge.ParamDescriptor{new_ok[0]}
+	new_bad_curve[0].curve = .Skew
+	testing.expect(t, param_descs_compatible(old, new_ok))
+	testing.expect(t, !param_descs_compatible(old, new_bad_curve[:]))
+
+	// Verify param_table_init + param_table_destroy clones and frees labels without leaking
+	table: ParamTable
+	testing.expect(t, param_table_init(&table, old, nil))
+	testing.expect_value(t, len(table.descs[0].labels), 2)
+	testing.expect_value(t, table.descs[0].labels[1], "B")
+	param_table_destroy(&table)
 }
