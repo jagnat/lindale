@@ -24,6 +24,7 @@ font_init :: proc(ctx: ^FontState, ttf: []u8, alloc: runtime.Allocator) {
 	context.allocator = alloc
 	fs.Init(&ctx.font_context, FONT_ATLAS_SIZE, FONT_ATLAS_SIZE, .TOPLEFT)
 	fs.AddFontMem(&ctx.font_context, "Noto Sans", ttf, false)
+	font_invalidate_texture(ctx)
 }
 
 font_get_text_quads :: proc(ctx: ^FontState, text: string, x, y: f32, size: f32, rects: []DrawInstance) -> int {

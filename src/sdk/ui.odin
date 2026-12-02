@@ -158,9 +158,37 @@ THEME_JQ : UITheme : {
 	chevron_size = 8,
 }
 
-// Persists across frames; call any time, e.g. once in view_attached
+// Persists across frames; call in setup_controller so theme edits survive hot-reload
 ui_set_theme :: proc(ctx: ^UIContext, theme: UITheme) {
 	ctx.theme = theme
+}
+
+ui_push_theme :: proc(ctx: ^UIContext, theme: UITheme) {
+	assert(ctx.theme_depth < UI_MAX_DEPTH)
+	ctx.theme_stack[ctx.theme_depth] = ctx.theme
+	ctx.theme_ptr_stack[ctx.theme_depth] = ctx.active_theme
+	ctx.theme_depth += 1
+	ctx.theme = theme
+	alloc := ctx.plugin.host.frame_allocator if (ctx.plugin != nil && ctx.plugin.host != nil) else context.temp_allocator
+	copy_ptr := new(UITheme, alloc)
+	copy_ptr^ = theme
+	ctx.active_theme = copy_ptr
+}
+
+ui_pop_theme :: proc(ctx: ^UIContext) {
+	assert(ctx.theme_depth > 0)
+	ctx.theme_depth -= 1
+	ctx.theme = ctx.theme_stack[ctx.theme_depth]
+	ctx.active_theme = ctx.theme_ptr_stack[ctx.theme_depth]
+}
+
+@(deferred_in = _ui_theme_scope_end)
+ui_theme_scope :: proc(ctx: ^UIContext, theme: UITheme) -> bool {
+	ui_push_theme(ctx, theme)
+	return true
+}
+_ui_theme_scope_end :: proc(ctx: ^UIContext, theme: UITheme) {
+	ui_pop_theme(ctx)
 }
 
 // zero values are the defaults
@@ -351,6 +379,7 @@ Component :: struct {
 
 	// out of flow, drawn on top, clamped to root
 	floating: bool,
+	in_floating: bool, // cached during layout for O(1) draw-order checks
 	float: FloatPlacement,
 	blocks_input: bool, // swallows hover for anything underneath
 
@@ -361,7 +390,9 @@ Component :: struct {
 
 	parent: ^Component,
 	first_child: ^Component,
+	last_child: ^Component,
 	next_sibling: ^Component,
+	theme: ^UITheme, // nil = use ctx.theme
 
 	data: ComponentData,
 }
@@ -370,9 +401,15 @@ ComponentIterator :: struct {
 	current: ^Component,
 }
 
-UI_MAX_COMPONENTS :: 512
+UI_CHUNK_SIZE :: 64
 UI_MAX_DEPTH :: 128
 UI_MAX_ANIMS :: 128
+
+UIComponentChunk :: struct {
+	next: ^UIComponentChunk,
+	count: int,
+	pool: [UI_CHUNK_SIZE]Component,
+}
 
 UIAnimState :: struct {
 	id: u32,
@@ -381,8 +418,9 @@ UIAnimState :: struct {
 }
 
 UIContext :: struct {
-	// 'Arena'
-	component_pool: [UI_MAX_COMPONENTS]Component,
+	// First chunk inline so small UIs and unit tests do zero allocations; overflows spill to frame_allocator
+	first_chunk: UIComponentChunk,
+	current_chunk: ^UIComponentChunk,
 	component_count: int,
 
 	root: ^Component,
@@ -403,12 +441,17 @@ UIContext :: struct {
 	drag_anchor_norm: f32,
 	mouse: MouseState,
 	theme: UITheme,
+	active_theme: ^UITheme,
+	theme_stack: [UI_MAX_DEPTH]UITheme,
+	theme_ptr_stack: [UI_MAX_DEPTH]^UITheme,
+	theme_depth: int,
 
 	// One popup open at a time. Component construction reads this a frame behind
-	// the interact pass that writes it
+	// the interact pass that writes it; needs_redraw triggers an immediate follow-up pass
 	open_popup_id: u32,
 	open_popup_frame: u32, // suppresses close-on-click-outside on the frame a popup opened
 	popup_blocks_mouse: bool,
+	needs_redraw: bool,
 
 	// Id scoping
 	id_seed_stack: [UI_MAX_DEPTH]u32,
@@ -576,13 +619,18 @@ ui_spacer_on_main_axis :: proc(ctx: ^UIContext, sizing: AxisSizing) {
 }
 
 // grows on both axes by default
-ui_canvas :: proc(ctx: ^UIContext, draw_proc: proc(ctx: ^UIContext, this: ^Component, data: rawptr), data: rawptr) {
+ui_canvas :: proc(ctx: ^UIContext, draw_proc: proc(ctx: ^UIContext, this: ^Component, data: rawptr), data: rawptr, loc := #caller_location) {
 	comp := ui_open_component(ctx)
 	comp.type = .Canvas
+	comp.id = ui_make_id(ctx, "canvas", loc)
 	comp.data = CanvasData{draw_proc, data}
 	comp.layout.w = ui_grow()
 	comp.layout.h = ui_grow()
 	ui_close_component(ctx)
+}
+
+ui_is_hovered :: proc(ctx: ^UIContext, comp: ^Component) -> bool {
+	return comp != nil && comp.id != 0 && ctx.hovered_id == comp.id
 }
 
 ui_label :: proc(ctx: ^UIContext, text: string, size: f32 = 0, text_align: AlignX = .Left) {
@@ -636,23 +684,31 @@ ui_open_composite :: proc(ctx: ^UIContext, layout: Layout) {
 	comp.data = PanelData{}
 }
 
-ui_slider_param_labeled :: proc(ctx: ^UIContext, param: $P, enum_to_string: proc(val: f64) -> string = nil, loc := #caller_location) where intrinsics.type_is_enum(P) {
+@(private="file")
+ui_param_desc :: proc(ctx: ^UIContext, idx: ParamIndex) -> b.ParamDescriptor {
+	if ctx.plugin != nil && ctx.plugin.host != nil && len(ctx.plugin.host.param_descs) > 0 {
+		return ctx.plugin.host.param_descs[idx]
+	}
+	return plugin_api().get_plugin_descriptor().params[idx]
+}
+
+ui_slider_param_labeled :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
 	param_idx := ParamIndex(param)
-	desc := plugin_api().get_plugin_descriptor().params[param_idx]
+	desc := ui_param_desc(ctx, param_idx)
 	ui_open_composite(ctx, {dir = .Vertical, h = ui_grow(), gap = 5, align_x = .Center})
-	ui_param_value_label(ctx, param_idx, enum_to_string)
+	ui_param_value_label(ctx, param_idx)
 	ui_slider(ctx, desc.name, ParamBinding{param_idx}, loc = loc)
 	ui_label(ctx, desc.name)
 	ui_close_component(ctx)
 }
 
-ui_slider_h_param_labeled :: proc(ctx: ^UIContext, param: $P, enum_to_string: proc(val: f64) -> string = nil, loc := #caller_location) where intrinsics.type_is_enum(P) {
+ui_slider_h_param_labeled :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
 	param_idx := ParamIndex(param)
-	desc := plugin_api().get_plugin_descriptor().params[param_idx]
+	desc := ui_param_desc(ctx, param_idx)
 	ui_open_composite(ctx, {w = ui_grow(), gap = 5, align_y = .Center})
 	ui_label(ctx, desc.name)
 	ui_slider(ctx, desc.name, ParamBinding{param_idx}, orientation = .Horizontal, loc = loc)
-	ui_param_value_label(ctx, param_idx, enum_to_string, text_align = .Right)
+	ui_param_value_label(ctx, param_idx, text_align = .Right)
 	ui_close_component(ctx)
 }
 
@@ -708,16 +764,20 @@ ui_drop_down :: proc(ctx: ^UIContext, label: string, choices: []string, binding:
 	ui_close_component(ctx)
 }
 
-// Choices come from the param's step_count, formatted through enum_to_string
-ui_drop_down_param :: proc(ctx: ^UIContext, param: $P, enum_to_string: proc(val: f64) -> string = nil, loc := #caller_location) where intrinsics.type_is_enum(P) {
+// Choices come from desc.labels or the param's step_count
+ui_drop_down_param :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
 	param_idx := ParamIndex(param)
-	desc := plugin_api().get_plugin_descriptor().params[param_idx]
+	desc := ui_param_desc(ctx, param_idx)
+	if len(desc.labels) > 0 {
+		ui_drop_down(ctx, desc.name, desc.labels, ParamBinding{param_idx}, loc = loc)
+		return
+	}
 	count := int(desc.step_count) + 1
 	choices := make([]string, count, allocator = ctx.plugin.host.frame_allocator)
 	for i in 0 ..< count {
 		buf := make([]byte, 40, allocator = ctx.plugin.host.frame_allocator)
 		norm := f64(i) / f64(desc.step_count) if desc.step_count > 0 else 0
-		choices[i] = b.param_format_value_with_unit(b.normalized_to_param(norm, desc), desc, buf, enum_to_string)
+		choices[i] = b.param_format_value_with_unit(b.normalized_to_param(norm, desc), desc, buf)
 	}
 	ui_drop_down(ctx, desc.name, choices, ParamBinding{param_idx}, loc = loc)
 }
@@ -735,7 +795,7 @@ ui_toggle :: proc(ctx: ^UIContext, label: string, binding: ToggleBinding, loc :=
 
 ui_toggle_param_labeled :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
 	param_idx := ParamIndex(param)
-	desc := plugin_api().get_plugin_descriptor().params[param_idx]
+	desc := ui_param_desc(ctx, param_idx)
 	ui_open_composite(ctx, {gap = 6})
 	ui_toggle(ctx, desc.name, ParamBinding{param_idx}, loc = loc)
 	ui_label(ctx, desc.name)
@@ -753,49 +813,43 @@ ui_knob :: proc(ctx: ^UIContext, label: string, binding: ValueBinding, loc := #c
 	ui_close_component(ctx)
 }
 
-ui_knob_param_labeled :: proc(ctx: ^UIContext, param: $P, enum_to_string: proc(val: f64) -> string = nil, loc := #caller_location) where intrinsics.type_is_enum(P) {
+ui_knob_param_labeled :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
 	param_idx := ParamIndex(param)
-	desc := plugin_api().get_plugin_descriptor().params[param_idx]
+	desc := ui_param_desc(ctx, param_idx)
 	ui_open_composite(ctx, {dir = .Vertical, gap = 4, align_x = .Center})
 	ui_label(ctx, desc.name)
 	ui_knob(ctx, desc.name, ParamBinding{param_idx}, loc = loc)
-	ui_param_value_label(ctx, param_idx, enum_to_string)
+	ui_param_value_label(ctx, param_idx)
 	ui_close_component(ctx)
 }
 
 // Returns the width of the widest possible formatted value string for a parameter.
 // Used to pre-size value labels so they don't change width as the value changes.
-// TODO: take a typed enum param like the other param widgets
-ui_slider_param_max_value_width :: proc(ctx: ^UIContext, param_idx: ParamIndex, enum_to_string: proc(val: f64) -> string = nil) -> f32 {
-	desc := plugin_api().get_plugin_descriptor().params[param_idx]
+ui_slider_param_max_value_width :: proc(ctx: ^UIContext, param_idx: ParamIndex) -> f32 {
+	desc := ui_param_desc(ctx, param_idx)
 	buf := make([]byte, 40, allocator = ctx.plugin.host.frame_allocator)
 	max_width: f32 = 0
 
-	if .List in desc.flags && enum_to_string != nil {
-		for i in 0..=desc.step_count {
-			norm := f64(i) / f64(desc.step_count) if desc.step_count > 0 else 0
-			val := b.normalized_to_param(norm, desc)
-			str := b.param_format_value_with_unit(val, desc, buf, enum_to_string)
-			w := draw_measure_text(ctx.plugin.draw, str, ctx.theme.font_size).x
+	if len(desc.labels) > 0 {
+		for label in desc.labels {
+			w := draw_measure_text(ctx.plugin.draw, label, ctx.theme.font_size).x
 			max_width = math.max(max_width, w)
 		}
 	} else {
-		str := b.param_format_value_with_unit(desc.min, desc, buf, nil)
+		str := b.param_format_value_with_unit(desc.min, desc, buf)
 		max_width = math.max(max_width, draw_measure_text(ctx.plugin.draw, str, ctx.theme.font_size).x)
-		str = b.param_format_value_with_unit(desc.max, desc, buf, nil)
+		str = b.param_format_value_with_unit(desc.max, desc, buf)
 		max_width = math.max(max_width, draw_measure_text(ctx.plugin.draw, str, ctx.theme.font_size).x)
 	}
 	return max_width
 }
 
 @(private="file")
-ui_param_value_label :: proc(ctx: ^UIContext, param_idx: ParamIndex,
-                             enum_to_string: proc(val: f64) -> string = nil,
-                             text_align: AlignX = .Center) {
-	desc := plugin_api().get_plugin_descriptor().params[param_idx]
-	max_w := ui_slider_param_max_value_width(ctx, param_idx, enum_to_string)
+ui_param_value_label :: proc(ctx: ^UIContext, param_idx: ParamIndex, text_align: AlignX = .Center) {
+	desc := ui_param_desc(ctx, param_idx)
+	max_w := ui_slider_param_max_value_width(ctx, param_idx)
 	buf := make([]byte, 40, allocator = ctx.plugin.host.frame_allocator)
-	str := b.param_format_value_with_unit(ctx.plugin.host.params.values[param_idx], desc, buf, enum_to_string)
+	str := b.param_format_value_with_unit(ctx.plugin.host.params.values[param_idx], desc, buf)
 	// widest value so layout doesn't shift
 	w := math.max(max_w, draw_measure_text(ctx.plugin.draw, str, ctx.theme.font_size).x)
 	ui_next_w(ctx, ui_fixed(w))
@@ -806,14 +860,14 @@ ui_param_value_label :: proc(ctx: ^UIContext, param_idx: ParamIndex,
 ui_param_get_normalized :: proc(ctx: ^UIContext, idx: ParamIndex) -> f32 {
 	inst := ctx.plugin.host
 	if inst == nil || inst.params == nil do return 0
-	return f32(b.param_to_normalized(inst.params.values[idx], plugin_api().get_plugin_descriptor().params[idx]))
+	return f32(b.param_to_normalized(inst.params.values[idx], ui_param_desc(ctx, idx)))
 }
 
 @(private="file")
 ui_param_set_normalized :: proc(ctx: ^UIContext, idx: ParamIndex, norm: f32) {
 	inst := ctx.plugin.host
 	if inst != nil && inst.params != nil {
-		inst.params.values[idx] = b.normalized_to_param(f64(norm), plugin_api().get_plugin_descriptor().params[idx])
+		inst.params.values[idx] = b.normalized_to_param(f64(norm), ui_param_desc(ctx, idx))
 	}
 	if inst != nil && inst.host_api != nil && inst.host_api.param_edit_change != nil {
 		inst.host_api.param_edit_change(inst.host_api.ctx, i32(idx), f64(norm))
@@ -857,7 +911,7 @@ binding_set_norm :: proc(ctx: ^UIContext, binding: ValueBinding, norm: f32) {
 @(private="file")
 binding_index_to_norm :: proc(ctx: ^UIContext, binding: ValueBinding, index: int, count: int) -> f32 {
 	if pb, ok := binding.(ParamBinding); ok {
-		desc := plugin_api().get_plugin_descriptor().params[pb.param_idx]
+		desc := ui_param_desc(ctx, pb.param_idx)
 		if desc.step_count > 0 do return f32(index) / f32(desc.step_count)
 		return 0
 	}
@@ -869,7 +923,7 @@ binding_index_to_norm :: proc(ctx: ^UIContext, binding: ValueBinding, index: int
 binding_norm_to_index :: proc(ctx: ^UIContext, binding: ValueBinding, count: int) -> int {
 	norm := binding_get_norm(ctx, binding)
 	if pb, ok := binding.(ParamBinding); ok {
-		desc := plugin_api().get_plugin_descriptor().params[pb.param_idx]
+		desc := ui_param_desc(ctx, pb.param_idx)
 		if desc.step_count > 0 do return clamp(int(math.round(norm * f32(desc.step_count))), 0, count - 1)
 		return 0
 	}
@@ -892,8 +946,8 @@ binding_reset_to_default :: proc(ctx: ^UIContext, binding: ValueBinding) {
 	if pb, ok := binding.(ParamBinding); ok {
 		idx := pb.param_idx
 		ui_param_begin_edit(ctx, idx)
-		params := plugin_api().get_plugin_descriptor().params
-		default_normalized := f32(b.param_to_normalized(params[idx].default_value, params[idx]))
+		desc := ui_param_desc(ctx, idx)
+		default_normalized := f32(b.param_to_normalized(desc.default_value, desc))
 		ui_param_set_normalized(ctx, pb.param_idx, default_normalized)
 		ui_param_end_edit(ctx, idx)
 	}
@@ -901,8 +955,21 @@ binding_reset_to_default :: proc(ctx: ^UIContext, binding: ValueBinding) {
 
 @(private="file")
 ui_alloc_component :: proc(ctx: ^UIContext) -> ^Component {
-	assert(ctx.component_count + 1 <= UI_MAX_COMPONENTS)
-	comp := &ctx.component_pool[ctx.component_count]
+	if ctx.current_chunk == nil {
+		ctx.current_chunk = &ctx.first_chunk
+		ctx.first_chunk.count = 0
+		ctx.first_chunk.next = nil
+	}
+	chunk := ctx.current_chunk
+	if chunk.count >= UI_CHUNK_SIZE {
+		alloc := ctx.plugin.host.frame_allocator if (ctx.plugin != nil && ctx.plugin.host != nil) else context.temp_allocator
+		next := new(UIComponentChunk, alloc)
+		chunk.next = next
+		ctx.current_chunk = next
+		chunk = next
+	}
+	comp := &chunk.pool[chunk.count]
+	chunk.count += 1
 	ctx.component_count += 1
 	comp^ = {}
 	return comp
@@ -911,12 +978,10 @@ ui_alloc_component :: proc(ctx: ^UIContext) -> ^Component {
 ui_add_child_component :: proc(parent, child: ^Component) {
 	if parent.first_child == nil {
 		parent.first_child = child
+		parent.last_child = child
 	} else {
-		last_sib := parent.first_child
-		for last_sib.next_sibling != nil {
-			last_sib = last_sib.next_sibling
-		}
-		last_sib.next_sibling = child
+		parent.last_child.next_sibling = child
+		parent.last_child = child
 	}
 	child.parent = parent
 }
@@ -924,6 +989,7 @@ ui_add_child_component :: proc(parent, child: ^Component) {
 ui_open_component :: proc(ctx: ^UIContext) -> ^Component {
 	assert(ctx.override_count < UI_MAX_DEPTH)
 	comp := ui_alloc_component(ctx)
+	comp.theme = ctx.active_theme
 	parent := ctx.current_component
 	ui_add_child_component(parent, comp)
 	ctx.current_component = comp
@@ -957,9 +1023,14 @@ ui_frame_begin :: proc(ctx: ^UIContext) {
 	ctx.plugin.mouse.double_clicked = {}
 	ctx.plugin.mouse.scroll_delta = {}
 	ctx.hovered_id = 0
+	ctx.first_chunk.count = 0
+	ctx.first_chunk.next = nil
+	ctx.current_chunk = &ctx.first_chunk
 	ctx.component_count = 0
 	ctx.id_seed_count = 0
 	ctx.override_count = 0
+	ctx.theme_depth = 0
+	ctx.active_theme = nil
 	ctx.next = {}
 	ctx.next_pending = false
 	ctx.frame_counter += 1
@@ -1012,10 +1083,18 @@ ui_hover_components :: proc(ctx: ^UIContext) {
 	}
 }
 
+@(private="file")
+comp_theme :: proc(ctx: ^UIContext, c: ^Component) -> ^UITheme {
+	return c.theme if c.theme != nil else &ctx.theme
+}
+
 ui_interact_components :: proc(ctx: ^UIContext) {
+	prev_open_popup := ctx.open_popup_id
+	prev_clicked := ctx.last_clicked_id
 	it := ui_iterate_draw_order(ctx)
 	for c in ui_next_draw_order(&it) {
 		if c == ctx.root do continue
+		theme := comp_theme(ctx, c)
 		switch c.type {
 			case .Panel, .Label: break
 			case .Canvas: break // TODO: Canvas interact callback?
@@ -1032,18 +1111,22 @@ ui_interact_components :: proc(ctx: ^UIContext) {
 			case .Slider: {
 				d := c.data.(SliderData) or_continue
 				if c.id == ctx.active_id {
-					thumb_r := ctx.theme.slider_width / 2
-					norm: f32
+					thumb_r := theme.slider_width / 2
 					if d.orientation == .Vertical {
-						track_range := c.calc_bounds.h - ctx.theme.slider_width
-						mouse_p := clamp(ctx.mouse.pos.y, c.calc_bounds.y + thumb_r, c.calc_bounds.y + c.calc_bounds.h - thumb_r)
-						norm = clamp(1.0 - (mouse_p - c.calc_bounds.y - thumb_r) / track_range, 0, 1)
+						track_range := c.calc_bounds.h - theme.slider_width
+						if track_range > 0 {
+							mouse_p := clamp(ctx.mouse.pos.y, c.calc_bounds.y + thumb_r, c.calc_bounds.y + c.calc_bounds.h - thumb_r)
+							norm := clamp(1.0 - (mouse_p - c.calc_bounds.y - thumb_r) / track_range, 0, 1)
+							binding_set_norm(ctx, d.binding, norm)
+						}
 					} else {
-						track_range := c.calc_bounds.w - ctx.theme.slider_width
-						mouse_p := clamp(ctx.mouse.pos.x, c.calc_bounds.x + thumb_r, c.calc_bounds.x + c.calc_bounds.w - thumb_r)
-						norm = clamp((mouse_p - c.calc_bounds.x - thumb_r) / track_range, 0, 1)
+						track_range := c.calc_bounds.w - theme.slider_width
+						if track_range > 0 {
+							mouse_p := clamp(ctx.mouse.pos.x, c.calc_bounds.x + thumb_r, c.calc_bounds.x + c.calc_bounds.w - thumb_r)
+							norm := clamp((mouse_p - c.calc_bounds.x - thumb_r) / track_range, 0, 1)
+							binding_set_norm(ctx, d.binding, norm)
+						}
 					}
-					binding_set_norm(ctx, d.binding, norm)
 					if .Left not_in ctx.mouse.down {
 						binding_end_edit(ctx, d.binding)
 						ctx.active_id = 0
@@ -1059,7 +1142,7 @@ ui_interact_components :: proc(ctx: ^UIContext) {
 			case .Knob: {
 				d := c.data.(KnobData) or_continue
 				if c.id == ctx.active_id {
-					norm := clamp(ctx.drag_anchor_norm + (ctx.drag_anchor_mouse_y - ctx.mouse.pos.y) / ctx.theme.knob_drag_pixels, 0, 1)
+					norm := clamp(ctx.drag_anchor_norm + (ctx.drag_anchor_mouse_y - ctx.mouse.pos.y) / theme.knob_drag_pixels, 0, 1)
 					binding_set_norm(ctx, d.binding, norm)
 					if .Left not_in ctx.mouse.down {
 						binding_end_edit(ctx, d.binding)
@@ -1123,6 +1206,10 @@ ui_interact_components :: proc(ctx: ^UIContext) {
 	if ctx.open_popup_id != 0 && .Left in ctx.mouse.pressed &&
 	   !ctx.popup_blocks_mouse && ctx.open_popup_frame != ctx.frame_counter {
 		ctx.open_popup_id = 0
+	}
+
+	if ctx.open_popup_id != prev_open_popup || ctx.last_clicked_id != prev_clicked {
+		ctx.needs_redraw = true
 	}
 }
 
@@ -1308,6 +1395,7 @@ ui_position_components :: proc(ctx: ^UIContext) {
 	for c in ui_next_pre_order(&it) {
 		if c == ctx.root do continue
 		parent := c.parent
+		c.in_floating = c.floating || parent.in_floating
 		pb := parent.calc_bounds
 		pad := parent.layout.padding
 		content_w := pb.w - pad.left - pad.right
@@ -1385,15 +1473,16 @@ ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 
 	for c in ui_next_draw_order(&it) {
 		if c == ctx.root do continue // Skip root node
+		theme := comp_theme(ctx, c)
 		switch c.type {
 			case .Panel: {
 				d := c.data.(PanelData) or_continue
 				if !d.background && !d.popup do continue
 				draw_rect(ctx.plugin.draw, c.calc_bounds, {
-					fill = ctx.theme.popup_bg_color if d.popup else ctx.theme.panel_bg_color,
-					border = ctx.theme.popup_border_color if d.popup else ctx.theme.panel_border_color,
-					border_width = ctx.theme.border_width if d.popup else ctx.theme.panel_border_width,
-				}, ctx.theme.corner_radius)
+					fill = theme.popup_bg_color if d.popup else theme.panel_bg_color,
+					border = theme.popup_border_color if d.popup else theme.panel_border_color,
+					border_width = theme.border_width if d.popup else theme.panel_border_width,
+				}, theme.corner_radius)
 			}
 			case .Label: {
 				d := c.data.(LabelData) or_continue
@@ -1404,101 +1493,101 @@ ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 				case .Center: text_x = c.calc_bounds.x + (c.calc_bounds.w - text_size.x) * 0.5
 				case .Right:  text_x = c.calc_bounds.x + c.calc_bounds.w - text_size.x
 				}
-				draw_text(ctx.plugin.draw, d.text, {text_x, c.calc_bounds.y}, ctx.theme.text_color, d.size)
+				draw_text(ctx.plugin.draw, d.text, {text_x, c.calc_bounds.y}, theme.text_color, d.size)
 			}
 			case .Button: {
 				d := c.data.(ButtonData) or_continue
 				hover_t := ui_animate(ctx, c.id, f32(1) if c.id == ctx.hovered_id else f32(0))
-				bg_color := color_u8_lerp(ctx.theme.button_color, ctx.theme.button_hover_color, hover_t)
-				if c.id == ctx.active_id do bg_color = ctx.theme.button_active_color
+				bg_color := color_u8_lerp(theme.button_color, theme.button_hover_color, hover_t)
+				if c.id == ctx.active_id do bg_color = theme.button_active_color
 				draw_rect(ctx.plugin.draw, c.calc_bounds, {
 					fill = bg_color,
-					border = ctx.theme.border_color,
-					border_width = ctx.theme.border_width,
-				}, ctx.theme.corner_radius)
-				text_size := draw_measure_text(ctx.plugin.draw, d.label, ctx.theme.font_size)
+					border = theme.border_color,
+					border_width = theme.border_width,
+				}, theme.corner_radius)
+				text_size := draw_measure_text(ctx.plugin.draw, d.label, theme.font_size)
 				draw_text(ctx.plugin.draw, d.label, {
 					c.calc_bounds.x + (c.calc_bounds.w - text_size.x) * 0.5,
 					c.calc_bounds.y + (c.calc_bounds.h - text_size.y) * 0.5,
-				}, ctx.theme.text_color, ctx.theme.font_size)
+				}, theme.text_color, theme.font_size)
 			}
 			case .Slider: {
 				bounds := c.calc_bounds
 				d := c.data.(SliderData) or_continue
-				thumb_r := ctx.theme.slider_width / 2
+				thumb_r := theme.slider_width / 2
 
 				norm := binding_get_norm(ctx, d.binding)
 
 				hover_t := ui_animate(ctx, c.id, f32(1) if c.id == ctx.hovered_id else f32(0))
-				thumb_color := color_u8_lerp(ctx.theme.slider_color, ctx.theme.slider_hover_color, hover_t)
-				if c.id == ctx.active_id do thumb_color = ctx.theme.slider_active_color
+				thumb_color := color_u8_lerp(theme.slider_color, theme.slider_hover_color, hover_t)
+				if c.id == ctx.active_id do thumb_color = theme.slider_active_color
 
 				if d.orientation == .Vertical {
-					track_range := bounds.h - ctx.theme.slider_width
+					track_range := bounds.h - theme.slider_width
 					slider_y := norm * track_range
 
 					// Rail background
 					draw_rect(ctx.plugin.draw, {
-						bounds.x + (bounds.w / 2) - (ctx.theme.slider_rail_width / 2),
+						bounds.x + (bounds.w / 2) - (theme.slider_rail_width / 2),
 						bounds.y + thumb_r,
-						ctx.theme.slider_rail_width,
+						theme.slider_rail_width,
 						track_range,
 					}, {
-						fill = ctx.theme.slider_track_color,
-						border = ctx.theme.border_color,
-						border_width = ctx.theme.slider_rail_border_width,
-					}, ctx.theme.slider_rail_width / 2)
+						fill = theme.slider_track_color,
+						border = theme.border_color,
+						border_width = theme.slider_rail_border_width,
+					}, theme.slider_rail_width / 2)
 					// Filled portion
 					draw_rect(ctx.plugin.draw, {
-						bounds.x + (bounds.w / 2) - (ctx.theme.slider_rail_width / 2),
+						bounds.x + (bounds.w / 2) - (theme.slider_rail_width / 2),
 						bounds.y + thumb_r + (track_range - slider_y),
-						ctx.theme.slider_rail_width,
+						theme.slider_rail_width,
 						slider_y,
-					}, {fill = ctx.theme.slider_color}, ctx.theme.slider_rail_width / 2)
+					}, {fill = theme.slider_color}, theme.slider_rail_width / 2)
 					// Thumb circle
 					draw_rect(ctx.plugin.draw, {
-						bounds.x + (bounds.w / 2) - (ctx.theme.slider_width / 2),
+						bounds.x + (bounds.w / 2) - (theme.slider_width / 2),
 						bounds.y + (track_range - slider_y),
-						ctx.theme.slider_width,
-						ctx.theme.slider_width,
+						theme.slider_width,
+						theme.slider_width,
 					}, {
 						fill = thumb_color,
-						border = ctx.theme.slider_active_color,
-						border_width = ctx.theme.slider_thumb_border_width,
-					}, ctx.theme.slider_width / 2)
+						border = theme.slider_active_color,
+						border_width = theme.slider_thumb_border_width,
+					}, theme.slider_width / 2)
 				} else {
-					track_range := bounds.w - ctx.theme.slider_width
+					track_range := bounds.w - theme.slider_width
 					slider_x := norm * track_range
 
 					// Rail background
 					draw_rect(ctx.plugin.draw, {
 						bounds.x + thumb_r,
-						bounds.y + (bounds.h / 2) - (ctx.theme.slider_rail_width / 2),
+						bounds.y + (bounds.h / 2) - (theme.slider_rail_width / 2),
 						track_range,
-						ctx.theme.slider_rail_width,
+						theme.slider_rail_width,
 					}, {
-						fill = ctx.theme.slider_track_color,
-						border = ctx.theme.border_color,
-						border_width = ctx.theme.slider_rail_border_width,
-					}, ctx.theme.slider_rail_width / 2)
+						fill = theme.slider_track_color,
+						border = theme.border_color,
+						border_width = theme.slider_rail_border_width,
+					}, theme.slider_rail_width / 2)
 					// Filled portion
 					draw_rect(ctx.plugin.draw, {
 						bounds.x + thumb_r,
-						bounds.y + (bounds.h / 2) - (ctx.theme.slider_rail_width / 2),
+						bounds.y + (bounds.h / 2) - (theme.slider_rail_width / 2),
 						slider_x,
-						ctx.theme.slider_rail_width,
-					}, {fill = ctx.theme.slider_color}, ctx.theme.slider_rail_width / 2)
+						theme.slider_rail_width,
+					}, {fill = theme.slider_color}, theme.slider_rail_width / 2)
 					// Thumb circle
 					draw_rect(ctx.plugin.draw, {
 						bounds.x + slider_x,
-						bounds.y + (bounds.h / 2) - (ctx.theme.slider_width / 2),
-						ctx.theme.slider_width,
-						ctx.theme.slider_width,
+						bounds.y + (bounds.h / 2) - (theme.slider_width / 2),
+						theme.slider_width,
+						theme.slider_width,
 					}, {
 						fill = thumb_color,
-						border = ctx.theme.slider_active_color,
-						border_width = ctx.theme.slider_thumb_border_width,
-					}, ctx.theme.slider_width / 2)
+						border = theme.slider_active_color,
+						border_width = theme.slider_thumb_border_width,
+					}, theme.slider_width / 2)
 				}
 			}
 			case .Toggle: {
@@ -1514,16 +1603,16 @@ ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 				}
 
 				t := ui_animate(ctx, c.id, f32(1) if on else f32(0), 18)
-				bg_color := color_u8_lerp(ctx.theme.toggle_off_color, ctx.theme.toggle_on_color, t)
+				bg_color := color_u8_lerp(theme.toggle_off_color, theme.toggle_on_color, t)
 				pill_rad := bounds.h / 2
 				// Pill background
 				draw_rect(ctx.plugin.draw, bounds, {fill = bg_color}, pill_rad)
 				// Thumb circle
-				margin := ctx.theme.toggle_thumb_margin
+				margin := theme.toggle_thumb_margin
 				thumb_r := pill_rad - margin
 				thumb_x := bounds.x + margin + thumb_r + (bounds.w - bounds.h) * t
 				thumb_y := bounds.y + pill_rad
-				draw_circle(ctx.plugin.draw, {thumb_x, thumb_y}, thumb_r, {fill = ctx.theme.toggle_thumb_color})
+				draw_circle(ctx.plugin.draw, {thumb_x, thumb_y}, thumb_r, {fill = theme.toggle_thumb_color})
 			}
 			case .Knob: {
 				bounds := c.calc_bounds
@@ -1532,86 +1621,86 @@ ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 				norm := binding_get_norm(ctx, d.binding)
 
 				hover_t := ui_animate(ctx, c.id, f32(1) if c.id == ctx.hovered_id else f32(0))
-				arc_color := color_u8_lerp(ctx.theme.slider_color, ctx.theme.slider_hover_color, hover_t)
-				if c.id == ctx.active_id do arc_color = ctx.theme.slider_active_color
+				arc_color := color_u8_lerp(theme.slider_color, theme.slider_hover_color, hover_t)
+				if c.id == ctx.active_id do arc_color = theme.slider_active_color
 
 				center := Vec2f{bounds.x + bounds.w * 0.5, bounds.y + bounds.h * 0.5}
-				radius := math.min(bounds.w, bounds.h) * 0.5 - ctx.theme.knob_arc_thickness
+				radius := math.min(bounds.w, bounds.h) * 0.5 - theme.knob_arc_thickness
 
 				// Track arc (full sweep)
 				draw_arc(ctx.plugin.draw, center, radius,
-					ctx.theme.knob_start_angle, ctx.theme.knob_start_angle + ctx.theme.knob_sweep_angle,
-					ctx.theme.knob_track_thickness, {fill = ctx.theme.slider_track_color})
+					theme.knob_start_angle, theme.knob_start_angle + theme.knob_sweep_angle,
+					theme.knob_track_thickness, {fill = theme.slider_track_color})
 
-				end_fill := ctx.theme.knob_start_angle + norm * ctx.theme.knob_sweep_angle
+				end_fill := theme.knob_start_angle + norm * theme.knob_sweep_angle
 				if norm > 0.001 {
 					draw_arc(ctx.plugin.draw, center, radius,
-						ctx.theme.knob_start_angle, end_fill,
-						ctx.theme.knob_arc_thickness, {fill = arc_color})
+						theme.knob_start_angle, end_fill,
+						theme.knob_arc_thickness, {fill = arc_color})
 				}
 
 				// Indicator line + end-cap dot at the current angle
 				dir := Vec2f{math.cos(end_fill), math.sin(end_fill)}
-				inner := Vec2f{center.x + dir.x * ctx.theme.knob_indicator_inset, center.y + dir.y * ctx.theme.knob_indicator_inset}
-				outer := Vec2f{center.x + dir.x * (radius - ctx.theme.knob_arc_thickness - 4), center.y + dir.y * (radius - ctx.theme.knob_arc_thickness - 4)}
-				draw_line(ctx.plugin.draw, inner, outer, ctx.theme.knob_track_thickness, {fill = arc_color})
+				inner := Vec2f{center.x + dir.x * theme.knob_indicator_inset, center.y + dir.y * theme.knob_indicator_inset}
+				outer := Vec2f{center.x + dir.x * (radius - theme.knob_arc_thickness - 4), center.y + dir.y * (radius - theme.knob_arc_thickness - 4)}
+				draw_line(ctx.plugin.draw, inner, outer, theme.knob_track_thickness, {fill = arc_color})
 			}
 			case .Canvas: {
 				d := c.data.(CanvasData) or_continue
 				cb := c.calc_bounds
-				draw_set_scissor(ctx.plugin.draw, cb)
+				draw_push_scissor(ctx.plugin.draw, cb)
 				if d.draw_proc != nil do d.draw_proc(ctx, c, d.data)
-				draw_remove_scissor(ctx.plugin.draw)
+				draw_pop_scissor(ctx.plugin.draw)
 			}
 			case .DropDown: {
 				bounds := c.calc_bounds
 				d := c.data.(DropDownData) or_continue
 
 				hover_t := ui_animate(ctx, c.id, f32(1) if c.id == ctx.hovered_id else f32(0))
-				bg_color := color_u8_lerp(ctx.theme.button_color, ctx.theme.button_hover_color, hover_t)
-				if ctx.open_popup_id == c.id do bg_color = ctx.theme.button_active_color
+				bg_color := color_u8_lerp(theme.button_color, theme.button_hover_color, hover_t)
+				if ctx.open_popup_id == c.id do bg_color = theme.button_active_color
 
 				draw_rect(ctx.plugin.draw, bounds, {
 					fill = bg_color,
-					border = ctx.theme.border_color,
-					border_width = ctx.theme.border_width,
-				}, ctx.theme.corner_radius)
+					border = theme.border_color,
+					border_width = theme.border_width,
+				}, theme.corner_radius)
 
 				idx := binding_norm_to_index(ctx, d.binding, len(d.choices))
 				if len(d.choices) > 0 {
 					text := d.choices[clamp(idx, 0, len(d.choices) - 1)]
-					text_size := draw_measure_text(ctx.plugin.draw, text, ctx.theme.font_size)
+					text_size := draw_measure_text(ctx.plugin.draw, text, theme.font_size)
 					draw_text(ctx.plugin.draw, text, {
-						bounds.x + ctx.theme.padding,
+						bounds.x + theme.padding,
 						bounds.y + (bounds.h - text_size.y) * 0.5,
-					}, ctx.theme.text_color, ctx.theme.font_size)
+					}, theme.text_color, theme.font_size)
 				}
 
-				cs := ctx.theme.chevron_size
-				cx := bounds.x + bounds.w - ctx.theme.padding - cs * 0.5
+				cs := theme.chevron_size
+				cx := bounds.x + bounds.w - theme.padding - cs * 0.5
 				cy := bounds.y + bounds.h * 0.5
 				flip := f32(-1) if ctx.open_popup_id == c.id else f32(1)
 				left := Vec2f{cx - cs * 0.5, cy - cs * 0.25 * flip}
 				mid := Vec2f{cx, cy + cs * 0.25 * flip}
 				right := Vec2f{cx + cs * 0.5, cy - cs * 0.25 * flip}
-				draw_line(ctx.plugin.draw, left, mid, 1.5, {fill = ctx.theme.text_color})
-				draw_line(ctx.plugin.draw, mid, right, 1.5, {fill = ctx.theme.text_color})
+				draw_line(ctx.plugin.draw, left, mid, 1.5, {fill = theme.text_color})
+				draw_line(ctx.plugin.draw, mid, right, 1.5, {fill = theme.text_color})
 			}
 			case .DropDownItem: {
 				bounds := c.calc_bounds
 				d := c.data.(DropDownItemData) or_continue
 
 				if c.id == ctx.hovered_id {
-					draw_rect(ctx.plugin.draw, bounds, {fill = ctx.theme.menu_item_hover_color}, ctx.theme.corner_radius * 0.5)
+					draw_rect(ctx.plugin.draw, bounds, {fill = theme.menu_item_hover_color}, theme.corner_radius * 0.5)
 				}
 
-				text_size := draw_measure_text(ctx.plugin.draw, d.text, ctx.theme.font_size)
+				text_size := draw_measure_text(ctx.plugin.draw, d.text, theme.font_size)
 				text_y := bounds.y + (bounds.h - text_size.y) * 0.5
-				draw_text(ctx.plugin.draw, d.text, {bounds.x + ctx.theme.padding * 1.5, text_y}, ctx.theme.text_color, ctx.theme.font_size)
+				draw_text(ctx.plugin.draw, d.text, {bounds.x + theme.padding * 1.5, text_y}, theme.text_color, theme.font_size)
 
 				if d.selected {
-					r := ctx.theme.font_size * 0.15
-					draw_circle(ctx.plugin.draw, {bounds.x + ctx.theme.padding * 0.75, bounds.y + bounds.h * 0.5}, r, {fill = ctx.theme.text_color})
+					r := theme.font_size * 0.15
+					draw_circle(ctx.plugin.draw, {bounds.x + theme.padding * 0.75, bounds.y + bounds.h * 0.5}, r, {fill = theme.text_color})
 				}
 			}
 		}
@@ -1705,7 +1794,7 @@ ui_next_draw_order :: proc(it: ^DrawOrderIterator) -> (next: ^Component, cont: b
 			it.inner = ui_iterate_pre_order(it.ctx)
 			continue
 		}
-		if ui_in_floating_subtree(c) == it.floating_pass do return c, true
+		if c.in_floating == it.floating_pass do return c, true
 	}
 }
 
@@ -1713,6 +1802,9 @@ ui_next_draw_order :: proc(it: ^DrawOrderIterator) -> (next: ^Component, cont: b
 
 @(private = "file")
 test_init_ctx :: proc(ctx: ^UIContext) {
+	ctx.first_chunk.count = 0
+	ctx.first_chunk.next = nil
+	ctx.current_chunk = &ctx.first_chunk
 	ctx.component_count = 0
 	ctx.root = ui_alloc_component(ctx)
 	ui_set_root_size(ctx, 400, 300)
@@ -2205,4 +2297,37 @@ test_width_resolves_before_height :: proc(t: ^testing.T) {
 	testing.expect(t, approx(p.calc_bounds.h, 150), "parent half the root height")
 	testing.expect(t, approx(c.calc_bounds.w, 100), "child percent of the grown width")
 	testing.expect(t, approx(c.calc_bounds.h, 150), "child grows on the cross axis")
+}
+
+@(test)
+test_component_pool_grows_past_chunk_limit :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	ctx: UIContext
+	test_init_ctx(&ctx)
+	ctx.root.layout.dir = .Vertical
+	count :: 600
+	last: ^Component
+	for _ in 0 ..< count {
+		last = test_leaf(&ctx, ui_fixed(10), ui_fixed(2))
+	}
+	ui_layout_components(&ctx)
+	testing.expect_value(t, ctx.component_count, count + 1)
+	testing.expect(t, approx(last.calc_bounds.y, f32((count - 1) * 2)), "last component laid out")
+}
+
+@(test)
+test_theme_scope_restores_theme :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	ctx: UIContext
+	test_init_ctx(&ctx)
+	ctx.theme = DEFAULT_THEME
+	inner: ^Component
+	if ui_theme_scope(&ctx, THEME_JQ) {
+		testing.expect_value(t, ctx.theme.bg_color, THEME_JQ.bg_color)
+		inner = test_leaf(&ctx, ui_fixed(10), ui_fixed(10))
+	}
+	outer := test_leaf(&ctx, ui_fixed(10), ui_fixed(10))
+	testing.expect_value(t, ctx.theme.bg_color, DEFAULT_THEME.bg_color)
+	testing.expect(t, inner.theme != nil && inner.theme.bg_color == THEME_JQ.bg_color, "scoped component retains pushed theme for draw")
+	testing.expect(t, outer.theme == nil, "outer component uses ctx.theme")
 }

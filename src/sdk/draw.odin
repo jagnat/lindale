@@ -7,6 +7,7 @@ import "core:math/rand"
 import "core:math/linalg"
 
 DRAW_CHUNK_COUNT :: 128
+SCISSOR_STACK_DEPTH :: 32
 
 RectDrawChunk :: struct {
 	next: ^RectDrawChunk,
@@ -49,6 +50,8 @@ DrawContext :: struct {
 	batches_last: ^RectDrawBatch,
 	total_instance_count: u32,
 	clear_color: ColorF32,
+	scissor_stack: [SCISSOR_STACK_DEPTH]RectF32,
+	scissor_depth: int,
 }
 
 draw_set_clear_color_f32 :: proc(ctx: ^DrawContext, color: ColorF32) {
@@ -159,6 +162,32 @@ draw_remove_scissor :: proc(ctx: ^DrawContext) {
 	draw_set_scissor(ctx, RectF32{0, 0, 0, 0})
 }
 
+draw_push_scissor :: proc(ctx: ^DrawContext, rect: RectF32) {
+	assert(ctx.scissor_depth < SCISSOR_STACK_DEPTH)
+	clipped := rect
+	if ctx.scissor_depth > 0 {
+		prev := ctx.scissor_stack[ctx.scissor_depth - 1]
+		x0 := max(clipped.x, prev.x)
+		y0 := max(clipped.y, prev.y)
+		x1 := min(clipped.x + clipped.w, prev.x + prev.w)
+		y1 := min(clipped.y + clipped.h, prev.y + prev.h)
+		clipped = {x0, y0, max(x1 - x0, 0), max(y1 - y0, 0)}
+	}
+	ctx.scissor_stack[ctx.scissor_depth] = clipped
+	ctx.scissor_depth += 1
+	draw_set_scissor(ctx, clipped)
+}
+
+draw_pop_scissor :: proc(ctx: ^DrawContext) {
+	assert(ctx.scissor_depth > 0)
+	ctx.scissor_depth -= 1
+	if ctx.scissor_depth > 0 {
+		draw_set_scissor(ctx, ctx.scissor_stack[ctx.scissor_depth - 1])
+	} else {
+		draw_remove_scissor(ctx)
+	}
+}
+
 draw_rect :: proc(ctx: ^DrawContext, rect: RectF32, style: Style, corner_rad: f32 = 0) {
 	draw_instance(ctx, DrawInstance{
 		pos0 = {rect.x, rect.y},
@@ -223,6 +252,7 @@ draw_clear :: proc(ctx: ^DrawContext) {
 	ctx.batches_first = nil
 	ctx.batches_last = nil
 	ctx.total_instance_count = 0
+	ctx.scissor_depth = 0
 
 	size := ctx.plugin.host.platform.get_size(ctx.plugin.host.renderer)
 	font_set_scale(&ctx.font_state, size.scale_factor)

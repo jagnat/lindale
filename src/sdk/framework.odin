@@ -3,7 +3,6 @@ package sdk
 import "base:intrinsics"
 import "core:mem"
 import "core:log"
-import "core:reflect"
 import "core:slice"
 import "core:strings"
 import "core:testing"
@@ -22,6 +21,7 @@ plugin_api :: proc() -> PluginApi {
 }
 
 ParamDescriptor :: b.ParamDescriptor
+ParamCurve :: b.ParamCurve
 
 ParamIndex :: distinct int
 
@@ -30,16 +30,6 @@ ParamIndex :: distinct int
 param_table :: proc(table: ^[$E]b.ParamDescriptor) -> []b.ParamDescriptor where intrinsics.type_enum_is_contiguous(E) {
 	#assert(int(min(E)) == 0)
 	return slice.enumerated_array(table)
-}
-
-// Convert .List flagged parameter's values to their string labels
-enum_label :: proc($E: typeid) -> proc(val: f64) -> string {
-	return proc(val: f64) -> string {
-		names := reflect.enum_field_names(E)
-		i := int(val + 0.5)
-		if i < 0 || i >= len(names) do return ""
-		return names[i]
-	}
 }
 
 ParameterChange :: struct {
@@ -92,11 +82,16 @@ AudioProcessContext :: struct {
 	change_indices: []int,
 }
 
+// Returns the processor's session state pinned for the current draw frame,
+// or nil if no peer is linked, setup hasn't run, or DLL generations don't match.
+peer_state :: proc(plug: ^PluginController, $T: typeid) -> ^T {
+	if plug == nil || plug.peer_state == nil do return nil
+	return cast(^T)plug.peer_state
+}
+
 // Stable for the entire lifetime of a plugin instance
 PluginProcessor :: struct {
 	host: ^b.HostContext,
-
-	controller_peer: ^PluginController,
 
 	// User code state allocated by plugin
 	// Will get reset (through setup_processor) on hotreload
@@ -108,6 +103,7 @@ PluginController :: struct {
 	host: ^b.HostContext,
 
 	processor_peer: ^PluginProcessor,
+	peer_state: rawptr, // Pinned processor state for the current draw frame; read via sdk.peer_state
 
 	// User code state allocated by plugin
 	// Will get reset (through setup_controller) on hotreload
@@ -146,22 +142,51 @@ framework_get_plugin_descriptor :: proc() -> PluginDescriptor {
 }
 
 framework_process_audio :: proc(plug: ^PluginProcessor) {
+	actx := plug.audio_processor
+	if actx == nil || actx.num_channels == 0 || actx.num_samples == 0 do return
 	if plugin_api().process_audio != nil do plugin_api().process_audio(plug)
 }
 
 framework_draw :: proc(plug: ^PluginController) {
+	if plug.draw == nil || plug.ui == nil do return
+	if plug.in_draw {
+		log.warn("Re-entrant draw detected!")
+		return
+	}
+	plug.in_draw = true
+	defer plug.in_draw = false
+
+	draw_set_clear_color(plug.draw, plug.ui.theme.bg_color)
+	draw_clear(plug.draw)
 	if plugin_api().draw != nil do plugin_api().draw(plug)
+
+	// Re-run once before GPU submit if deferred UI interaction opened a popup or clicked a button
+	if plug.ui.needs_redraw {
+		plug.ui.needs_redraw = false
+		saved_dt := plug.frame_dt
+		plug.frame_dt = 0
+		draw_set_clear_color(plug.draw, plug.ui.theme.bg_color)
+		draw_clear(plug.draw)
+		if plugin_api().draw != nil do plugin_api().draw(plug)
+		plug.frame_dt = saved_dt
+	}
+
+	draw_submit(plug.draw)
 }
 
 // Optional procs: framework does its own work, then delegates if the plugin opted in.
 
 framework_setup_controller :: proc(plug: ^PluginController) -> rawptr {
-	// fontstash points at font bytes in the hot dll, so its state is rebuilt each session
+	// fontstash and UIContext live on session_allocator so struct layout changes survive hot-reload
 	plug.draw = new(DrawContext, plug.host.session_allocator)
 	plug.draw.plugin = plug
 	plug.draw.clear_color = {0, 0, 0, 1}
 	font_init(&plug.draw.font_state, font_ttf, plug.host.session_allocator)
 	plug.draw.initialized = true
+
+	plug.ui = new(UIContext, plug.host.session_allocator)
+	plug.ui.plugin = plug
+	plug.ui.theme = THEME_JQ
 
 	plug.state = nil
 	if plugin_api().setup_controller != nil do plug.state = plugin_api().setup_controller(plug)
@@ -169,11 +194,8 @@ framework_setup_controller :: proc(plug: ^PluginController) -> rawptr {
 }
 
 framework_view_attached :: proc(plug: ^PluginController) {
-	font_invalidate_texture(&plug.draw.font_state)
-	if plug.ui == nil {
-		plug.ui = new(UIContext)
-		plug.ui.plugin = plug
-		plug.ui.theme = THEME_JQ
+	if plug.draw != nil {
+		font_invalidate_texture(&plug.draw.font_state)
 	}
 	if plugin_api().view_attached != nil do plugin_api().view_attached(plug)
 }
@@ -200,13 +222,14 @@ framework_setup_processor :: proc(plug: ^PluginProcessor) -> rawptr {
 	if plug.host == nil do return nil
 
 	desc := plugin_api().get_plugin_descriptor()
+	param_descs := plug.host.param_descs if len(plug.host.param_descs) > 0 else desc.params
 	sr := f32(actx.sample_rate)
 	alloc := plug.host.session_allocator
 
 	// Allocate smoothers based on param table
-	actx.smoothers = make([]dsp.Smoother, len(desc.params), alloc)
+	actx.smoothers = make([]dsp.Smoother, len(param_descs), alloc)
 	params := plug.host.params
-	for p, i in desc.params {
+	for p, i in param_descs {
 		initial := f32(params.values[i]) if params != nil else f32(p.default_value)
 		smooth_time: f32
 		if .List in p.flags || p.smooth_ms < 0 {
@@ -220,10 +243,11 @@ framework_setup_processor :: proc(plug: ^PluginProcessor) -> rawptr {
 	}
 
 	// Pre-allocate per-call arrays (resliced, not reallocated, each process call)
-	actx.change_indices = make([]int, len(desc.params), alloc)
+	actx.change_indices = make([]int, len(param_descs), alloc)
 	actx.outputs = make([][]f32, desc.max_channels, alloc)
 	actx.inputs = make([][]f32, desc.max_channels, alloc)
 
+	plug.state = nil
 	if plugin_api().setup_processor != nil do plug.state = plugin_api().setup_processor(plug)
 	return plug.state
 }
@@ -275,14 +299,24 @@ resolve_view_config :: proc(v: ViewConfig) -> (cfg: ViewConfig) {
 
 // Lifecycle (not hot loaded)
 
-plugin_init_processor :: proc(plugin: ^PluginProcessor) {
-	desc := plugin_api().get_plugin_descriptor()
+plugin_init_processor :: proc(plugin: ^PluginProcessor, param_count: int = -1, alloc := context.allocator) {
+	count := param_count
+	if count < 0 {
+		count = len(plugin_api().get_plugin_descriptor().params)
+	}
 	if plugin.audio_processor == nil {
-		plugin.audio_processor = new(AudioProcessContext)
+		plugin.audio_processor = new(AudioProcessContext, alloc)
 	}
 	if plugin.audio_processor.param_changes == nil {
-		plugin.audio_processor.param_changes = make([][]ParameterChange, len(desc.params))
+		plugin.audio_processor.param_changes = make([][]ParameterChange, count, alloc)
 	}
+}
+
+plugin_destroy_processor :: proc(plugin: ^PluginProcessor, alloc := context.allocator) {
+	if plugin.audio_processor == nil do return
+	delete(plugin.audio_processor.param_changes, alloc)
+	free(plugin.audio_processor, alloc)
+	plugin.audio_processor = nil
 }
 
 
@@ -340,17 +374,35 @@ next_block :: proc(it: ^BlockIterator) -> (BlockInfo, bool) {
 
 // Smoother utilities
 
-advance_smoothers :: proc(actx: ^AudioProcessContext, sample: int) {
+// Applies parameter changes up to sample without advancing smoothed ramps.
+// Unsmoothed params (coeff == 0) snap immediately.
+apply_param_changes :: proc(actx: ^AudioProcessContext, sample: int) {
 	for p in 0 ..< len(actx.smoothers) {
 		changes := actx.param_changes[p]
 		for actx.change_indices[p] < len(changes) && changes[actx.change_indices[p]].sample_offset <= i32(sample) {
 			dsp.smoother_set_target(&actx.smoothers[p], f32(changes[actx.change_indices[p]].value))
 			actx.change_indices[p] += 1
 		}
+		if actx.smoothers[p].coeff == 0 {
+			actx.smoothers[p].current = actx.smoothers[p].target
+		}
 	}
+}
+
+advance_smoothers :: proc(actx: ^AudioProcessContext, sample: int) {
+	apply_param_changes(actx, sample)
 	for &s in actx.smoothers {
+		if s.current == s.target do continue
 		dsp.smoother_next(&s)
+		if dsp.smoother_is_settled(&s) {
+			s.current = s.target
+		}
 	}
+}
+
+// Applies all parameter changes up to end_sample and steps smoothers once (for block-rate consumers).
+advance_smoothers_to :: proc(actx: ^AudioProcessContext, end_sample: int) {
+	advance_smoothers(actx, end_sample)
 }
 
 smoothed_read :: proc(actx: ^AudioProcessContext, param: $P) -> f32 where intrinsics.type_is_enum(P) {
