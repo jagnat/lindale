@@ -39,6 +39,9 @@ osc_set_waveform :: proc(o: ^Oscillator, wav: Waveform) {
 
 osc_reset :: proc(o: ^Oscillator) {
 	o.phase = 0
+	o.val = 0
+	o.last_val = 0
+	o.tri_acc = 0
 }
 
 osc_next :: proc(o: ^Oscillator) -> Sample {
@@ -183,4 +186,17 @@ test_polyblep_phase_wrap :: proc(t: ^testing.T) {
 		osc_next(&o)
 	}
 	testing.expect(t, math.abs(o.phase) < 1e-4)
+}
+
+@(test)
+test_osc_reset_clears_tri_acc :: proc(t: ^testing.T) {
+	o: Oscillator
+	osc_init(&o, 48000)
+	osc_set_freq(&o, 440)
+	o.wave = .Triangle
+	for _ in 0 ..< 50 do osc_next(&o)
+	testing.expect(t, o.tri_acc != 0)
+	osc_reset(&o)
+	testing.expect_value(t, o.tri_acc, Sample(0))
+	testing.expect_value(t, o.phase, Phase(0))
 }

@@ -10,8 +10,9 @@ import "core:thread"
 RingBuffer :: struct($T: typeid) {
 	data: []T,
 	mask: int,
-	write_pos: int, // Only producer writes this
-	read_pos: int, // Only consumer writes this
+	// separate cache lines to avoid false sharing between producer and consumer
+	using _: struct #align(64) { write_pos: int },
+	using _: struct #align(64) { read_pos: int },
 }
 
 ring_init :: proc(r: ^RingBuffer($T), buffer: []T) {
@@ -55,7 +56,7 @@ ring_write_buf :: proc(r: ^RingBuffer($T), samples: []T) {
 ring_available :: proc(r: ^RingBuffer($T)) -> int {
 	wp := intrinsics.atomic_load_explicit(&r.write_pos, .Acquire)
 	rp := intrinsics.atomic_load_explicit(&r.read_pos, .Relaxed)
-	return wp - rp
+	return clamp(wp - rp, 0, len(r.data))
 }
 
 // Copy the most recent `count` samples into dest.
@@ -92,12 +93,15 @@ ring_read_window :: proc(r: ^RingBuffer($T), end: int, dest: []T) -> int {
 }
 
 // UI thread: read and consume up to len(dest) samples.
-// Advances read_pos. Use this for streaming consumption rather than snapshots.
+// Advances read_pos. If an overwriting writer lapped read_pos, skips ahead to the oldest valid sample.
 // Returns number of samples actually read.
 ring_read :: proc(r: ^RingBuffer($T), dest: []T) -> int {
 	wp := intrinsics.atomic_load_explicit(&r.write_pos, .Acquire)
 	rp := intrinsics.atomic_load_explicit(&r.read_pos, .Relaxed)
-	available := min(len(dest), wp - rp)
+	if wp - rp > len(r.data) {
+		rp = wp - len(r.data)
+	}
+	available := min(len(dest), max(wp - rp, 0))
 	for i in 0 ..< available {
 		dest[i] = r.data[(rp + i) & r.mask]
 	}
@@ -235,6 +239,29 @@ test_ring_empty :: proc(t: ^testing.T) {
 	dest: [4]Sample
 	testing.expect_value(t, ring_read_latest(&r, dest[:]), 0)
 	testing.expect_value(t, ring_read(&r, dest[:]), 0)
+}
+
+@(test)
+test_ring_read_after_overrun :: proc(t: ^testing.T) {
+	buf: [4]Sample
+	r: RingBuffer(Sample)
+	ring_init(&r, buf[:])
+
+	// Overwrite several times without consuming
+	for i in 0 ..< 14 {
+		ring_write(&r, Sample(i))
+	}
+
+	testing.expect_value(t, ring_available(&r), 4)
+
+	dest: [4]Sample
+	n := ring_read(&r, dest[:])
+	testing.expect_value(t, n, 4)
+	testing.expect_value(t, dest[0], Sample(10))
+	testing.expect_value(t, dest[1], Sample(11))
+	testing.expect_value(t, dest[2], Sample(12))
+	testing.expect_value(t, dest[3], Sample(13))
+	testing.expect_value(t, ring_available(&r), 0)
 }
 
 // SPSC torture test. Producer throttles itself so it never overruns the consumer,

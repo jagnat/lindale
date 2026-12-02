@@ -131,6 +131,8 @@ biquad_process_buf :: proc(f: ^Biquad, buf: []Sample) {
 	for &s in buf {
 		s = biquad_process(f, s)
 	}
+	f.z1 = flush_denormal(f.z1)
+	f.z2 = flush_denormal(f.z2)
 }
 
 biquad_reset :: proc(f: ^Biquad) {
@@ -141,30 +143,36 @@ biquad_reset :: proc(f: ^Biquad) {
 // One-pole filter
 
 OnePole :: struct {
-	a0, b1, z1: f32,
+	a0, a1, b1, x1, z1: f32,
 }
 
 onepole_set_lowpass :: proc(f: ^OnePole, freq: f32, sample_rate: f32) {
 	b := math.exp(-TAU * freq / sample_rate)
 	f.a0 = 1 - b
+	f.a1 = 0
 	f.b1 = b
 }
 
 onepole_set_highpass :: proc(f: ^OnePole, freq: f32, sample_rate: f32) {
 	b := math.exp(-TAU * freq / sample_rate)
 	f.a0 = (1 + b) / 2
-	f.b1 = -b
+	f.a1 = -f.a0
+	f.b1 = b
 }
 
 onepole_process :: proc(f: ^OnePole, input: Sample) -> Sample {
-	f.z1 = input * f.a0 + f.z1 * f.b1
-	return f.z1
+	out := input * f.a0 + f.x1 * f.a1 + f.z1 * f.b1
+	f.x1 = input
+	f.z1 = out
+	return out
 }
 
 onepole_process_buf :: proc(f: ^OnePole, buf: []Sample) {
 	for &s in buf {
 		s = onepole_process(f, s)
 	}
+	f.x1 = flush_denormal(f.x1)
+	f.z1 = flush_denormal(f.z1)
 }
 
 // DC blocker — y[n] = x[n] - x[n-1] + R * y[n-1]
@@ -244,7 +252,7 @@ svf_process :: proc(f: ^SVF, input: Sample, type: SVFType = .Lowpass) -> Sample 
 	case .Highpass: return o.high
 	case .Bandpass: return o.band
 	case .Notch:    return o.notch
-	case .Allpass:  return o.low + o.high
+	case .Allpass:  return o.notch - f.k * o.band
 	}
 	return o.low
 }
@@ -253,6 +261,8 @@ svf_process_buf :: proc(f: ^SVF, buf: []Sample, type: SVFType = .Lowpass) {
 	for &s in buf {
 		s = svf_process(f, s, type)
 	}
+	f.ic1eq = flush_denormal(f.ic1eq)
+	f.ic2eq = flush_denormal(f.ic2eq)
 }
 
 svf_reset :: proc(f: ^SVF) {
@@ -436,4 +446,43 @@ test_svf_lowpass_dc :: proc(t: ^testing.T) {
 		out = svf_process(&f, 1.0, .Lowpass)
 	}
 	testing.expect(t, math.abs(out - 1.0) < 0.01)
+}
+
+@(test)
+test_svf_allpass_unity_gain :: proc(t: ^testing.T) {
+	f: SVF
+	sr := f32(48000)
+	freq := f32(1000)
+	svf_set_params(&f, freq, 0.707, sr)
+
+	// At cutoff frequency, allpass has unity magnitude and 180 deg phase shift (unlike notch which zeroes it)
+	peak: f32 = 0
+	for i in 0 ..< 4096 {
+		x := math.sin(TAU * freq * f32(i) / sr)
+		y := svf_process(&f, x, .Allpass)
+		if i >= 2048 do peak = max(peak, math.abs(y))
+	}
+	testing.expectf(t, math.abs(peak - 1.0) < 0.02, "expected unity gain at cutoff, got %f", peak)
+}
+
+@(test)
+test_onepole_highpass :: proc(t: ^testing.T) {
+	f: OnePole
+	onepole_set_highpass(&f, 1000, 48000)
+
+	// DC should decay to 0
+	out: Sample
+	for _ in 0 ..< 4000 {
+		out = onepole_process(&f, 1.0)
+	}
+	testing.expect(t, math.abs(out) < 0.01)
+
+	// Nyquist should pass at unity gain
+	f2: OnePole
+	onepole_set_highpass(&f2, 1000, 48000)
+	for i in 0 ..< 1000 {
+		x: Sample = 1 if i % 2 == 0 else -1
+		out = onepole_process(&f2, x)
+	}
+	testing.expect(t, math.abs(math.abs(out) - 1.0) < 0.01)
 }
