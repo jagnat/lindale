@@ -1,12 +1,7 @@
 package synth
 
-import "base:intrinsics"
-import "core:log"
 import "core:mem"
-import "core:time"
 import "core:math"
-import "core:math/linalg"
-import "core:c"
 import "lindale:sdk"
 import b "lindale:bridge"
 import dsp "lindale:dsp"
@@ -95,11 +90,13 @@ Param :: enum {
 		id = "osc1_wave",
 		name = "Osc1 Wave", short_name = "Osc1", min = 0, max = 4, default_value = 0,
 		step_count = 4, unit = .None, flags = {.Automatable, .List}, smooth_ms = sdk.NO_SMOOTHING,
+		labels = {"Sine", "Saw", "Triangle", "Square", "Noise"},
 	},
 	.Osc2Wave = {
 		id = "osc2_wave",
 		name = "Osc2 Wave", short_name = "Osc2", min = 0, max = 4, default_value = 1,
 		step_count = 4, unit = .None, flags = {.Automatable, .List}, smooth_ms = sdk.NO_SMOOTHING,
+		labels = {"Sine", "Saw", "Triangle", "Square", "Noise"},
 	},
 	.OscMix = {
 		id = "osc_mix",
@@ -140,11 +137,13 @@ Param :: enum {
 		id = "arp_on",
 		name = "Arp On", short_name = "Arp", min = 0, max = 1, default_value = 0,
 		step_count = 1, unit = .None, flags = {.Automatable, .List}, smooth_ms = sdk.NO_SMOOTHING,
+		labels = {"Off", "On"},
 	},
 	.ArpRate = {
 		id = "arp_rate",
 		name = "Arp Rate", short_name = "Rate", min = 0, max = 3, default_value = 1,
 		step_count = 3, unit = .None, flags = {.Automatable, .List}, smooth_ms = sdk.NO_SMOOTHING,
+		labels = {"1/4", "1/8", "1/8T", "1/8Q"},
 	},
 }
 
@@ -268,9 +267,7 @@ arp_gate_off_all :: proc(state: ^SynthProcessState) {
 
 synth_process_audio :: proc(plug: ^sdk.PluginProcessor) {
 	actx := plug.audio_processor
-	if actx == nil do return
 	if plug.state == nil do return
-	if actx.num_channels == 0 || actx.num_samples == 0 do return
 
 	state := cast(^SynthProcessState)plug.state
 	num_samples := actx.num_samples
@@ -282,6 +279,7 @@ synth_process_audio :: proc(plug: ^sdk.PluginProcessor) {
 
 	it := sdk.make_block_iterator(actx.events, num_samples)
 	for block in sdk.next_block(&it) {
+		sdk.apply_param_changes(actx, block.sample_offset)
 		arp_on := sdk.smoothed_read(actx, Param.ArpOn) > 0.5
 
 		for &evt in block.events {
@@ -437,53 +435,22 @@ synth_get_tail_samples :: proc(plug: ^sdk.PluginProcessor) -> u32 {
 // UI
 
 synth_draw :: proc(plug: ^sdk.PluginController) {
-	if plug.draw == nil || plug.ui == nil do return
-
-	if plug.in_draw {
-		log.warn("Re-entrant draw detected!")
-		return
-	}
-	plug.in_draw = true
-	defer plug.in_draw = false
-
-	plug.last_draw_time = time.tick_now()
-
-	// Read FFT buffer (TODO kinda hacky, not at all atomic)
 	dbs: [ANALYSIS_BUFFER_SIZE / 2]f32
-	if plug.processor_peer != nil {
-		pstate := cast(^SynthProcessState)plug.processor_peer.state
+	if pstate := sdk.peer_state(plug, SynthProcessState); pstate != nil {
 		cstate := cast(^SynthControlState)plug.state
-		vec: [ANALYSIS_BUFFER_SIZE]complex64
-		tmp_buf : [ANALYSIS_BUFFER_SIZE]f32 = pstate.backing_buf
-		write_idx := intrinsics.atomic_load_explicit(&pstate.buffer.write_pos, .Relaxed)
-		write_idx %= ANALYSIS_BUFFER_SIZE
-		// Re-linearize
-		tmp_buf2 : [ANALYSIS_BUFFER_SIZE]f32
-		first_len := ANALYSIS_BUFFER_SIZE - write_idx
-		copy(tmp_buf2[:first_len], tmp_buf[write_idx:])
-		copy(tmp_buf2[first_len:], tmp_buf[:write_idx])
-		tmp_buf2 = tmp_buf2 * cstate.fft_window
-		for val, i in tmp_buf2 do vec[i] = complex64(val)
-		dsp.radix2_fft(vec[:], cstate.fft)
+		tmp_buf: [ANALYSIS_BUFFER_SIZE]f32
+		if dsp.ring_read_latest(&pstate.buffer, tmp_buf[:]) == ANALYSIS_BUFFER_SIZE {
+			vec: [ANALYSIS_BUFFER_SIZE]complex64
+			tmp_buf = tmp_buf * cstate.fft_window
+			for val, i in tmp_buf do vec[i] = complex64(val)
+			dsp.radix2_fft(vec[:], cstate.fft)
 
-		for i in 0 ..< ANALYSIS_BUFFER_SIZE / 2 {
-			val := vec[i]
-			mag := math.sqrt(real(val) * real(val) + imag(val) * imag(val))
-			dbs[i] = math.log2(mag + 1) / math.log2(f32(ANALYSIS_BUFFER_SIZE / 2 + 1))
+			for i in 0 ..< ANALYSIS_BUFFER_SIZE / 2 {
+				val := vec[i]
+				mag := math.sqrt(real(val) * real(val) + imag(val) * imag(val))
+				dbs[i] = math.log2(mag + 1) / math.log2(f32(ANALYSIS_BUFFER_SIZE / 2 + 1))
+			}
 		}
-	}
-
-	sdk.draw_set_clear_color(plug.draw, sdk.color_f32_from_color_u8(plug.ui.theme.bg_color))
-	sdk.draw_clear(plug.draw)
-
-	arp_rate_to_string :: proc(val: f64) -> string {
-		switch int(val + 0.5) {
-		case 0: return "1/4"
-		case 1: return "1/8"
-		case 2: return "1/8T"
-		case 3: return "1/8Q"
-		}
-		return "1/8"
 	}
 
 	FftData :: struct {
@@ -540,8 +507,8 @@ synth_draw :: proc(plug: ^sdk.PluginController) {
 			}
 			// Oscillator param
 			if sdk.ui_panel(plug.ui, {w = sdk.ui_grow(), h = sdk.ui_grow(), gap = 10}) {
-				sdk.ui_knob_param_labeled(plug.ui, Param.Osc1Wave, enum_to_string = sdk.enum_label(dsp.Waveform))
-				sdk.ui_knob_param_labeled(plug.ui, Param.Osc2Wave, enum_to_string = sdk.enum_label(dsp.Waveform))
+				sdk.ui_knob_param_labeled(plug.ui, Param.Osc1Wave)
+				sdk.ui_knob_param_labeled(plug.ui, Param.Osc2Wave)
 				sdk.ui_knob_param_labeled(plug.ui, Param.OscMix)
 				sdk.ui_knob_param_labeled(plug.ui, Param.Osc2Det)
 			}
@@ -550,12 +517,10 @@ synth_draw :: proc(plug: ^sdk.PluginController) {
 			// Arp controls
 			if sdk.ui_panel(plug.ui, {dir = .Vertical, w = sdk.ui_grow(), gap = 6}) {
 				sdk.ui_toggle_param_labeled(plug.ui, Param.ArpOn)
-				sdk.ui_slider_h_param_labeled(plug.ui, Param.ArpRate, enum_to_string = arp_rate_to_string)
+				sdk.ui_slider_h_param_labeled(plug.ui, Param.ArpRate)
 			}
 		}
 	}
-
-	sdk.draw_submit(plug.draw)
 }
 
 // Vtable hooks

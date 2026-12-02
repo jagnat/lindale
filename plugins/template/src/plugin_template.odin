@@ -40,9 +40,6 @@ template_process_audio :: proc(plug: ^sdk.PluginProcessor) {
 
 template_draw :: proc(plug: ^sdk.PluginController) {
 	sdk.draw_set_clear_color(plug.draw, sdk.ColorF32{0.2, 0.1, 0.2, 1})
-	sdk.draw_clear(plug.draw)
-
-	sdk.draw_submit(plug.draw)
 }
 
 template_setup_controller :: proc(plug: ^sdk.PluginController) -> rawptr {

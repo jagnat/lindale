@@ -74,9 +74,11 @@ Param :: enum {
 @(rodata) facet_param_table := [Param]b.ParamDescriptor {
 	.FFTSize = { id = "fft_size", name = "FFT Size", short_name = "fftsz", min = 0, max = 3, default_value = 2,
 		step_count = 3, unit = .None, flags = {.List, .Hidden}, smooth_ms = sdk.NO_SMOOTHING,
+		labels = {"1024", "2048", "4096", "8192"},
 	},
 	.FFTMode = { id = "fft_mode", name = "FFT Mode", short_name = "fftmd", min = 0, max = 4, default_value = 0,
 		step_count = 4, unit = .None, flags = {.List, .Hidden}, smooth_ms = sdk.NO_SMOOTHING,
+		labels = {"L+R", "L", "R", "Sum", "M/S"},
 	},
 }
 
@@ -152,9 +154,7 @@ facet_get_plugin_descriptor :: proc() -> sdk.PluginDescriptor {
 
 facet_process_audio :: proc(plug: ^sdk.PluginProcessor) {
 	actx := plug.audio_processor
-	if actx == nil do return
 	if plug.state == nil do return
-	if actx.num_channels == 0 || actx.num_samples == 0 do return
 	state := cast(^FacetProcessState)plug.state
 
 	n := actx.num_samples
@@ -216,13 +216,8 @@ facet_run_analysis :: proc(plug: ^sdk.PluginController) {
 	state := cast(^FacetControlState)plug.state
 	a := &state.analysis
 
-	if plug.processor_peer == nil || plug.processor_peer.audio_processor == nil {
-		a.num_channels = 0
-		return
-	}
-
-	process_state := cast(^FacetProcessState)plug.processor_peer.state
-	if process_state == nil { // processor exists but setup_processor hasn't run yet
+	process_state := sdk.peer_state(plug, FacetProcessState)
+	if process_state == nil || plug.processor_peer == nil || plug.processor_peer.audio_processor == nil {
 		a.num_channels = 0
 		return
 	}
@@ -511,12 +506,14 @@ draw_spectrum_analyzer_canvas :: proc(ctx: ^sdk.UIContext, comp: ^sdk.Component,
 			append(&pts, sdk.Vec2f{spectrum_x(bounds, freq, log_span), spectrum_y(bounds, a.fft_smooth_db[c][i])})
 		}
 
+		sdk.draw_set_blend_mode(ctx.plugin.draw, .Max)
 		if len(pts) >= 2 do sdk.draw_polyline(ctx.plugin.draw, pts[:], 1.8, {fill = styles[c].color})
+		sdk.draw_set_blend_mode(ctx.plugin.draw, .Normal)
 	}
 
-	// frequency and dB readout at the mouse position
+	// frequency and dB readout at the mouse position (respects floating popups above the canvas)
 	mp := ctx.mouse.pos
-	if mp.x >= bounds.x && mp.x < bounds.x + bounds.w && mp.y >= bounds.y && mp.y < bounds.y + bounds.h {
+	if sdk.ui_is_hovered(ctx, comp) && mp.x >= bounds.x && mp.x < bounds.x + bounds.w && mp.y >= bounds.y && mp.y < bounds.y + bounds.h {
 		freq := FMIN * math.pow(f32(10), log_span * (mp.x - bounds.x) / bounds.w)
 		db := DB_TOP - (mp.y - bounds.y) / bounds.h * (DB_TOP - DB_FLOOR)
 		s: string
@@ -695,9 +692,6 @@ facet_draw :: proc(plug: ^sdk.PluginController) {
 	state := cast(^FacetControlState)plug.state
 	a := &state.analysis
 
-	sdk.draw_set_clear_color(plug.draw, sdk.color_f32_from_color_u8(plug.ui.theme.bg_color))
-	sdk.draw_clear(plug.draw)
-
 	if sdk.ui_frame_scoped(plug.ui) {
 		if sdk.ui_panel(plug.ui, {dir = .Vertical, w = sdk.ui_grow(), h = sdk.ui_grow(), padding = sdk.ui_pad(10), gap = 10}) {
 			if sdk.ui_panel(plug.ui, {w = sdk.ui_grow(), h = sdk.ui_grow(1.1), gap = 10}) {
@@ -712,15 +706,13 @@ facet_draw :: proc(plug: ^sdk.PluginController) {
 				sdk.ui_next_float(plug.ui, {align_x = .Right, offset = {-SPECTRUM_CONTROLS_INSET, SPECTRUM_CONTROLS_INSET}})
 				if sdk.ui_panel(plug.ui, {gap = 6, align_y = .Center}) {
 					sdk.ui_label(plug.ui, "FFT Size:")
-					sdk.ui_drop_down_param(plug.ui, Param.FFTSize, enum_to_string = fft_size_label)
+					sdk.ui_drop_down_param(plug.ui, Param.FFTSize)
 					sdk.ui_label(plug.ui, "Mode:")
-					sdk.ui_drop_down_param(plug.ui, Param.FFTMode, enum_to_string = fft_mode_label)
+					sdk.ui_drop_down_param(plug.ui, Param.FFTMode)
 				}
 			}
 		}
 	}
-
-	sdk.draw_submit(plug.draw)
 }
 
 get_fft_size :: proc(params: ^b.ParamValues) -> u32 {
@@ -728,23 +720,7 @@ get_fft_size :: proc(params: ^b.ParamValues) -> u32 {
 	return 1 << (fft_exp + 10) // 2^(10 + fft_exp)
 }
 
-@(rodata) FFT_SIZE_LABELS := [?]string{"1024", "2048", "4096", "8192"}
-
-fft_size_label :: proc(val: f64) -> string {
-	i := int(val + 0.5)
-	if i < 0 || i >= len(FFT_SIZE_LABELS) do return ""
-	return FFT_SIZE_LABELS[i]
-}
-
 FFTMode :: enum { Overlay, Left, Right, Sum, MidSide }
-
-@(rodata) FFT_MODE_LABELS := [?]string{"L+R", "L", "R", "Sum", "M/S"}
-
-fft_mode_label :: proc(val: f64) -> string {
-	i := int(val + 0.5)
-	if i < 0 || i >= len(FFT_MODE_LABELS) do return ""
-	return FFT_MODE_LABELS[i]
-}
 
 get_fft_mode :: proc(params: ^b.ParamValues) -> FFTMode {
 	return FFTMode(int(params.values[Param.FFTMode] + 0.5))
@@ -794,7 +770,7 @@ init_fft :: proc(plug: ^sdk.PluginController, state: ^FacetControlState) {
 	}
 }
 
-facet_view_attached :: proc(plug: ^sdk.PluginController) {
+facet_setup_controller :: proc(plug: ^sdk.PluginController) -> rawptr {
 	theme := sdk.THEME_JQ
 	theme.font_size = LABEL_SIZE
 	theme.menu_item_height = LABEL_SIZE + 8
@@ -804,12 +780,10 @@ facet_view_attached :: proc(plug: ^sdk.PluginController) {
 	theme.popup_bg_color.a = CONTROL_BG_ALPHA
 	theme.menu_item_hover_color = CONTROL_HOVER_COLOR
 	theme.text_color = CONTROL_TEXT_COLOR
-	theme.border_color = GRID_COLOR 
-	theme.popup_border_color = GRID_COLOR 
+	theme.border_color = GRID_COLOR
+	theme.popup_border_color = GRID_COLOR
 	sdk.ui_set_theme(plug.ui, theme)
-}
 
-facet_setup_controller :: proc(plug: ^sdk.PluginController) -> rawptr {
 	state := new(FacetControlState, allocator = plug.host.session_allocator)
 	init_fft(plug, state)
 	state.analysis.agc_gain = 1
@@ -833,7 +807,6 @@ facet_api :: sdk.PluginApi {
 	get_plugin_descriptor = facet_get_plugin_descriptor,
 	process_audio = facet_process_audio,
 	draw = facet_draw,
-	view_attached = facet_view_attached,
 	setup_controller = facet_setup_controller,
 	setup_processor = facet_setup_processor,
 }

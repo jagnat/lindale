@@ -1,9 +1,7 @@
 package delay
 
-import "core:log"
 import "core:math"
 import "core:mem"
-import "core:time"
 import "lindale:sdk"
 import b "lindale:bridge"
 import dsp "lindale:dsp"
@@ -107,10 +105,7 @@ delay_reset_state :: proc(state: ^DelayProcessState) {
 
 delay_process_audio :: proc(plug: ^sdk.PluginProcessor) {
 	actx := plug.audio_processor
-	if actx == nil do return
-	if plug.state == nil do return
-	if actx.num_channels == 0 || actx.num_samples == 0 do return
-	if actx.inputs[0] == nil do return
+	if plug.state == nil || actx.inputs[0] == nil do return
 
 	state := cast(^DelayProcessState)plug.state
 	num_samples := actx.num_samples
@@ -140,20 +135,6 @@ delay_process_audio :: proc(plug: ^sdk.PluginProcessor) {
 // UI
 
 delay_draw :: proc(plug: ^sdk.PluginController) {
-	if plug.draw == nil || plug.ui == nil do return
-
-	if plug.in_draw {
-		log.warn("Re-entrant draw detected!")
-		return
-	}
-	plug.in_draw = true
-	defer plug.in_draw = false
-
-	plug.last_draw_time = time.tick_now()
-
-	sdk.draw_set_clear_color(plug.draw, sdk.color_f32_from_color_u8(plug.ui.theme.bg_color))
-	sdk.draw_clear(plug.draw)
-
 	if sdk.ui_frame_scoped(plug.ui) {
 		if sdk.ui_box(plug.ui, {w = sdk.ui_grow(), h = sdk.ui_grow(), padding = sdk.ui_pad(10), gap = 10}) {
 			sdk.ui_knob_param_labeled(plug.ui, Param.DelayTime)
@@ -162,8 +143,6 @@ delay_draw :: proc(plug: ^sdk.PluginController) {
 			sdk.ui_knob_param_labeled(plug.ui, Param.Gain)
 		}
 	}
-
-	sdk.draw_submit(plug.draw)
 }
 
 // Vtable hooks

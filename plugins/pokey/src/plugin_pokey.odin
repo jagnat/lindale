@@ -106,7 +106,8 @@ Param :: enum {
 	.Timbre = {
 		id = "timbre",
 		name = "Timbre", short_name = "timbre", min = 0, max = 4, default_value = 0,
-		step_count = 4, unit = .None, flags = {.Automatable, .List}, smooth_ms = sdk.NO_SMOOTHING
+		step_count = 4, unit = .None, flags = {.Automatable, .List}, smooth_ms = sdk.NO_SMOOTHING,
+		labels = {"Pure", "Gritty", "Buzzy", "Unstable", "Bass16"},
 	},
 	.Attack = {
 		id = "attack",
@@ -166,7 +167,8 @@ Param :: enum {
 	.Machine = {
 		id = "machine",
 		name = "Machine", short_name = "mach", min = 0, max = 1, default_value = 1,
-		step_count = 1, unit = .None, flags = {.List}, smooth_ms = sdk.NO_SMOOTHING
+		step_count = 1, unit = .None, flags = {.List}, smooth_ms = sdk.NO_SMOOTHING,
+		labels = {"NTSC", "PAL"},
 	},
 }
 
@@ -457,14 +459,13 @@ pokey_note_off :: proc(state: ^PokeyProcessState, actx: ^sdk.AudioProcessContext
 
 pokey_process_audio :: proc(plug: ^sdk.PluginProcessor) {
 	actx := plug.audio_processor
-	if actx == nil do return
 	if plug.state == nil do return
-	if actx.num_channels == 0 || actx.num_samples == 0 do return
 
 	state := cast(^PokeyProcessState)plug.state
 	sample_rate := f64(actx.sample_rate)
 	num_channels := min(actx.num_channels, MAX_CHANNELS)
 
+	sdk.advance_smoothers_to(actx, 0)
 	machine := sdk.smoothed_read(actx, Param.Machine) < 0.5 ? dsp.PokeyMachine.NTSC : dsp.PokeyMachine.PAL
 	if machine != state.chip[0].machine {
 		for &chip in state.chip do dsp.pokey_init(&chip, machine) // re-init kills voices, registers are zeroed
@@ -476,7 +477,7 @@ pokey_process_audio :: proc(plug: ^sdk.PluginProcessor) {
 
 	it := sdk.make_block_iterator(actx.events, actx.num_samples)
 	for block in sdk.next_block(&it) {
-		sdk.advance_smoothers(actx, block.sample_offset)
+		sdk.advance_smoothers_to(actx, block.sample_offset)
 		for &evt in block.events {
 			#partial switch evt.kind {
 			case .NoteOn: {
@@ -490,6 +491,7 @@ pokey_process_audio :: proc(plug: ^sdk.PluginProcessor) {
 		remaining := block.sample_count
 		for remaining > 0 {
 			if state.samples_to_frame < 1 {
+				sdk.advance_smoothers_to(actx, offset)
 				pokey_frame_update(state, actx)
 				state.samples_to_frame += frame_len
 			}
@@ -506,6 +508,8 @@ pokey_process_audio :: proc(plug: ^sdk.PluginProcessor) {
 			remaining -= n
 		}
 	}
+	// Apply any remaining mid-block automation past the last frame tick
+	sdk.advance_smoothers_to(actx, actx.num_samples - 1)
 }
 
 @(private="file")
@@ -519,19 +523,14 @@ timbre_audc_waveform :: proc(t: PokeyTimbre) -> u8 {
 
 // UI
 pokey_draw :: proc(plug: ^sdk.PluginController) {
-	sdk.draw_set_clear_color(plug.draw, plug.ui.theme.bg_color)
-	sdk.draw_clear(plug.draw)
 	pokey_update_scope(plug)
 
 	ui := plug.ui
-	my_theme := sdk.THEME_JQ
-	// my_theme.slider_color = {191, 148, 228, 255} // lavender
-	sdk.ui_set_theme(ui, my_theme)
 	if sdk.ui_frame_scoped(ui) {
 		if sdk.ui_panel(ui, {dir = .Vertical, w = sdk.ui_grow(), h = sdk.ui_grow(), padding = sdk.ui_pad(14), gap = 14}) {
 			if sdk.ui_panel(ui, {w = sdk.ui_grow(), gap = 14}) {
 				if sdk.ui_box(ui, {dir = .Vertical, h = sdk.ui_grow(), padding = sdk.ui_pad(12), gap = 8, align_y = .Center}) {
-					sdk.ui_knob_param_labeled(ui, Param.Timbre, enum_to_string = sdk.enum_label(PokeyTimbre))
+					sdk.ui_knob_param_labeled(ui, Param.Timbre)
 				}
 				if sdk.ui_box(ui, {dir = .Vertical, padding = sdk.ui_pad(12), gap = 8, align_x = .Center}) {
 					sdk.ui_label(ui, "Envelope")
@@ -568,14 +567,12 @@ pokey_draw :: proc(plug: ^sdk.PluginController) {
 					sdk.ui_label(ui, "Tune")
 					if sdk.ui_panel(ui, {gap = 10}) {
 						sdk.ui_knob_param_labeled(ui, Param.Detune)
-						sdk.ui_knob_param_labeled(ui, Param.Machine, enum_to_string = sdk.enum_label(dsp.PokeyMachine))
+						sdk.ui_knob_param_labeled(ui, Param.Machine)
 					}
 				}
 			}
 		}
 	}
-
-	sdk.draw_submit(plug.draw)
 }
 
 pokey_draw_waveform_canvas :: proc(ctx: ^sdk.UIContext, comp: ^sdk.Component, data: rawptr) {
@@ -609,8 +606,8 @@ pokey_draw_waveform_canvas :: proc(ctx: ^sdk.UIContext, comp: ^sdk.Component, da
 pokey_update_scope :: proc(plug: ^sdk.PluginController) {
 	state := cast(^PokeyControlState)plug.state
 	state.view_len = 0
-	if plug.processor_peer == nil || plug.processor_peer.state == nil do return
-	ps := cast(^PokeyProcessState)plug.processor_peer.state
+	ps := sdk.peer_state(plug, PokeyProcessState)
+	if ps == nil do return
 
 	end := dsp.ring_get_write_pos(&ps.write_ring)
 
