@@ -1,6 +1,5 @@
 package host_shared
 
-// import "core:os"
 import "core:c/libc"
 import "core:os"
 import "core:dynlib"
@@ -9,7 +8,6 @@ import "core:time"
 import "base:intrinsics"
 import "core:log"
 import "core:fmt"
-import "core:strings"
 import "core:path/filepath"
 
 import "../sdk"
@@ -20,11 +18,18 @@ NUM_DLLS :: 2
 
 HOT_DLL :: #config(HOT_DLL, false)
 
+// Snapshot returned by hotload_current so setup_* and process/draw always use the same DLL generation
+HotModule :: struct {
+	api: sdk.PluginApi,
+	generation: u64,
+}
+
 HotloadState :: struct {
-	apis: [NUM_DLLS]sdk.PluginApi,
+	slots: [NUM_DLLS]HotModule,
 	libs: [NUM_DLLS]dynlib.Library,
 	suffixes: [NUM_DLLS]int,
-	idx: int,
+	active_slot: int, // -1 until first hot DLL loads
+	next_generation: u64,
 	dll_last_mod_time: time.Time,
 	hotload_thread: ^thread.Thread,
 	initialized: bool,
@@ -34,7 +39,6 @@ HotloadState :: struct {
 	lindale_hot_dll: string,
 	hotloaded_dll_fmt_buf: [512]u8,
 	hotloaded_dll_fmt: string,
-	generation: u64,
 }
 @(private="file")
 ctx: HotloadState
@@ -64,10 +68,14 @@ hotload_init :: proc() {
 		PLUGIN_ID, "Hot%03d.",
 		dynlib.LIBRARY_FILE_EXTENSION, sep="")
 
+	ctx.active_slot = -1
 	ctx.dll_suffix = 1
-	ctx.generation = 1
+	ctx.next_generation = 1
 
-	// if !_load_api() do return
+	// Load synchronously before starting the watcher so instances start on the hot DLL without a startup race
+	if !_load_api() {
+		log.error("FAILED to load hotloaded dll on startup, falling back to static API")
+	}
 
 	ctx.hotload_thread = thread.create(_hotreload_thread_proc)
 	if ctx.hotload_thread == nil {
@@ -81,179 +89,17 @@ hotload_init :: proc() {
 	ctx.initialized = true
 }
 
-hotload_api :: proc() -> sdk.PluginApi {
-	// Initialize in order so compiler throws an error if a function is missing
-	api : sdk.PluginApi = {
-		buffer_get_plugin_descriptor,
-		buffer_process_audio,
-		buffer_draw,
-
-		buffer_setup_controller,
-
-		buffer_view_attached,
-		buffer_view_removed,
-		buffer_view_resized,
-		buffer_state_changed,
-
-		buffer_setup_processor,
-		buffer_get_latency_samples,
-		buffer_get_tail_samples,
-		buffer_reset,
-	}
-
-	return api
-
-	buffer_get_plugin_descriptor :: proc() -> sdk.PluginDescriptor {
-		when !HOT_DLL {
-			return sdk.FALLBACK_API.get_plugin_descriptor()
-		} else {
-			idx := intrinsics.atomic_load_explicit(&ctx.idx, .Acquire)
-			if idx < 0 || idx >= len(ctx.apis) || ctx.apis[idx].get_plugin_descriptor == nil {
-				return sdk.FALLBACK_API.get_plugin_descriptor()
-			} else {
-				return ctx.apis[idx].get_plugin_descriptor()
-			}
+// Single atomic snapshot of the active API and its generation
+hotload_current :: proc() -> HotModule {
+	when !HOT_DLL {
+		return {api = sdk.FALLBACK_API, generation = 1}
+	} else {
+		idx := intrinsics.atomic_load_explicit(&ctx.active_slot, .Acquire)
+		if idx < 0 || idx >= NUM_DLLS || ctx.slots[idx].api.get_plugin_descriptor == nil {
+			return {api = sdk.FALLBACK_API, generation = 0}
 		}
+		return ctx.slots[idx]
 	}
-
-	buffer_setup_controller :: proc(plug: ^sdk.PluginController) -> rawptr{
-		when !HOT_DLL {
-			return sdk.FALLBACK_API.setup_controller(plug)
-		} else {
-			idx := intrinsics.atomic_load_explicit(&ctx.idx, .Acquire)
-			if idx < 0 || idx >= len(ctx.apis) || ctx.apis[idx].setup_controller == nil {
-				return sdk.FALLBACK_API.setup_controller(plug)
-			} else {
-				return ctx.apis[idx].setup_controller(plug)
-			}
-		}
-	}
-	buffer_draw :: proc(plug: ^sdk.PluginController) {
-		when !HOT_DLL {
-			sdk.FALLBACK_API.draw(plug)
-		} else {
-			idx := intrinsics.atomic_load_explicit(&ctx.idx, .Acquire)
-			if idx < 0 || idx >= len(ctx.apis) || ctx.apis[idx].draw == nil {
-				sdk.FALLBACK_API.draw(plug)
-			} else {
-				ctx.apis[idx].draw(plug)
-			}
-		}
-	}
-	buffer_view_attached :: proc(plug: ^sdk.PluginController) {
-		when !HOT_DLL {
-			sdk.FALLBACK_API.view_attached(plug)
-		} else {
-			idx := intrinsics.atomic_load_explicit(&ctx.idx, .Acquire)
-			if idx < 0 || idx >= len(ctx.apis) || ctx.apis[idx].view_attached == nil {
-				sdk.FALLBACK_API.view_attached(plug)
-			} else {
-				ctx.apis[idx].view_attached(plug)
-			}
-		}
-	}
-	buffer_view_removed :: proc(plug: ^sdk.PluginController) {
-		when !HOT_DLL {
-			sdk.FALLBACK_API.view_removed(plug)
-		} else {
-			idx := intrinsics.atomic_load_explicit(&ctx.idx, .Acquire)
-			if idx < 0 || idx >= len(ctx.apis) || ctx.apis[idx].view_removed == nil {
-				sdk.FALLBACK_API.view_removed(plug)
-			} else {
-				ctx.apis[idx].view_removed(plug)
-			}
-		}
-	}
-	buffer_view_resized :: proc(plug: ^sdk.PluginController, rect: sdk.RectI32) {
-		when !HOT_DLL {
-			sdk.FALLBACK_API.view_resized(plug, rect)
-		} else {
-			idx := intrinsics.atomic_load_explicit(&ctx.idx, .Acquire)
-			if idx < 0 || idx >= len(ctx.apis) || ctx.apis[idx].view_resized == nil {
-				sdk.FALLBACK_API.view_resized(plug, rect)
-			} else {
-				ctx.apis[idx].view_resized(plug, rect)
-			}
-		}
-	}
-
-	buffer_state_changed :: proc(plug: ^sdk.PluginController) {
-		when !HOT_DLL {
-			sdk.FALLBACK_API.state_changed(plug)
-		} else {
-			idx := intrinsics.atomic_load_explicit(&ctx.idx, .Acquire)
-			if idx < 0 || idx >= len(ctx.apis) || ctx.apis[idx].state_changed == nil {
-				sdk.FALLBACK_API.state_changed(plug)
-			} else {
-				ctx.apis[idx].state_changed(plug)
-			}
-		}
-	}
-
-	buffer_setup_processor :: proc(plug: ^sdk.PluginProcessor) -> rawptr {
-		when !HOT_DLL {
-			return sdk.FALLBACK_API.setup_processor(plug)
-		} else {
-			idx := intrinsics.atomic_load_explicit(&ctx.idx, .Acquire)
-			if idx < 0 || idx >= len(ctx.apis) || ctx.apis[idx].setup_processor == nil {
-				return sdk.FALLBACK_API.setup_processor(plug)
-			} else {
-				return ctx.apis[idx].setup_processor(plug)
-			}
-		}
-	}
-	buffer_process_audio :: proc(plug: ^sdk.PluginProcessor) {
-		when !HOT_DLL {
-			sdk.FALLBACK_API.process_audio(plug)
-		} else {
-			idx := intrinsics.atomic_load_explicit(&ctx.idx, .Acquire)
-			if idx < 0 || idx >= len(ctx.apis) || ctx.apis[idx].process_audio == nil {
-				sdk.FALLBACK_API.process_audio(plug)
-			} else {
-				ctx.apis[idx].process_audio(plug)
-			}
-		}
-	}
-	buffer_get_latency_samples :: proc(plug: ^sdk.PluginProcessor) -> u32 {
-		when !HOT_DLL {
-			return sdk.FALLBACK_API.get_latency_samples(plug)
-		} else {
-			idx := intrinsics.atomic_load_explicit(&ctx.idx, .Acquire)
-			if idx < 0 || idx >= len(ctx.apis) || ctx.apis[idx].get_latency_samples == nil {
-				return sdk.FALLBACK_API.get_latency_samples(plug)
-			} else {
-				return ctx.apis[idx].get_latency_samples(plug)
-			}
-		}
-	}
-	buffer_get_tail_samples :: proc(plug: ^sdk.PluginProcessor) -> u32 {
-		when !HOT_DLL {
-			return sdk.FALLBACK_API.get_tail_samples(plug)
-		} else {
-			idx := intrinsics.atomic_load_explicit(&ctx.idx, .Acquire)
-			if idx < 0 || idx >= len(ctx.apis) || ctx.apis[idx].get_tail_samples == nil {
-				return sdk.FALLBACK_API.get_tail_samples(plug)
-			} else {
-				return ctx.apis[idx].get_tail_samples(plug)
-			}
-		}
-	}
-	buffer_reset :: proc(plug: ^sdk.PluginProcessor) {
-		when !HOT_DLL {
-			sdk.FALLBACK_API.reset(plug)
-		} else {
-			idx := intrinsics.atomic_load_explicit(&ctx.idx, .Acquire)
-			if idx < 0 || idx >= len(ctx.apis) || ctx.apis[idx].reset == nil {
-				sdk.FALLBACK_API.reset(plug)
-			} else {
-				ctx.apis[idx].reset(plug)
-			}
-		}
-	}
-}
-
-hotload_generation :: proc() -> u64 {
-	return intrinsics.atomic_load_explicit(&ctx.generation, .Acquire)
 }
 
 hotload_deinit :: proc() {
@@ -266,28 +112,36 @@ hotload_deinit :: proc() {
 		ctx.hotload_thread = nil
 	}
 
+	intrinsics.atomic_store_explicit(&ctx.active_slot, -1, .Release)
+	for i in 0 ..< NUM_DLLS {
+		if ctx.libs[i] != nil {
+			dynlib.unload_library(ctx.libs[i])
+			ctx.libs[i] = nil
+		}
+		ctx.slots[i] = {}
+	}
+
 	buf: [512]u8
-	for i in ctx.suffixes {
-		if i == 0 do continue
-		old_slot_filename := fmt.bprintf(buf[:], ctx.hotloaded_dll_fmt, i)
+	for &suffix in ctx.suffixes {
+		if suffix == 0 do continue
+		old_slot_filename := fmt.bprintf(buf[:], ctx.hotloaded_dll_fmt, suffix)
 		fail := os.remove(old_slot_filename)
 		if fail != nil && fail != .Not_Exist {
 			log.error("Failed to remove old hotloaded dll", old_slot_filename, "err:", fail)
 		}
 		when ODIN_DEBUG do _remove_debug_info(old_slot_filename)
+		suffix = 0
 	}
 
 	ctx.initialized = false
 }
 
-//////////////
-// internal //
-//////////////
+// Internal
 
 _close_and_copy_dll :: proc(to_idx: int, new_dll_path: string) -> bool {
 	buf: [512]u8
 
-	ctx.apis[to_idx] = sdk.PluginApi{}
+	ctx.slots[to_idx] = {}
 	defer free_all(context.temp_allocator)
 
 	if ctx.libs[to_idx] != nil {
@@ -301,13 +155,14 @@ _close_and_copy_dll :: proc(to_idx: int, new_dll_path: string) -> bool {
 		log.info("No hotloaded library to unload")
 	}
 
-	old_slot_filename := fmt.bprintf(buf[:], ctx.hotloaded_dll_fmt, ctx.suffixes[to_idx])
-
-	fail := os.remove(old_slot_filename)
-	if fail != nil && fail != .Not_Exist {
-		log.error("Failed to remove old hotloaded dll", old_slot_filename, "err:", fail)
+	if ctx.suffixes[to_idx] != 0 {
+		old_slot_filename := fmt.bprintf(buf[:], ctx.hotloaded_dll_fmt, ctx.suffixes[to_idx])
+		fail := os.remove(old_slot_filename)
+		if fail != nil && fail != .Not_Exist {
+			log.error("Failed to remove old hotloaded dll", old_slot_filename, "err:", fail)
+		}
+		when ODIN_DEBUG do _remove_debug_info(old_slot_filename)
 	}
-	when ODIN_DEBUG do _remove_debug_info(old_slot_filename)
 
 	err := os.copy_file(new_dll_path, ctx.lindale_hot_dll)
 	if err == nil {
@@ -351,8 +206,6 @@ _remove_debug_info :: proc(dll_path: string) {
 _hotreload_thread_proc :: proc(t: ^thread.Thread) {
 	context.logger = get_mutex_logger(.HotReload)
 
-	if !_load_api() do log.error("FAILED to load hotloaded dll on startup")
-
 	for intrinsics.atomic_load_explicit(&ctx.running, .Acquire) {
 		modification_time, err := os.last_write_time_by_name(ctx.lindale_hot_dll)
 		if err != nil {
@@ -382,7 +235,7 @@ _load_api :: proc() -> bool {
 		return false
 	}
 
-	buf:[512]u8
+	buf: [512]u8
 	next_dll := fmt.bprintf(buf[:], ctx.hotloaded_dll_fmt, ctx.dll_suffix)
 	// if for some reason we can't delete an old dll stuck in use, just skip it
 	for os.exists(next_dll) && os.remove(next_dll) != nil {
@@ -391,7 +244,8 @@ _load_api :: proc() -> bool {
 	}
 	log.info("next dll:", next_dll)
 
-	next_idx := (ctx.idx + 1) % NUM_DLLS
+	cur_idx := ctx.active_slot
+	next_idx := 0 if cur_idx < 0 else (cur_idx + 1) % NUM_DLLS
 
 	if !_close_and_copy_dll(next_idx, next_dll) {
 		log.error("Failed to copy hotloaded dll")
@@ -407,24 +261,32 @@ _load_api :: proc() -> bool {
 			get_plugin_api := cast(proc() -> sdk.PluginApi)ptr
 			api := get_plugin_api()
 			// live instances locked their param tables, so a reload can't change them
-			cur := ctx.apis[ctx.idx]
-			if cur.get_plugin_descriptor != nil && !param_descs_compatible(cur.get_plugin_descriptor().params, api.get_plugin_descriptor().params) {
-				log.error("Hot reload refused! Params changed, which requires the plugin to be restarted")
-				dynlib.unload_library(lib)
-				// don't retry until the next build
-				ctx.dll_last_mod_time = modification_time
-				return false
+			if cur_idx >= 0 {
+				cur := ctx.slots[cur_idx].api
+				if cur.get_plugin_descriptor != nil && !param_descs_compatible(cur.get_plugin_descriptor().params, api.get_plugin_descriptor().params) {
+					log.error("Hot reload refused! Params changed, which requires the plugin to be restarted")
+					dynlib.unload_library(lib)
+					os.remove(next_dll)
+					when ODIN_DEBUG do _remove_debug_info(next_dll)
+					// don't retry until the next build
+					ctx.dll_last_mod_time = modification_time
+					return false
+				}
 			}
-			ctx.apis[next_idx] = api
+			gen := ctx.next_generation
+			ctx.next_generation += 1
+			ctx.slots[next_idx] = {api = api, generation = gen}
 			ctx.libs[next_idx] = lib
 			ctx.suffixes[next_idx] = ctx.dll_suffix
 			ctx.dll_suffix += 1
-			intrinsics.atomic_store_explicit(&ctx.idx, next_idx, .Release)
-			intrinsics.atomic_store_explicit(&ctx.generation, ctx.generation + 1, .Release)
+			intrinsics.atomic_store_explicit(&ctx.active_slot, next_idx, .Release)
 			// no atomic needed, only called from hotload thread besides first load
 			ctx.dll_last_mod_time = modification_time
 			return true
 		}
+		dynlib.unload_library(lib)
+		os.remove(next_dll)
+		when ODIN_DEBUG do _remove_debug_info(next_dll)
 	}
 
 	log.error("couldnt initialize symbols")

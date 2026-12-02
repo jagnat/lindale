@@ -23,7 +23,6 @@ import "base:intrinsics"
 import "core:log"
 import "core:time"
 import "core:crypto/hash"
-import vm "core:mem/virtual"
 
 import "../thirdparty/vst3"
 
@@ -57,7 +56,6 @@ LindalePluginFactory :: struct {
 }
 
 plugin_factory: LindalePluginFactory
-plugin_api: sdk.PluginApi
 
 when ODIN_OS == .Darwin {
 	@export bundleEntry :: proc "system" (bundle_ref: rawptr) -> c.bool {
@@ -118,10 +116,7 @@ LindaleProcessor :: struct {
 
 	controller_link: ^LindaleController,
 
-	plugin: sdk.PluginProcessor,
-	host_ctx: bridge.HostContext,
-	params: hs.ParamTable,
-	param_values: bridge.ParamValues,
+	rt: hs.ProcessorRuntime,
 	bypass_param_idx: int,
 	bypassed: bool,
 	state: hs.StateStore,
@@ -134,10 +129,6 @@ LindaleProcessor :: struct {
 	host_application: ^vst3.IHostApplication,
 	host_context: ^vst3.FUnknown,
 	ctx: runtime.Context,
-
-	frame_temp: runtime.Default_Temp_Allocator,
-	session_arena: vm.Arena,
-	last_generation: u64,
 }
 
 BYPASS_PARAM_DESC :: bridge.ParamDescriptor {
@@ -224,28 +215,13 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 	processor.ctx.logger = hs.get_mutex_logger(.Processor)
 
 	// Params are locked here, bypass is appended after the plugin's
-	params_ok := hs.param_table_init(&processor.params, plugin_api.get_plugin_descriptor().params, {BYPASS_PARAM_DESC})
+	mod := hs.hotload_current()
+	params_ok := hs.processor_runtime_init(&processor.rt, mod, {BYPASS_PARAM_DESC})
 	assert(params_ok, "invalid param table, see log")
-	processor.bypass_param_idx = processor.params.plugin_count
-	processor.param_values.values = make([]f64, len(processor.params.descs))
-	for desc, i in processor.params.descs {
-		processor.param_values.values[i] = desc.default_value
-	}
+	processor.bypass_param_idx = processor.rt.params.plugin_count
+	processor.ctx.temp_allocator = processor.rt.host_ctx.frame_allocator
 
-	processor.host_ctx.persistent_allocator = context.allocator
-
-	runtime.default_temp_allocator_init(&processor.frame_temp, 1024 * 1024, processor.host_ctx.persistent_allocator)
-	processor.host_ctx.frame_allocator = runtime.default_temp_allocator(&processor.frame_temp)
-	processor.ctx.temp_allocator = processor.host_ctx.frame_allocator
-
-	sess_err := vm.arena_init_growing(&processor.session_arena)
-	assert(sess_err == .None)
-	processor.host_ctx.session_allocator = vm.arena_allocator(&processor.session_arena)
-
-	processor.host_ctx.params = &processor.param_values
 	hs.state_store_init(&processor.state)
-	processor.plugin.host = &processor.host_ctx
-	sdk.plugin_init_processor(&processor.plugin)
 
 	return processor
 
@@ -268,14 +244,14 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 			return vst3.kNoInterface
 		}
 
-		this.ref_count += 1
+		intrinsics.atomic_add(&this.ref_count, 1)
 
 		return vst3.kResultOk
 	}
 
 	lp_releaseImplementation :: proc(this: ^LindaleProcessor) -> u32 {
-		this.ref_count -= 1
-		if this.ref_count == 0 {
+		remaining := intrinsics.atomic_sub(&this.ref_count, 1) - 1
+		if remaining == 0 {
 			log.info("LindaleProcessor teardown")
 			// in case the host released without disconnecting
 			unlink_peers(this, this.controller_link)
@@ -285,12 +261,12 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 			if this.host_context != nil {
 				this.host_context->release()
 			}
-			runtime.default_temp_allocator_destroy(&this.frame_temp)
-			vm.arena_destroy(&this.session_arena)
+			hs.state_store_destroy(&this.state)
+			hs.processor_runtime_destroy(&this.rt)
 			free(this)
 			return 0
 		}
-		return this.ref_count
+		return remaining
 	}
 
 	// IComponent
@@ -305,8 +281,7 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 		processor := container_of(cast(^vst3.IComponent)this, LindaleProcessor, "component")
 		context = processor.ctx
 		log.info("lp_comp_addRef")
-		processor.ref_count += 1
-		return processor.ref_count
+		return intrinsics.atomic_add(&processor.ref_count, 1) + 1
 	}
 	lp_comp_release :: proc "system" (this: rawptr) -> u32 {
 		processor := container_of(cast(^vst3.IComponent)this, LindaleProcessor, "component")
@@ -415,8 +390,8 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 	lp_comp_setActive :: proc "system" (this: rawptr, state: vst3.TBool) -> vst3.TResult {
 		processor := container_of(cast(^vst3.IComponent)this, LindaleProcessor, "component")
 		context = processor.ctx
-		if state == 0 && plugin_api.reset != nil {
-			plugin_api.reset(&processor.plugin)
+		if state == 0 && processor.rt.active_mod.api.reset != nil {
+			processor.rt.active_mod.api.reset(&processor.rt.plugin)
 		}
 		return vst3.kResultOk
 	}
@@ -431,14 +406,14 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 		defer delete(data)
 		bytes_read: i32
 		state.read(state, raw_data(data), i32(end_pos), &bytes_read)
-		if !hs.deserialize_state(&processor.params, &processor.param_values, &processor.state, data[:bytes_read]) do return vst3.kResultFalse
+		if !hs.deserialize_state(&processor.rt.params, &processor.rt.param_values, &processor.state, data[:bytes_read]) do return vst3.kResultFalse
 		intrinsics.atomic_store(&processor.state_dirty, true)
 		return vst3.kResultOk
 	}
 	lp_comp_getState :: proc "system" (this: rawptr, state: ^vst3.IBStream) -> vst3.TResult {
 		processor := container_of(cast(^vst3.IComponent)this, LindaleProcessor, "component")
 		context = processor.ctx
-		data := hs.serialize_state(&processor.params, &processor.param_values, &processor.state)
+		data := hs.serialize_state(&processor.rt.params, &processor.rt.param_values, &processor.state)
 		defer delete(data)
 		written: i32
 		state.write(state, raw_data(data), i32(len(data)), &written)
@@ -457,8 +432,7 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 		processor := container_of(cast(^vst3.IAudioProcessor)this, LindaleProcessor, "audio_processor")
 		context = processor.ctx
 		log.info("lp_ap_addRef")
-		processor.ref_count += 1
-		return processor.ref_count
+		return intrinsics.atomic_add(&processor.ref_count, 1) + 1
 	}
 	lp_ap_release :: proc "system" (this: rawptr) -> u32 {
 		processor := container_of(cast(^vst3.IAudioProcessor)this, LindaleProcessor, "audio_processor")
@@ -477,7 +451,7 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 	) -> vst3.TResult {
 		processor := container_of(cast(^vst3.IAudioProcessor)this, LindaleProcessor, "audio_processor")
 		context = processor.ctx
-		desc := plugin_api.get_plugin_descriptor()
+		desc := processor.rt.active_mod.api.get_plugin_descriptor()
 		is_instrument := desc.plugin_type == .Instrument
 
 		reject :: proc(processor: ^LindaleProcessor, max_channels: int, is_instrument: bool) -> vst3.TResult {
@@ -535,17 +509,14 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 	lp_ap_getLatencySamples :: proc "system" (this: rawptr) -> u32 {
 		processor := container_of(cast(^vst3.IAudioProcessor)this, LindaleProcessor, "audio_processor")
 		context = processor.ctx
-		return plugin_api.get_latency_samples(&processor.plugin)
+		return processor.rt.active_mod.api.get_latency_samples(&processor.rt.plugin)
 	}
 	lp_ap_setupProcessing :: proc "system" (this: rawptr, setup: ^vst3.ProcessSetup) -> vst3.TResult {
 		processor := container_of(cast(^vst3.IAudioProcessor)this, LindaleProcessor, "audio_processor")
 		context = processor.ctx
 		log.info("lp_ap_setupProcessing")
 
-		processor.plugin.audio_processor.sample_rate = setup.sampleRate
-		processor.plugin.audio_processor.max_block_size = setup.maxSamplesPerBlock
-		vm.arena_free_all(&processor.session_arena)
-		plugin_api.setup_processor(&processor.plugin)
+		hs.processor_runtime_setup(&processor.rt, setup.sampleRate, setup.maxSamplesPerBlock)
 
 		return vst3.kResultOk
 	}
@@ -555,6 +526,15 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 	lp_ap_process :: proc "system" (this: rawptr, data: ^vst3.ProcessData) -> vst3.TResult {
 		processor := container_of(cast(^vst3.IAudioProcessor)this, LindaleProcessor, "audio_processor")
 		context = processor.ctx
+		defer hs.processor_runtime_end_block(&processor.rt)
+
+		audio_context := processor.rt.plugin.audio_processor
+		if data.processContext != nil {
+			audio_context.sample_rate = data.processContext.sampleRate
+		}
+
+		// Snapshot hot module and handle reload before populating per-block context
+		mod := hs.processor_runtime_begin_block(&processor.rt)
 
 		num_samples := data.numSamples
 		num_inputs := data.numInputs
@@ -562,9 +542,6 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 		outputs := data.outputs
 		inputs := data.inputs
 
-		param_changes := make([][64]sdk.ParameterChange, len(processor.params.descs), context.temp_allocator)
-
-		audio_context := processor.plugin.audio_processor
 		if data.processContext != nil {
 			pc := data.processContext
 			audio_context.sample_rate = pc.sampleRate
@@ -607,23 +584,13 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 			}
 		}
 
-		// Clear stale param_changes slices (they pointed into previous call's temp memory)
-		for i in 0 ..< len(audio_context.param_changes) {
-			audio_context.param_changes[i] = nil
-		}
-
-		// Reset change indices for param advancement
-		for i in 0 ..< len(audio_context.change_indices) {
-			audio_context.change_indices[i] = 0
-		}
-
 		// Fetch parameter updates: convert normalized host values to plain before storing
 		if data.inputParameterChanges != nil && data.inputParameterChanges.lpVtbl != nil {
 			param_count := data.inputParameterChanges->getParameterCount()
 			for i in 0..<param_count {
 				param_queue := data.inputParameterChanges->getParameterData(i)
 				if param_queue != nil && param_queue.lpVtbl != nil {
-					param_idx, known := hs.param_index_by_host_id(&processor.params, param_queue->getParameterId())
+					param_idx, known := hs.param_index_by_host_id(&processor.rt.params, param_queue->getParameterId())
 					if !known do continue
 
 					// Bypass param is handled by the static layer, not forwarded
@@ -634,29 +601,30 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 							norm_param: f64
 							param_queue->getPoint(point_count - 1, &sample_offs, &norm_param)
 							processor.bypassed = norm_param > 0.5
-							processor.param_values.values[param_idx] = norm_param > 0.5 ? 1.0 : 0.0
+							processor.rt.param_values.values[param_idx] = norm_param > 0.5 ? 1.0 : 0.0
 						}
 						continue
 					}
 
 					point_count := param_queue->getPointCount()
 					if point_count > 0 {
+						changes := make([]sdk.ParameterChange, point_count, context.temp_allocator)
 						actual_count := 0
-						for i in 0..< point_count {
+						for j in 0..< point_count {
 							sample_offs: i32
-							norm_param : f64
-							result := param_queue->getPoint(i, &sample_offs, &norm_param)
+							norm_param: f64
+							result := param_queue->getPoint(j, &sample_offs, &norm_param)
 							if result == vst3.kResultOk {
-								plain_val := bridge.normalized_to_param(norm_param, processor.params.descs[param_idx])
-								processor.param_values.values[param_idx] = plain_val
-								param_changes[param_idx][actual_count] = sdk.ParameterChange {
+								plain_val := bridge.normalized_to_param(norm_param, processor.rt.params.descs[param_idx])
+								processor.rt.param_values.values[param_idx] = plain_val
+								changes[actual_count] = sdk.ParameterChange {
 									sample_offset = sample_offs,
 									value = plain_val,
 								}
 								actual_count += 1
 							}
 						}
-						audio_context.param_changes[param_idx] = param_changes[param_idx][:actual_count]
+						audio_context.param_changes[param_idx] = changes[:actual_count]
 					}
 				}
 			}
@@ -664,11 +632,12 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 
 		// Restored state reaches smoothers as a change at sample 0, unless the host also moved the param this block
 		if intrinsics.atomic_exchange(&processor.state_dirty, false) {
-			processor.bypassed = processor.param_values.values[processor.bypass_param_idx] > 0.5
+			processor.bypassed = processor.rt.param_values.values[processor.bypass_param_idx] > 0.5
+			dirty_changes := make([]sdk.ParameterChange, len(audio_context.param_changes), context.temp_allocator)
 			for i in 0 ..< len(audio_context.param_changes) {
 				if len(audio_context.param_changes[i]) > 0 do continue
-				param_changes[i][0] = {sample_offset = 0, value = processor.param_values.values[i]}
-				audio_context.param_changes[i] = param_changes[i][:1]
+				dirty_changes[i] = {sample_offset = 0, value = processor.rt.param_values.values[i]}
+				audio_context.param_changes[i] = dirty_changes[i:i + 1]
 			}
 		}
 
@@ -750,22 +719,14 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 			}
 		}
 
-		gen := hs.hotload_generation()
-		if gen != processor.last_generation {
-			processor.host_ctx.generation = gen
-			processor.last_generation = gen
-			vm.arena_free_all(&processor.session_arena)
-			plugin_api.setup_processor(&processor.plugin)
-		}
-
 		audio_context.num_channels = 0
 		audio_context.num_samples = 0
 
 		// Write flat f32 buffer slices into the audio context (bus 0 only)
-		desc := plugin_api.get_plugin_descriptor()
+		max_channels := processor.rt.max_channels
 		if num_outputs > 0 {
 			output := outputs[0]
-			nc := min(int(output.numChannels), desc.max_channels)
+			nc := min(int(output.numChannels), max_channels)
 			audio_context.num_channels = nc
 			audio_context.num_samples = int(num_samples)
 			for c in 0 ..< nc {
@@ -780,12 +741,12 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 			}
 		}
 		// cleared first so a narrower input bus can't leave stale slices from an earlier call
-		for c in 0 ..< desc.max_channels {
+		for c in 0 ..< max_channels {
 			audio_context.inputs[c] = nil
 		}
 		if num_inputs > 0 {
 			input := inputs[0]
-			nc := min(int(input.numChannels), desc.max_channels)
+			nc := min(int(input.numChannels), max_channels)
 			for c in 0 ..< nc {
 				audio_context.inputs[c] = input.channelBuffers32[c][:num_samples]
 			}
@@ -816,19 +777,17 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 					}
 				}
 			}
-			free_all(context.temp_allocator)
 			return vst3.kResultOk
 		}
 
-		plugin_api.process_audio(&processor.plugin)
-		free_all(context.temp_allocator)
+		mod.api.process_audio(&processor.rt.plugin)
 
 		return vst3.kResultOk
 	}
 	lp_ap_getTailSamples :: proc "system" (this: rawptr) -> u32 {
 		processor := container_of(cast(^vst3.IAudioProcessor)this, LindaleProcessor, "audio_processor")
 		context = processor.ctx
-		return plugin_api.get_tail_samples(&processor.plugin)
+		return processor.rt.active_mod.api.get_tail_samples(&processor.rt.plugin)
 	}
 
 	// IProcessContextRequirements
@@ -844,8 +803,7 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 		processor := container_of(cast(^vst3.IProcessContextRequirements)this, LindaleProcessor, "process_context_requirements")
 		context = processor.ctx
 		log.info("lp_pcr_addRef")
-		processor.ref_count += 1
-		return processor.ref_count
+		return intrinsics.atomic_add(&processor.ref_count, 1) + 1
 	}
 
 	lp_pcr_release :: proc "system" (this: rawptr) -> u32 {
@@ -880,8 +838,7 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 		processor := container_of(cast(^vst3.IConnectionPoint)this, LindaleProcessor, "connection_point")
 		context = processor.ctx
 		log.info("lp_cp_addRef")
-		processor.ref_count += 1
-		return processor.ref_count
+		return intrinsics.atomic_add(&processor.ref_count, 1) + 1
 	}
 	lp_cp_release :: proc "system" (this: rawptr) -> u32 {
 		processor := container_of(cast(^vst3.IConnectionPoint)this, LindaleProcessor, "connection_point")
@@ -905,7 +862,7 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 		return vst3.kResultOk
 	}
 	// Notify may run on any thread: funnel anything bound for the audio path through a
-	// lock-free queue drained at the top of lp_ap_process, never touch processor.plugin here.
+	// lock-free queue drained at the top of lp_ap_process, never touch processor.rt.plugin here.
 	lp_cp_notify :: proc "system" (this: rawptr, message: ^vst3.IMessage) -> vst3.TResult {
 		processor := container_of(cast(^vst3.IConnectionPoint)this, LindaleProcessor, "connection_point")
 		context = processor.ctx
@@ -916,9 +873,7 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 				if val != 0 {
 					processor.controller_link = transmute(^LindaleController)(val)
 					processor.controller_link.processor_link = processor
-					// Wire up user-visible links
-					processor.plugin.controller_peer = &processor.controller_link.plugin
-					processor.controller_link.plugin.processor_peer = &processor.plugin
+					hs.controller_runtime_set_peer(&processor.controller_link.rt, &processor.rt)
 
 					log.info("Notify: Link to controller established in processor notify.")
 				}
@@ -933,11 +888,10 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 unlink_peers :: proc(processor: ^LindaleProcessor, controller: ^LindaleController) {
 	if processor != nil {
 		processor.controller_link = nil
-		processor.plugin.controller_peer = nil
 	}
 	if controller != nil {
 		controller.processor_link = nil
-		controller.plugin.processor_peer = nil
+		hs.controller_runtime_set_peer(&controller.rt, nil)
 	}
 }
 
@@ -953,12 +907,8 @@ LindaleController :: struct {
 
 	processor_link: ^LindaleProcessor,
 
-	plugin: sdk.PluginController,
-	host_ctx: bridge.HostContext,
-	platform_api: bridge.PlatformApi,
+	rt: hs.ControllerRuntime,
 	host_api: bridge.HostApi,
-	params: hs.ParamTable,
-	param_values: bridge.ParamValues,
 	bypass_param_idx: int,
 
 	peer: ^vst3.IConnectionPoint,
@@ -967,11 +917,6 @@ LindaleController :: struct {
 	component_handler: ^vst3.IComponentHandler,
 	ctx: runtime.Context,
 	view: LindaleView,
-	view_config: sdk.ViewConfig,
-
-	frame_temp: runtime.Default_Temp_Allocator,
-	session_arena: vm.Arena,
-	last_generation: u64,
 }
 
 create_lindale_controller :: proc () -> ^LindaleController {
@@ -1028,26 +973,6 @@ create_lindale_controller :: proc () -> ^LindaleController {
 	controller.ctx = context
 	controller.ctx.logger = hs.get_mutex_logger(.Controller)
 
-	// Params are locked here, bypass is appended after the plugin's
-	params_ok := hs.param_table_init(&controller.params, plugin_api.get_plugin_descriptor().params, {BYPASS_PARAM_DESC})
-	assert(params_ok, "invalid param table, see log")
-	controller.bypass_param_idx = controller.params.plugin_count
-	controller.param_values.values = make([]f64, len(controller.params.descs))
-	for desc, i in controller.params.descs {
-		controller.param_values.values[i] = desc.default_value
-	}
-
-	controller.host_ctx.persistent_allocator = context.allocator
-
-	runtime.default_temp_allocator_init(&controller.frame_temp, 4 * 1024 * 1024, controller.host_ctx.persistent_allocator)
-	controller.host_ctx.frame_allocator = runtime.default_temp_allocator(&controller.frame_temp)
-	controller.ctx.temp_allocator = controller.host_ctx.frame_allocator
-
-	sess_err := vm.arena_init_growing(&controller.session_arena)
-	assert(sess_err == .None)
-	controller.host_ctx.session_allocator = vm.arena_allocator(&controller.session_arena)
-
-	controller.host_ctx.params = &controller.param_values
 	controller.host_api = bridge.HostApi {
 		ctx = bridge.HostHandle(controller),
 		param_edit_start = lc_host_param_edit_start,
@@ -1056,22 +981,22 @@ create_lindale_controller :: proc () -> ^LindaleController {
 		state_set = lc_host_state_set,
 		state_get = lc_host_state_get,
 	}
-	controller.host_ctx.host_api = &controller.host_api
-	controller.plugin.host = &controller.host_ctx
 
-	controller.view_config = sdk.resolve_view_config(plugin_api.get_plugin_descriptor().view)
-	controller.plugin.view_bounds = {0, 0, controller.view_config.default_width, controller.view_config.default_height}
-
-	plugin_api.setup_controller(&controller.plugin)
+	// Params are locked here, bypass is appended after the plugin's
+	mod := hs.hotload_current()
+	params_ok := hs.controller_runtime_init(&controller.rt, mod, {BYPASS_PARAM_DESC}, &controller.host_api)
+	assert(params_ok, "invalid param table, see log")
+	controller.bypass_param_idx = controller.rt.params.plugin_count
+	controller.ctx.temp_allocator = controller.rt.host_ctx.frame_allocator
 
 	return controller
 
 	lc_lookup_host_id :: proc(controller: ^LindaleController, param_index: i32) -> (u32, bool) {
-		if param_index < 0 || int(param_index) >= len(controller.params.host_ids) {
+		if param_index < 0 || int(param_index) >= len(controller.rt.params.host_ids) {
 			log.errorf("param index %v out of range", param_index)
 			return 0, false
 		}
-		return controller.params.host_ids[param_index], true
+		return controller.rt.params.host_ids[param_index], true
 	}
 
 	lc_host_param_edit_start :: proc(ctx: bridge.HostHandle, param_index: i32) {
@@ -1127,28 +1052,33 @@ create_lindale_controller :: proc () -> ^LindaleController {
 			return vst3.kNoInterface
 		}
 
-		this.ref_count += 1
+		intrinsics.atomic_add(&this.ref_count, 1)
 		return vst3.kResultOk
 	}
 
 	lc_releaseImplementation :: proc(this: ^LindaleController) -> u32 {
-		this.ref_count -= 1
-		if this.ref_count == 0 {
+		remaining := intrinsics.atomic_sub(&this.ref_count, 1) - 1
+		if remaining == 0 {
 			log.info("LindaleController teardown")
 			// in case the host released without disconnecting
 			unlink_peers(this.processor_link, this)
+			if this.view.timer != nil {
+				plat.timer_stop(this.view.timer)
+				free(this.view.timer)
+				this.view.timer = nil
+			}
+			hs.controller_runtime_detach_view(&this.rt)
 			if this.host_application != nil {
 				this.host_application->release()
 			}
 			if this.host_context != nil {
 				this.host_context->release()
 			}
-			runtime.default_temp_allocator_destroy(&this.frame_temp)
-			vm.arena_destroy(&this.session_arena)
+			hs.controller_runtime_destroy(&this.rt)
 			free(this)
 			return 0
 		}
-		return this.ref_count
+		return remaining
 	}
 
 	// EditController
@@ -1163,8 +1093,7 @@ create_lindale_controller :: proc () -> ^LindaleController {
 		controller := container_of(cast(^vst3.IEditController)this, LindaleController, "edit_controller")
 		context = controller.ctx
 		log.info("lc_ec_addRef")
-		controller.ref_count += 1
-		return controller.ref_count
+		return intrinsics.atomic_add(&controller.ref_count, 1) + 1
 	}
 	lc_ec_release :: proc "system" (this: rawptr) -> u32 {
 		controller := container_of(cast(^vst3.IEditController)this, LindaleController, "edit_controller")
@@ -1201,8 +1130,8 @@ create_lindale_controller :: proc () -> ^LindaleController {
 		bytes_read: i32
 		state.read(state, raw_data(data), i32(end_pos), &bytes_read)
 		// the processor already holds the state_get data, the controller only needs params
-		if !hs.deserialize_state(&controller.params, &controller.param_values, nil, data[:bytes_read]) do return vst3.kResultFalse
-		plugin_api.state_changed(&controller.plugin)
+		if !hs.deserialize_state(&controller.rt.params, &controller.rt.param_values, nil, data[:bytes_read]) do return vst3.kResultFalse
+		controller.rt.active_mod.api.state_changed(&controller.rt.plugin)
 		return vst3.kResultOk
 	}
 	lc_ec_setState :: proc "system" (this: rawptr, state: ^ vst3.IBStream) -> vst3.TResult {
@@ -1213,17 +1142,17 @@ create_lindale_controller :: proc () -> ^LindaleController {
 	}
 	lc_ec_getParameterCount :: proc "system" (this: rawptr) -> i32 {
 		controller := container_of(cast(^vst3.IEditController)this, LindaleController, "edit_controller")
-		return i32(len(controller.params.descs))
+		return i32(len(controller.rt.params.descs))
 	}
 	lc_ec_getParameterInfo :: proc "system" (this: rawptr, paramIndex: i32, info: ^vst3.ParameterInfo) -> vst3.TResult {
 		controller := container_of(cast(^vst3.IEditController)this, LindaleController, "edit_controller")
 		context = controller.ctx
 
-		if paramIndex < 0 || int(paramIndex) >= len(controller.params.descs) {
+		if paramIndex < 0 || int(paramIndex) >= len(controller.rt.params.descs) {
 			return vst3.kInvalidArgument
 		}
 
-		desc := controller.params.descs[paramIndex]
+		desc := controller.rt.params.descs[paramIndex]
 
 		flags := vst3.ParameterFlagSet{}
 		if .Automatable in desc.flags do flags += {.kCanAutomate}
@@ -1236,7 +1165,7 @@ create_lindale_controller :: proc () -> ^LindaleController {
 		}
 
 		info^ = vst3.ParameterInfo {
-			id = controller.params.host_ids[paramIndex],
+			id = controller.rt.params.host_ids[paramIndex],
 			stepCount = desc.step_count,
 			defaultNormalizedValue = bridge.param_to_normalized(desc.default_value, desc),
 			unitId = vst3.kRootUnitId,
@@ -1253,9 +1182,9 @@ create_lindale_controller :: proc () -> ^LindaleController {
 		controller := container_of(cast(^vst3.IEditController)this, LindaleController, "edit_controller")
 		context = controller.ctx
 
-		idx, known := hs.param_index_by_host_id(&controller.params, id)
+		idx, known := hs.param_index_by_host_id(&controller.rt.params, id)
 		if !known do return vst3.kInvalidArgument
-		desc := controller.params.descs[idx]
+		desc := controller.rt.params.descs[idx]
 
 		buffer: [128]u8
 		plain_val := bridge.normalized_to_param(valueNormalized, desc)
@@ -1268,9 +1197,9 @@ create_lindale_controller :: proc () -> ^LindaleController {
 		controller := container_of(cast(^vst3.IEditController)this, LindaleController, "edit_controller")
 		context = controller.ctx
 
-		idx, known := hs.param_index_by_host_id(&controller.params, id)
+		idx, known := hs.param_index_by_host_id(&controller.rt.params, id)
 		if !known do return vst3.kInvalidArgument
-		desc := controller.params.descs[idx]
+		desc := controller.rt.params.descs[idx]
 
 		buffer: [128]u8
 		utf16.decode_to_utf8(buffer[:], str[:128])
@@ -1283,30 +1212,30 @@ create_lindale_controller :: proc () -> ^LindaleController {
 	lc_ec_normalizedParamToPlain :: proc "system" (this: rawptr, id: vst3.ParamID, valueNormalized: vst3.ParamValue) -> vst3.ParamValue {
 		controller := container_of(cast(^vst3.IEditController)this, LindaleController, "edit_controller")
 		context = controller.ctx
-		idx, known := hs.param_index_by_host_id(&controller.params, id)
+		idx, known := hs.param_index_by_host_id(&controller.rt.params, id)
 		if !known do return valueNormalized
-		return bridge.normalized_to_param(valueNormalized, controller.params.descs[idx])
+		return bridge.normalized_to_param(valueNormalized, controller.rt.params.descs[idx])
 	}
 	lc_ec_plainParamToNormalized :: proc "system" (this: rawptr, id: vst3.ParamID, plainValue: vst3.ParamValue) -> vst3.ParamValue {
 		controller := container_of(cast(^vst3.IEditController)this, LindaleController, "edit_controller")
 		context = controller.ctx
-		idx, known := hs.param_index_by_host_id(&controller.params, id)
+		idx, known := hs.param_index_by_host_id(&controller.rt.params, id)
 		if !known do return plainValue
-		return bridge.param_to_normalized(plainValue, controller.params.descs[idx])
+		return bridge.param_to_normalized(plainValue, controller.rt.params.descs[idx])
 	}
 	lc_ec_getParamNormalized :: proc "system" (this: rawptr, id: vst3.ParamID) -> vst3.ParamValue {
 		controller := container_of(cast(^vst3.IEditController)this, LindaleController, "edit_controller")
 		context = controller.ctx
-		idx, known := hs.param_index_by_host_id(&controller.params, id)
+		idx, known := hs.param_index_by_host_id(&controller.rt.params, id)
 		if !known do return 0
-		return bridge.param_to_normalized(controller.param_values.values[idx], controller.params.descs[idx])
+		return bridge.param_to_normalized(controller.rt.param_values.values[idx], controller.rt.params.descs[idx])
 	}
 	lc_ec_setParamNormalized :: proc "system" (this: rawptr, id: vst3.ParamID, value: vst3.ParamValue) -> vst3.TResult {
 		controller := container_of(cast(^vst3.IEditController)this, LindaleController, "edit_controller")
 		context = controller.ctx
-		idx, known := hs.param_index_by_host_id(&controller.params, id)
+		idx, known := hs.param_index_by_host_id(&controller.rt.params, id)
 		if !known do return vst3.kInvalidArgument
-		controller.param_values.values[idx] = bridge.normalized_to_param(value, controller.params.descs[idx])
+		controller.rt.param_values.values[idx] = bridge.normalized_to_param(value, controller.rt.params.descs[idx])
 		return vst3.kResultOk
 	}
 	lc_ec_setComponentHandler :: proc "system" (this: rawptr, handler: ^vst3.IComponentHandler) -> vst3.TResult {
@@ -1322,7 +1251,7 @@ create_lindale_controller :: proc () -> ^LindaleController {
 			return nil
 		}
 		log.info("createView: Editor opened")
-		create_lindale_view(&controller.view, &controller.plugin)
+		create_lindale_view(&controller.view, &controller.rt.plugin)
 		return &controller.view.plugin_view
 	}
 
@@ -1338,8 +1267,7 @@ create_lindale_controller :: proc () -> ^LindaleController {
 		controller := container_of(cast(^vst3.IEditController2)this, LindaleController, "edit_controller2")
 		context = controller.ctx
 		log.info("lc_ec2_addRef")
-		controller.ref_count += 1
-		return controller.ref_count
+		return intrinsics.atomic_add(&controller.ref_count, 1) + 1
 	}
 	lc_ec2_release :: proc "system" (this: rawptr) -> u32 {
 		controller := container_of(cast(^vst3.IEditController2)this, LindaleController, "edit_controller2")
@@ -1376,8 +1304,7 @@ create_lindale_controller :: proc () -> ^LindaleController {
 		controller := container_of(cast(^vst3.IConnectionPoint)this, LindaleController, "connection_point")
 		context = controller.ctx
 		log.info("lc_cp_addRef")
-		controller.ref_count += 1
-		return controller.ref_count
+		return intrinsics.atomic_add(&controller.ref_count, 1) + 1
 	}
 	lc_cp_release :: proc "system" (this: rawptr) -> u32 {
 		controller := container_of(cast(^vst3.IConnectionPoint)this, LindaleController, "connection_point")
@@ -1394,10 +1321,9 @@ create_lindale_controller :: proc () -> ^LindaleController {
 		if other->queryInterface(&lindale_connection_cid, &processor) == vst3.kResultOk {
 			controller.processor_link = cast(^LindaleProcessor)processor
 			controller.processor_link.controller_link = controller
-			controller.plugin.processor_peer = &controller.processor_link.plugin
-			controller.processor_link.plugin.controller_peer = &controller.plugin
+			hs.controller_runtime_set_peer(&controller.rt, &controller.processor_link.rt)
 			log.info("lc_cp_connect: Connection with processor established.")
-			plugin_api.state_changed(&controller.plugin)
+			controller.rt.active_mod.api.state_changed(&controller.rt.plugin)
 		} else { // Query interface on processor failed - send message to processor instead
 			send_int_message(controller.host_application, controller.peer, "LindaleVST3EditController", transmute(i64)uintptr(controller))
 		}
@@ -1456,72 +1382,28 @@ LindaleView :: struct {
 	parent: rawptr,
 	timer: ^plat.Timer,
 
-	renderer: bridge.Renderer,
-
 	// Linux has no UI thread timer, so platform timers are polled from the host's run loop
 	run_loop: ^vst3.Linux_IRunLoop,
 	timer_handler: vst3.Linux_ITimerHandler,
 	timer_handler_vtable: vst3.Linux_ITimerHandlerVtbl,
 }
 
-MS_PER_FRAME :: 16
-
-// Publish seconds since the previous draw; clamp to throw away frames if we stall
-update_frame_dt :: proc (plug: ^sdk.PluginController) {
-	now := time.tick_now()
-	if plug.last_draw_time != (time.Tick{}) {
-		dt := f32(time.duration_seconds(time.tick_diff(plug.last_draw_time, now)))
-		plug.frame_dt = clamp(dt, 0, 0.1)
-	} else {
-		plug.frame_dt = f32(MS_PER_FRAME) / 1000
-	}
-	plug.last_draw_time = now
-}
-
 timer_proc :: proc (timer: ^plat.Timer) {
 	view := cast(^LindaleView)timer.data
-	if view.renderer == nil do return
+	if view.controller.rt.renderer == nil do return
 
 	// Only draw if enough time has passed since last draw (avoid fighting with input callback)
-	MIN_FRAME_INTERVAL :: MS_PER_FRAME * time.Millisecond
+	MIN_FRAME_INTERVAL :: hs.MS_PER_FRAME * time.Millisecond
 	elapsed := time.tick_since(view.plugin.last_draw_time)
 	if elapsed < MIN_FRAME_INTERVAL do return
 
-	// Check for hot-reload generation change
-	gen := hs.hotload_generation()
-	if gen != view.controller.last_generation {
-		view.controller.host_ctx.generation = gen
-		view.controller.last_generation = gen
-		vm.arena_free_all(&view.controller.session_arena)
-		plugin_api.setup_controller(&view.controller.plugin)
-		if view.controller.processor_link != nil do plugin_api.state_changed(&view.controller.plugin)
-	}
-
-	update_frame_dt(view.plugin)
-	plugin_api.draw(view.plugin)
-
-	free_all(context.temp_allocator)
+	hs.controller_runtime_frame(&view.controller.rt, view.controller.processor_link != nil)
 }
 
 repaint_callback :: proc "c" (data: rawptr) {
 	view := cast(^LindaleView)data
 	context = view.ctx
-	if view.renderer == nil do return
-
-	// Check for hot-reload generation change
-	gen := hs.hotload_generation()
-	if gen != view.controller.last_generation {
-		view.controller.host_ctx.generation = gen
-		view.controller.last_generation = gen
-		vm.arena_free_all(&view.controller.session_arena)
-		plugin_api.setup_controller(&view.controller.plugin)
-		if view.controller.processor_link != nil do plugin_api.state_changed(&view.controller.plugin)
-	}
-
-	update_frame_dt(view.plugin)
-	plugin_api.draw(view.plugin)
-
-	free_all(context.temp_allocator)
+	hs.controller_runtime_frame(&view.controller.rt, view.controller.processor_link != nil)
 }
 
 create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> vst3.TResult {
@@ -1553,7 +1435,9 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 	view.timer_handler.lpVtbl = &view.timer_handler_vtable
 	view.ctx = context
 	view.plugin = plug
-	view.timer = plat.timer_create(MS_PER_FRAME, timer_proc, view)
+	if view.timer == nil {
+		view.timer = plat.timer_create(hs.MS_PER_FRAME, timer_proc, view)
+	}
 	view.controller = container_of(view, LindaleController, "view")
 
 	return vst3.kResultOk
@@ -1566,7 +1450,7 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 			return vst3.kNoInterface
 		}
 
-		this.ref_count += 1
+		intrinsics.atomic_add(&this.ref_count, 1)
 		return vst3.kResultOk
 	}
 
@@ -1581,18 +1465,13 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 		view := container_of(cast(^vst3.IPlugView)this, LindaleView, "plugin_view")
 		context = view.ctx
 		log.info("lv_addRef")
-		view.ref_count += 1
-		return view.ref_count
+		return intrinsics.atomic_add(&view.ref_count, 1) + 1
 	}
 	lv_release :: proc "system" (this: rawptr) -> u32 {
 		view := container_of(cast(^vst3.IPlugView)this, LindaleView, "plugin_view")
 		context = view.ctx
 		log.info("lv_release")
-		view.ref_count -= 1
-		if view.ref_count == 0 {
-			// free(view)
-		}
-		return view.ref_count
+		return intrinsics.atomic_sub(&view.ref_count, 1) - 1
 	}
 	lv_isPlatformTypeSupported :: proc "system" (this: rawptr, type: vst3.FIDString) -> vst3.TResult {
 		when ODIN_OS == .Windows {
@@ -1631,30 +1510,10 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 
 		controller := container_of(view, LindaleController, "view")
 
-		bounds := view.plugin.view_bounds
-		view.renderer = plat.renderer_create(parent, bounds.w, bounds.h)
-
-		controller.platform_api = bridge.PlatformApi{
-			create_texture = plat.renderer_create_texture,
-			destroy_texture = plat.renderer_destroy_texture,
-			upload_texture = plat.renderer_upload_texture,
-			get_white_texture = plat.renderer_get_white_texture,
-			get_size = plat.renderer_get_size,
-			begin_frame = plat.renderer_begin_frame,
-			end_frame = plat.renderer_end_frame,
-			upload_instances = plat.renderer_upload_instances,
-			begin_pass = plat.renderer_begin_pass,
-			end_pass = plat.renderer_end_pass,
-			draw = plat.renderer_draw,
+		if !hs.controller_runtime_attach_view(&controller.rt, parent, repaint_callback, view) {
+			log.error("lv_attached failed to create renderer")
+			return vst3.kResultFalse
 		}
-		controller.host_ctx.platform = &controller.platform_api
-		controller.host_ctx.renderer = view.renderer
-		plat.renderer_set_mouse_state(view.renderer, &view.plugin.mouse)
-		plat.renderer_set_repaint_callback(view.renderer, repaint_callback, view)
-
-		controller.host_ctx.font_atlas = plat.renderer_create_texture(view.renderer, sdk.FONT_ATLAS_SIZE, sdk.FONT_ATLAS_SIZE, .R8)
-
-		plugin_api.view_attached(view.plugin)
 
 		if !plat.timer_running(view.timer) {
 			view.parent = parent
@@ -1666,7 +1525,7 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 		when ODIN_OS == .Linux {
 			if view.run_loop == nil {
 				log.error("lv_attached: host provided no IRunLoop, view will not update")
-			} else if view.run_loop->registerTimer(&view.timer_handler, MS_PER_FRAME) != vst3.kResultOk {
+			} else if view.run_loop->registerTimer(&view.timer_handler, hs.MS_PER_FRAME) != vst3.kResultOk {
 				log.error("lv_attached: registerTimer failed")
 			}
 		}
@@ -1683,13 +1542,11 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 			if view.run_loop != nil do view.run_loop->unregisterTimer(&view.timer_handler)
 		}
 
-		plat.renderer_destroy(view.renderer)
-
-		if plat.timer_running(view.timer) {
+		if view.timer != nil && plat.timer_running(view.timer) {
 			plat.timer_stop(view.timer)
 		}
 
-		plugin_api.view_removed(view.plugin)
+		hs.controller_runtime_detach_view(&view.controller.rt)
 
 		return vst3.kResultOk
 	}
@@ -1731,8 +1588,8 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 		context = view.ctx
 		rect := sdk.RectI32{0, 0, newSize.right - newSize.left, newSize.bottom - newSize.top}
 		// log.debug("lv_onSize r:", newSize.right, "l:", newSize.left, "b:", newSize.bottom, "t:", newSize.top)
-		plat.renderer_resize(view.renderer, rect.w, rect.h)
-		plugin_api.view_resized(view.plugin, rect)
+		plat.renderer_resize(view.controller.rt.renderer, rect.w, rect.h)
+		view.controller.rt.active_mod.api.view_resized(view.plugin, rect)
 		return vst3.kResultOk
 	}
 	lv_onFocus :: proc "system" (this: rawptr, state: vst3.TBool) -> vst3.TResult {
@@ -1787,14 +1644,14 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 		view := container_of(cast(^vst3.IPlugView)this, LindaleView, "plugin_view")
 		context = view.ctx
 		controller := container_of(view, LindaleController, "view")
-		return vst3.kResultTrue if controller.view_config.resizable else vst3.kResultFalse
+		return vst3.kResultTrue if controller.rt.view_config.resizable else vst3.kResultFalse
 	}
 	lv_checkSizeConstraint :: proc "system" (this: rawptr, rect: ^vst3.ViewRect) -> vst3.TResult {
 		view := container_of(cast(^vst3.IPlugView)this, LindaleView, "plugin_view")
 		context = view.ctx
 		controller := container_of(view, LindaleController, "view")
 		cur := view.plugin.view_bounds
-		clamp_to_view_config(rect, cur.w, cur.h, controller.view_config)
+		clamp_to_view_config(rect, cur.w, cur.h, controller.rt.view_config)
 		// log.debug("lv_checkSizeConstraint -> r:", rect.right, "b:", rect.bottom)
 		return vst3.kResultOk
 	}
@@ -1929,10 +1786,8 @@ clamp_to_view_config :: proc(rect: ^vst3.ViewRect, cur_w, cur_h: i32, cfg: sdk.V
 			log.debug("controllerCid: {:x}", lindale_controller_cid)
 
 			if vst3.is_same_tuid(&lindale_processor_cid, cid) {
-				processor := create_lindale_processor()
-
-				// init
 				hs.hotload_init()
+				processor := create_lindale_processor()
 
 				if vst3.is_same_tuid(&vst3.iid_IComponent, iid) {
 					log.debug("CreateInstance iComponent")
@@ -1946,6 +1801,8 @@ clamp_to_view_config :: proc(rect: ^vst3.ViewRect, cur_w, cur_h: i32, cfg: sdk.V
 					return vst3.kResultOk;
 				}
 
+				hs.state_store_destroy(&processor.state)
+				hs.processor_runtime_destroy(&processor.rt)
 				free(processor)
 
 				log.error("CreateInstance noiid")
@@ -1955,10 +1812,8 @@ clamp_to_view_config :: proc(rect: ^vst3.ViewRect, cur_w, cur_h: i32, cfg: sdk.V
 				return vst3.kNoInterface;
 
 			} else if vst3.is_same_tuid(&lindale_controller_cid, cid) {
-				controller := create_lindale_controller()
-
-				// init
 				hs.hotload_init()
+				controller := create_lindale_controller()
 
 				if vst3.is_same_tuid(&vst3.iid_IEditController, iid) {
 					log.info("CreateInstance edit_controller")
@@ -1967,6 +1822,7 @@ clamp_to_view_config :: proc(rect: ^vst3.ViewRect, cur_w, cur_h: i32, cfg: sdk.V
 					return vst3.kResultOk
 				}
 
+				hs.controller_runtime_destroy(&controller.rt)
 				free(controller)
 				obj^ = nil
 				return vst3.kNoInterface
@@ -2076,8 +1932,7 @@ clamp_to_view_config :: proc(rect: ^vst3.ViewRect, cur_w, cur_h: i32, cfg: sdk.V
 		plugin_factory.vtable_ptr.lpVtbl = &plugin_factory.vtable
 
 		plugin_factory.ctx = context
-		plugin_api = hs.hotload_api()
-		plugin_factory.desc = plugin_api.get_plugin_descriptor()
+		plugin_factory.desc = sdk.FALLBACK_API.get_plugin_descriptor()
 
 		patch_cid_for_plugin(&lindale_processor_cid, hs.PLUGIN_ID)
 		patch_cid_for_plugin(&lindale_controller_cid, hs.PLUGIN_ID)
@@ -2115,9 +1970,19 @@ test_IsSameTuid :: proc(t: ^testing.T) {
 	free_all(context.allocator)
 }
 
+@(private="file")
+register_test_plugin :: proc() {
+	if sdk.plugin_api().get_plugin_descriptor != nil do return
+	sdk.register_plugin({
+		get_plugin_descriptor = proc() -> sdk.PluginDescriptor {
+			return {plugin_type = .Effect, max_channels = 2}
+		},
+	})
+}
+
 @(test)
 test_lindale_processor :: proc(t: ^testing.T) {
-	context.allocator = context.temp_allocator
+	register_test_plugin()
 	processor := create_lindale_processor()
 	testing.expect(t, processor != nil)
 	testing.expect_value(t, processor.ref_count, 0)
@@ -2169,12 +2034,16 @@ test_lindale_processor :: proc(t: ^testing.T) {
 	invalid_tuid := vst3.iid_IEditController2
 	result := processor.component->queryInterface(&invalid_tuid, &obj)
 	testing.expect_value(t, result, vst3.kNoInterface)
-	free_all(context.allocator)
+
+	// Release remaining references so teardown runs cleanly with zero leaks
+	for _ in 0 ..< (starting_ref_count - 2) {
+		processor.component->release()
+	}
 }
 
 @(test)
 test_lindale_controller :: proc(t: ^testing.T) {
-	context.allocator = context.temp_allocator
+	register_test_plugin()
 	controller := create_lindale_controller()
 	testing.expect(t, controller != nil)
 	testing.expect_value(t, controller.ref_count, 0)
@@ -2221,5 +2090,9 @@ test_lindale_controller :: proc(t: ^testing.T) {
 	invalid_tuid := vst3.iid_IAudioProcessor
 	result := controller.edit_controller->queryInterface(&invalid_tuid, &obj)
 	testing.expect_value(t, result, vst3.kNoInterface)
-	free_all(context.allocator)
+
+	// Release remaining references so teardown runs cleanly with zero leaks
+	for _ in 0 ..< (starting_ref_count - 2) {
+		controller.edit_controller->release()
+	}
 }
