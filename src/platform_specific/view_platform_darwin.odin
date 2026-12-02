@@ -514,6 +514,22 @@ renderer_get_white_texture :: proc(r: bridge.Renderer) -> bridge.TextureHandle {
 
 // Frame rendering
 
+// Sync logical size and backing scale before UI layout/draw
+renderer_poll :: proc(r: bridge.Renderer) {
+	renderer := cast(^MetalRenderer)r
+	if renderer == nil || renderer.view == nil do return
+
+	bounds := intrinsics.objc_send(F.Rect, renderer.view, "bounds")
+	logical_width := i32(bounds.size.width)
+	logical_height := i32(bounds.size.height)
+	scale_factor := get_backing_scale_factor(renderer)
+	if logical_width > 0 && logical_height > 0 {
+		if logical_width != renderer.logical_width || logical_height != renderer.logical_height || scale_factor != renderer.scale_factor {
+			resize_internal(renderer, logical_width, logical_height, scale_factor)
+		}
+	}
+}
+
 renderer_begin_frame :: proc(r: bridge.Renderer) -> bool {
 	renderer := cast(^MetalRenderer)r
 	if renderer == nil do return false

@@ -676,11 +676,11 @@ renderer_get_white_texture :: proc(r: bridge.Renderer) -> bridge.TextureHandle {
 
 // Frame rendering
 
-renderer_begin_frame :: proc(r: bridge.Renderer) -> bool {
+// Sync parent window size and DPI before UI layout/draw
+renderer_poll :: proc(r: bridge.Renderer) {
 	renderer := cast(^DX11Renderer)r
-	if renderer == nil do return false
+	if renderer == nil do return
 
-	// Detect parent window resize, matching macOS pattern of auto-detecting in the render path
 	parent_rect: win.RECT
 	win.GetClientRect(renderer.parent_hwnd, &parent_rect)
 	parent_width := i32(parent_rect.right - parent_rect.left)
@@ -690,7 +690,6 @@ renderer_begin_frame :: proc(r: bridge.Renderer) -> bool {
 		scale_factor := f32(dpi) / 96.0
 
 		if parent_width != renderer.physical_width || parent_height != renderer.physical_height || scale_factor != renderer.scale_factor {
-			// Resize child window to match parent
 			win.SetWindowPos(renderer.hwnd, nil, 0, 0, parent_width, parent_height, win.SWP_NOZORDER | win.SWP_NOMOVE)
 
 			renderer.device_context->OMSetRenderTargets(0, nil, nil)
@@ -706,7 +705,11 @@ renderer_begin_frame :: proc(r: bridge.Renderer) -> bool {
 			resize_internal(renderer, logical_width, logical_height, scale_factor)
 		}
 	}
+}
 
+renderer_begin_frame :: proc(r: bridge.Renderer) -> bool {
+	renderer := cast(^DX11Renderer)r
+	if renderer == nil do return false
 	return true
 }
 
@@ -715,7 +718,8 @@ renderer_end_frame :: proc(r: bridge.Renderer) {
 	if renderer == nil do return
 	if renderer.swap_chain == nil do return
 
-	renderer.swap_chain->Present(1, {})
+	// Avoid blocking the host UI thread on VSync when multiple plugin windows are open
+	renderer.swap_chain->Present(0, {})
 }
 
 renderer_upload_instances :: proc(r: bridge.Renderer, instances: []bridge.DrawInstance) {

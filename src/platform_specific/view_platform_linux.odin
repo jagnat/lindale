@@ -281,7 +281,7 @@ renderer_set_mouse_state :: proc(r: bridge.Renderer, mouse: ^bridge.MouseState) 
 	renderer.mouse = mouse
 }
 
-// Stored but not called yet, input is drained in renderer_begin_frame
+// Stored but not called yet, input is drained in renderer_poll
 renderer_set_repaint_callback :: proc(r: bridge.Renderer, callback: proc "c" (rawptr), data: rawptr) {
 	renderer := cast(^GLRenderer)r
 	if renderer == nil do return
@@ -480,13 +480,13 @@ renderer_get_white_texture :: proc(r: bridge.Renderer) -> bridge.TextureHandle {
 
 // Frame rendering
 
-renderer_begin_frame :: proc(r: bridge.Renderer) -> bool {
+// Drain input and sync parent window size before UI layout/draw
+renderer_poll :: proc(r: bridge.Renderer) {
 	renderer := cast(^GLRenderer)r
-	if renderer == nil do return false
+	if renderer == nil do return
 
 	process_events(renderer)
 
-	// Detect parent window resize, matching macOS pattern of auto-detecting in the render path
 	parent_attribs: xlib.XWindowAttributes
 	xlib.GetWindowAttributes(renderer.display, renderer.parent_window, &parent_attribs)
 	parent_width := parent_attribs.width
@@ -502,6 +502,11 @@ renderer_begin_frame :: proc(r: bridge.Renderer) -> bool {
 			resize_internal(renderer, logical_width, logical_height, scale_factor)
 		}
 	}
+}
+
+renderer_begin_frame :: proc(r: bridge.Renderer) -> bool {
+	renderer := cast(^GLRenderer)r
+	if renderer == nil do return false
 
 	make_current(renderer)
 	return true
