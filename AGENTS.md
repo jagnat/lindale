@@ -1,4 +1,4 @@
-# CLAUDE.md
+# AGENTS.md
 
 ## Project Overview
 
@@ -6,7 +6,7 @@ Lindalë is a VST3 audio plugin framework in Odin (Mac + Windows), built around 
 
 ## Build Commands
 
-Each plugin lives in `plugins/<name>/`. `cd` into it and run its build script: `sh build.sh <mode> [flags]` (`build.bat` on Windows). The script runs the `build.odin` shim with `-collection:lindale=<path>/src`, taking the path to the lindale checkout from the first line of `lindale_collection.txt` (`../..` for plugins in this repo; generated as `./lindale` when missing). Plain `odin run .` fails without that flag. Modes:
+Each demo plugin lives in `plugins/<name>/`. `cd` into it and run its build script: `sh build.sh <mode> [flags]` (`build.bat` on Windows). The script runs the `build.odin` shim with `-collection:lindale=<path>/src`, taking the path to the lindale checkout from the first line of `lindale_collection.txt` (`../..` for plugins in this repo; generated as `./lindale` when missing). Plain `odin run .` fails without that flag. Modes:
 
 - `hotbuild` — rebuild only the hot-reloadable DLL. Use this during dev.
 - `build` — full VST3 plugin + hot DLL, then symlinks into the system VST3 folder.
@@ -28,12 +28,10 @@ A plugin's identity lives in its `plugin.ini` (`id`, display `name`, `version`, 
 
 ### Comments
 
-- Don't narrate what the next line obviously does. No "Create X" before creating X.
-- Don't restate identifiers. Field `uniformBuffer` doesn't need `// Uniform buffer`.
+- In 99% of cases, do not add comments. Only add a comment in the rare case that the code truly needs it to document something tricky.
 - Keep only non-obvious info: `// 1MB instance buffer`, `// physical pixels`.
-- Section headers stay plain: `// Renderer lifecycle`. No boxes or separator lines.
 - `// TODO:` for incomplete work.
-- Minimal punctuation. No trailing periods unless multiple sentences.
+- Minimal punctuation, and very simple language only.
 - ASCII only. No non-ASCII symbols (no √, ², ×, →, etc.) — write `sqrt`, `^2`, `x`, `->`.
 
 ## Architecture (summary)

@@ -31,7 +31,7 @@ Start with the `plugins/template` folder, copy it and rename the folder to your 
 
 ## On AI
 
-I've been using Claude to help with this project, mostly in the platform layers and rendering code, the DSP, which I'm still learning, and for debugging. In particular, I've leaned on Claude for MacOS specific code, since I'm very inexperienced with that platform still. But I vet and modify the code it generates extensively before committing.
+I've been using AI to help with this project, mostly in the platform layers and rendering code, the DSP, which I'm still learning, and for debugging. In particular, I've leaned on AI for MacOS Metal/AppKit and Linux X11 code, since I'm very inexperienced with those platforms still. But I vet and modify the generated code extensively before committing.
 
 ## Roadmap
 - DSP experimentation and improvements
