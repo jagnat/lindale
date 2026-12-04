@@ -52,6 +52,10 @@ param_table_init :: proc(t: ^ParamTable, plugin_descs, framework_descs: []bridge
 			log.errorf("param %q has min (%v) > max (%v)", d.id, d.min, d.max)
 			ok = false
 		}
+		if len(d.labels) > 0 && len(d.labels) != int(d.step_count) + 1 {
+			log.errorf("param %q has %v labels but %v values", d.id, len(d.labels), d.step_count + 1)
+			ok = false
+		}
 		if !is_framework && strings.has_prefix(d.id, bridge.RESERVED_ID_PREFIX) {
 			log.errorf("param id %q uses the reserved prefix %q", d.id, bridge.RESERVED_ID_PREFIX)
 			ok = false
@@ -84,6 +88,17 @@ param_table_destroy :: proc(t: ^ParamTable, allocator := context.allocator) {
 	t^ = {}
 }
 
+// name, short_name and labels point into the live DLL, valid for this call only
+param_desc_live :: proc(t: ^ParamTable, idx: int) -> bridge.ParamDescriptor {
+	d := t.descs[idx]
+	if idx >= t.plugin_count do return d
+	live := hotload_current().api.get_plugin_descriptor().params
+	if idx < len(live) {
+		d.name, d.short_name, d.labels = live[idx].name, live[idx].short_name, live[idx].labels
+	}
+	return d
+}
+
 param_index_by_host_id :: proc(t: ^ParamTable, host_id: u32) -> (int, bool) {
 	i, ok := t.index_of[host_id]
 	return i, ok
@@ -112,6 +127,7 @@ param_descs_compatible :: proc(old, new: []bridge.ParamDescriptor) -> bool {
 		   o.flags != n.flags {
 			return false
 		}
+		if len(n.labels) > 0 && len(n.labels) != int(n.step_count) + 1 do return false
 	}
 	return true
 }
@@ -470,6 +486,10 @@ test_param_descs_compatible_allows_label_and_name_edits :: proc(t: ^testing.T) {
 	new_bad_curve[0].curve = .Skew
 	testing.expect(t, param_descs_compatible(old, new_ok))
 	testing.expect(t, !param_descs_compatible(old, new_bad_curve[:]))
+	bad_labels := [?]string{"A", "B", "C"}
+	new_bad_labels := [1]bridge.ParamDescriptor{new_ok[0]}
+	new_bad_labels[0].labels = bad_labels[:]
+	testing.expect(t, !param_descs_compatible(old, new_bad_labels[:]))
 
 	// Verify param_table_init + param_table_destroy clones and frees labels without leaking
 	table: ParamTable

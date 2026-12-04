@@ -447,11 +447,11 @@ UIContext :: struct {
 	theme_depth: int,
 
 	// One popup open at a time. Component construction reads this a frame behind
-	// the interact pass that writes it; needs_redraw triggers an immediate follow-up pass
+	// the interact pass that writes it
 	open_popup_id: u32,
 	open_popup_frame: u32, // suppresses close-on-click-outside on the frame a popup opened
 	popup_blocks_mouse: bool,
-	needs_redraw: bool,
+	needs_redraw: bool, // TODO: unused until we find a better solution than calling the draw callback again
 
 	// Id scoping
 	id_seed_stack: [UI_MAX_DEPTH]u32,
@@ -685,11 +685,15 @@ ui_open_composite :: proc(ctx: ^UIContext, layout: Layout) {
 }
 
 @(private="file")
+// name, short_name and labels from the live DLL, the rest from the locked table
 ui_param_desc :: proc(ctx: ^UIContext, idx: ParamIndex) -> b.ParamDescriptor {
-	if ctx.plugin != nil && ctx.plugin.host != nil && len(ctx.plugin.host.param_descs) > 0 {
-		return ctx.plugin.host.param_descs[idx]
+	live := plugin_api().get_plugin_descriptor().params
+	if ctx.plugin == nil || ctx.plugin.host == nil || len(ctx.plugin.host.param_descs) == 0 do return live[idx]
+	d := ctx.plugin.host.param_descs[idx]
+	if int(idx) < len(live) {
+		d.name, d.short_name, d.labels = live[idx].name, live[idx].short_name, live[idx].labels
 	}
-	return plugin_api().get_plugin_descriptor().params[idx]
+	return d
 }
 
 ui_slider_param_labeled :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {

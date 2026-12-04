@@ -5,7 +5,6 @@ import "base:runtime"
 import "core:mem"
 import vm "core:mem/virtual"
 import "core:testing"
-import "core:thread"
 import "core:time"
 
 import "../bridge"
@@ -15,54 +14,24 @@ import "../sdk"
 MS_PER_FRAME :: 16
 PEER_SLOTS :: 2
 
-// Lock-free double-buffered state handoff from processor to controller
-// Prevents UAF or ABI mismatches when controller and processor reload at different times
+// Processor session state read by the controller during draw
+// A reload rebuilds the slot not being read, and a reader on a different DLL generation gets nil
 @(private="file")
 PeerState :: struct {
-	published: u64, // (epoch << 1) | slot_idx, 0 = unpublished
+	published: int, // slot index + 1, 0 = unpublished
 	slot_state: [PEER_SLOTS]rawptr,
 	slot_dll_gen: [PEER_SLOTS]u64,
-	slot_epoch: [PEER_SLOTS]u64,
-	slot_readers: [PEER_SLOTS]i32,
 }
 
 @(private="file")
-PeerStateGuard :: struct {
-	peer: ^PeerState,
-	slot: int,
-}
-
-@(private="file")
-peer_state_pin :: proc(proc_rt: ^ProcessorRuntime, ctrl_gen: u64) -> (ptr: rawptr, guard: PeerStateGuard) {
-	if proc_rt == nil do return nil, {}
+peer_state_get :: proc(proc_rt: ^ProcessorRuntime, ctrl_gen: u64) -> rawptr {
+	if proc_rt == nil do return nil
 	ps := &proc_rt.peer_state
-
 	pub := intrinsics.atomic_load_explicit(&ps.published, .Acquire)
-	epoch := pub >> 1
-	if epoch == 0 do return nil, {}
-	slot := int(pub & 1)
-
-	intrinsics.atomic_add_explicit(&ps.slot_readers[slot], 1, .Seq_Cst)
-	if intrinsics.atomic_load_explicit(&ps.slot_epoch[slot], .Seq_Cst) != epoch {
-		intrinsics.atomic_sub_explicit(&ps.slot_readers[slot], 1, .Release)
-		return nil, {}
-	}
-	if ps.slot_dll_gen[slot] != ctrl_gen {
-		intrinsics.atomic_sub_explicit(&ps.slot_readers[slot], 1, .Release)
-		return nil, {}
-	}
-	state_ptr := ps.slot_state[slot]
-	if state_ptr == nil {
-		intrinsics.atomic_sub_explicit(&ps.slot_readers[slot], 1, .Release)
-		return nil, {}
-	}
-	return state_ptr, PeerStateGuard{peer = ps, slot = slot}
-}
-
-@(private="file")
-peer_state_unpin :: proc(guard: PeerStateGuard) {
-	if guard.peer == nil do return
-	intrinsics.atomic_sub_explicit(&guard.peer.slot_readers[guard.slot], 1, .Release)
+	if pub == 0 do return nil
+	slot := pub - 1
+	if ps.slot_dll_gen[slot] != ctrl_gen do return nil
+	return ps.slot_state[slot]
 }
 
 // Shared processor lifecycle and hot-reload state used by all host layers
@@ -78,9 +47,9 @@ ProcessorRuntime :: struct {
 	session_arenas: [PEER_SLOTS]vm.Arena,
 	peer_state: PeerState,
 	active_slot: int,
-	state_epoch: u64,
-	active_mod: HotModule,
 	last_generation: u64,
+	latency_samples: u32,
+	tail_samples: u32,
 }
 
 processor_runtime_init :: proc(
@@ -114,7 +83,6 @@ processor_runtime_init :: proc(
 	rt.host_ctx.param_descs = rt.params.descs[:rt.params.plugin_count]
 	rt.host_ctx.generation = mod.generation
 
-	rt.active_mod = mod
 	rt.last_generation = mod.generation
 	rt.plugin.host = &rt.host_ctx
 	sdk.plugin_init_processor(&rt.plugin, rt.params.plugin_count, alloc)
@@ -123,13 +91,6 @@ processor_runtime_init :: proc(
 
 processor_runtime_destroy :: proc(rt: ^ProcessorRuntime) {
 	intrinsics.atomic_store_explicit(&rt.peer_state.published, 0, .Release)
-	for i in 0 ..< PEER_SLOTS {
-		intrinsics.atomic_store_explicit(&rt.peer_state.slot_epoch[i], 0, .Seq_Cst)
-		for intrinsics.atomic_load_explicit(&rt.peer_state.slot_readers[i], .Seq_Cst) != 0 {
-			thread.yield()
-		}
-	}
-
 	sdk.plugin_destroy_processor(&rt.plugin, rt.alloc)
 	runtime.default_temp_allocator_destroy(&rt.frame_temp)
 	for &arena in rt.session_arenas {
@@ -139,50 +100,46 @@ processor_runtime_destroy :: proc(rt: ^ProcessorRuntime) {
 	param_table_destroy(&rt.params, rt.alloc)
 }
 
-// Publishes a fresh processor session into the inactive arena slot.
-// When wait_for_reader is false (audio thread, don't block), returns false if UI has pinned inactive slot.
-processor_runtime_publish_setup :: proc(rt: ^ProcessorRuntime, mod: HotModule, wait_for_reader: bool) -> bool {
-	next := 0 if rt.state_epoch == 0 else (1 - rt.active_slot)
-
-	intrinsics.atomic_store_explicit(&rt.peer_state.slot_epoch[next], 0, .Seq_Cst)
-	if wait_for_reader {
-		for intrinsics.atomic_load_explicit(&rt.peer_state.slot_readers[next], .Seq_Cst) != 0 {
-			thread.yield()
-		}
-	} else if intrinsics.atomic_load_explicit(&rt.peer_state.slot_readers[next], .Seq_Cst) != 0 {
-		return false
-	}
+// Must not run twice within one draw, which would free the slot it reads
+@(private="file")
+processor_runtime_publish_setup :: proc(rt: ^ProcessorRuntime, mod: HotModule) {
+	published := intrinsics.atomic_load_explicit(&rt.peer_state.published, .Relaxed) != 0
+	next := (1 - rt.active_slot) if published else 0
 
 	vm.arena_free_all(&rt.session_arenas[next])
 	rt.host_ctx.session_allocator = vm.arena_allocator(&rt.session_arenas[next])
 	rt.host_ctx.generation = mod.generation
 	state := mod.api.setup_processor(&rt.plugin)
 
-	epoch := rt.state_epoch + 1
 	rt.peer_state.slot_state[next] = state
 	rt.peer_state.slot_dll_gen[next] = mod.generation
-	intrinsics.atomic_store_explicit(&rt.peer_state.slot_epoch[next], epoch, .Release)
-	intrinsics.atomic_store_explicit(&rt.peer_state.published, (epoch << 1) | u64(next), .Release)
+	intrinsics.atomic_store_explicit(&rt.peer_state.published, next + 1, .Release)
 
 	rt.active_slot = next
-	rt.state_epoch = epoch
-	rt.active_mod = mod
 	rt.last_generation = mod.generation
-	return true
+}
+
+@(private="file")
+processor_runtime_cache_queries :: proc(rt: ^ProcessorRuntime, mod: HotModule) {
+	intrinsics.atomic_store_explicit(&rt.latency_samples, mod.api.get_latency_samples(&rt.plugin), .Relaxed)
+	intrinsics.atomic_store_explicit(&rt.tail_samples, mod.api.get_tail_samples(&rt.plugin), .Relaxed)
 }
 
 processor_runtime_setup :: proc(rt: ^ProcessorRuntime, sample_rate: f64, max_block_size: i32) {
 	rt.plugin.audio_processor.sample_rate = sample_rate
 	rt.plugin.audio_processor.max_block_size = max_block_size
-	processor_runtime_publish_setup(rt, hotload_current(), true)
+	mod := hotload_current()
+	processor_runtime_publish_setup(rt, mod)
+	processor_runtime_cache_queries(rt, mod)
 }
 
-// Snapshots the hot module, reloads into the inactive arena if needed, and clears per-block state.
+// Returned module is only valid for this block
 processor_runtime_begin_block :: proc(rt: ^ProcessorRuntime) -> HotModule {
 	mod := hotload_current()
-	if mod.generation != rt.last_generation || rt.state_epoch == 0 {
-		processor_runtime_publish_setup(rt, mod, false)
+	if mod.generation != rt.last_generation || intrinsics.atomic_load_explicit(&rt.peer_state.published, .Relaxed) == 0 {
+		processor_runtime_publish_setup(rt, mod)
 	}
+	processor_runtime_cache_queries(rt, mod)
 
 	actx := rt.plugin.audio_processor
 	for i in 0 ..< len(actx.param_changes) {
@@ -191,7 +148,23 @@ processor_runtime_begin_block :: proc(rt: ^ProcessorRuntime) -> HotModule {
 	for i in 0 ..< len(actx.change_indices) {
 		actx.change_indices[i] = 0
 	}
-	return rt.active_mod
+	return mod
+}
+
+// Skipped while a reload is pending since setup rebuilds plug.state
+processor_runtime_reset :: proc(rt: ^ProcessorRuntime) {
+	mod := hotload_current()
+	if mod.generation == rt.last_generation && mod.api.reset != nil {
+		mod.api.reset(&rt.plugin)
+	}
+}
+
+processor_runtime_latency_samples :: proc(rt: ^ProcessorRuntime) -> u32 {
+	return intrinsics.atomic_load_explicit(&rt.latency_samples, .Relaxed)
+}
+
+processor_runtime_tail_samples :: proc(rt: ^ProcessorRuntime) -> u32 {
+	return intrinsics.atomic_load_explicit(&rt.tail_samples, .Relaxed)
 }
 
 processor_runtime_end_block :: proc(rt: ^ProcessorRuntime) {
@@ -212,7 +185,6 @@ ControllerRuntime :: struct {
 
 	frame_temp: runtime.Default_Temp_Allocator,
 	session_arena: vm.Arena,
-	active_mod: HotModule,
 	last_generation: u64,
 }
 
@@ -256,10 +228,22 @@ controller_runtime_init :: proc(
 	rt.view_config = sdk.resolve_view_config(desc.view)
 	rt.plugin.view_bounds = {0, 0, rt.view_config.default_width, rt.view_config.default_height}
 
-	rt.active_mod = mod
 	rt.last_generation = mod.generation
 	mod.api.setup_controller(&rt.plugin)
 	return true
+}
+
+// Returned module is only valid for this call
+controller_runtime_sync :: proc(rt: ^ControllerRuntime, has_state: bool) -> HotModule {
+	mod := hotload_current()
+	if mod.generation != rt.last_generation {
+		rt.host_ctx.generation = mod.generation
+		rt.last_generation = mod.generation
+		vm.arena_free_all(&rt.session_arena)
+		mod.api.setup_controller(&rt.plugin)
+		if has_state do mod.api.state_changed(&rt.plugin)
+	}
+	return mod
 }
 
 controller_runtime_destroy :: proc(rt: ^ControllerRuntime) {
@@ -274,7 +258,9 @@ controller_runtime_attach_view :: proc(
 	parent: rawptr,
 	repaint_cb: proc "c" (rawptr),
 	repaint_data: rawptr,
+	has_state: bool,
 ) -> bool {
+	mod := controller_runtime_sync(rt, has_state)
 	bounds := rt.plugin.view_bounds
 	rt.renderer = plat.renderer_create(parent, bounds.w, bounds.h)
 	if rt.renderer == nil do return false
@@ -298,13 +284,15 @@ controller_runtime_attach_view :: proc(
 	plat.renderer_set_repaint_callback(rt.renderer, repaint_cb, repaint_data)
 	rt.host_ctx.font_atlas = plat.renderer_create_texture(rt.renderer, sdk.FONT_ATLAS_SIZE, sdk.FONT_ATLAS_SIZE, .R8)
 
-	rt.active_mod.api.view_attached(&rt.plugin)
+	mod.api.view_attached(&rt.plugin)
 	return true
 }
 
 controller_runtime_detach_view :: proc(rt: ^ControllerRuntime) {
 	if rt.renderer == nil do return
-	rt.active_mod.api.view_removed(&rt.plugin)
+	// a session rebuilt by a reload never saw view_attached
+	mod := hotload_current()
+	if mod.generation == rt.last_generation do mod.api.view_removed(&rt.plugin)
 	plat.renderer_destroy(rt.renderer)
 	rt.renderer = nil
 	rt.host_ctx.renderer = nil
@@ -330,35 +318,25 @@ controller_runtime_frame :: proc(rt: ^ControllerRuntime, has_state: bool) {
 
 	plat.renderer_poll(rt.renderer)
 
-	mod := hotload_current()
-	if mod.generation != rt.last_generation {
-		rt.host_ctx.generation = mod.generation
-		rt.last_generation = mod.generation
-		rt.active_mod = mod
-		vm.arena_free_all(&rt.session_arena)
-		mod.api.setup_controller(&rt.plugin)
-		if has_state do mod.api.state_changed(&rt.plugin)
-	}
+	mod := controller_runtime_sync(rt, has_state)
 
 	size := plat.renderer_get_size(rt.renderer)
 	vb := rt.plugin.view_bounds
 	if size.logical_width > 0 && size.logical_height > 0 && (size.logical_width != vb.w || size.logical_height != vb.h) {
-		rt.active_mod.api.view_resized(&rt.plugin, {0, 0, size.logical_width, size.logical_height})
+		mod.api.view_resized(&rt.plugin, {0, 0, size.logical_width, size.logical_height})
 	}
 
 	update_frame_dt(&rt.plugin)
-	peer_ptr, peer_guard := peer_state_pin(rt.peer, rt.host_ctx.generation)
-	rt.plugin.peer_state = peer_ptr
-	rt.active_mod.api.draw(&rt.plugin)
+	rt.plugin.peer_state = peer_state_get(rt.peer, rt.host_ctx.generation)
+	mod.api.draw(&rt.plugin)
 	rt.plugin.peer_state = nil
-	peer_state_unpin(peer_guard)
 	free_all(rt.host_ctx.frame_allocator)
 }
 
 // Tests
 
 @(test)
-test_peer_state_concurrent_reloads :: proc(t: ^testing.T) {
+test_peer_state_reloads :: proc(t: ^testing.T) {
 	TestState :: struct {
 		magic: u64,
 		generation: u64,
@@ -373,10 +351,15 @@ test_peer_state_concurrent_reloads :: proc(t: ^testing.T) {
 		s.generation = plug.host.generation
 		return s
 	}
+	test_samples :: proc(plug: ^sdk.PluginProcessor) -> u32 {
+		return 0
+	}
 
 	api := sdk.PluginApi {
 		get_plugin_descriptor = test_get_desc,
 		setup_processor = test_setup_proc,
+		get_latency_samples = test_samples,
+		get_tail_samples = test_samples,
 	}
 
 	rt: ProcessorRuntime
@@ -384,76 +367,20 @@ test_peer_state_concurrent_reloads :: proc(t: ^testing.T) {
 	testing.expect(t, ok)
 	defer processor_runtime_destroy(&rt)
 
-	// Initial publish at generation 1
-	testing.expect(t, processor_runtime_publish_setup(&rt, {api = api, generation = 1}, true))
+	testing.expect(t, peer_state_get(&rt, 1) == nil)
+	processor_runtime_publish_setup(&rt, {api = api, generation = 1})
 
-	// Matching generation pins cleanly and is readable via sdk.peer_state
-	ptr, guard := peer_state_pin(&rt, 1)
-	ctrl := sdk.PluginController{peer_state = ptr}
+	ctrl := sdk.PluginController{peer_state = peer_state_get(&rt, 1)}
 	ps := sdk.peer_state(&ctrl, TestState)
-	testing.expect(t, ps != nil)
-	if ps != nil {
-		testing.expect_value(t, ps.magic, u64(0xCAFEBABE12345678))
-		testing.expect_value(t, ps.generation, u64(1))
-	}
+	testing.expect(t, ps != nil && ps.generation == 1)
 
-	// While slot 0 is pinned, a reload to slot 1 succeeds, but a second reload back to slot 0 defers cleanly
-	testing.expect(t, processor_runtime_publish_setup(&rt, {api = api, generation = 2}, false))
-	testing.expect(t, !processor_runtime_publish_setup(&rt, {api = api, generation = 3}, false))
-	// Pinned memory in slot 0 is still intact
+	// one publish leaves the slot being read intact
+	processor_runtime_publish_setup(&rt, {api = api, generation = 2})
 	testing.expect_value(t, ps.magic, u64(0xCAFEBABE12345678))
 	testing.expect_value(t, ps.generation, u64(1))
-	peer_state_unpin(guard)
 
-	// Once released, reload to generation 3 into slot 0 succeeds
-	testing.expect(t, processor_runtime_publish_setup(&rt, {api = api, generation = 3}, false))
-
-	// Controller still on generation 1 refuses to expose generation 3 state
-	ptr_mismatch, g_mismatch := peer_state_pin(&rt, 1)
-	testing.expect(t, ptr_mismatch == nil)
-	peer_state_unpin(g_mismatch)
-
-	// Controller updated to generation 3 pins cleanly
-	ptr3, g3 := peer_state_pin(&rt, 3)
-	ctrl.peer_state = ptr3
-	ps3 := sdk.peer_state(&ctrl, TestState)
-	testing.expect(t, ps3 != nil && ps3.generation == 3)
-	peer_state_unpin(g3)
-
-	// Concurrent stress test: reader thread pins/reads while writer rapidly republishes same generation
-	Shared :: struct {
-		rt: ^ProcessorRuntime,
-		api: sdk.PluginApi,
-		done: bool,
-		corrupt: bool,
-		reads: int,
-	}
-	sh := Shared{rt = &rt, api = api}
-
-	reader := thread.create(proc(th: ^thread.Thread) {
-		s := cast(^Shared)th.data
-		for !intrinsics.atomic_load_explicit(&s.done, .Acquire) {
-			p, g := peer_state_pin(s.rt, 3)
-			if p != nil {
-				st := cast(^TestState)p
-				if st.magic != 0xCAFEBABE12345678 || st.generation != 3 {
-					s.corrupt = true
-				}
-				s.reads += 1
-				peer_state_unpin(g)
-			}
-		}
-	})
-	reader.data = &sh
-	thread.start(reader)
-
-	for _ in 0 ..< 2000 {
-		processor_runtime_publish_setup(&rt, {api = api, generation = 3}, false)
-	}
-	intrinsics.atomic_store_explicit(&sh.done, true, .Release)
-	thread.join(reader)
-	thread.destroy(reader)
-
-	testing.expect(t, !sh.corrupt, "peer state corrupted under concurrent slot swaps")
-	testing.expect(t, sh.reads > 0, "reader pinned peer state")
+	testing.expect(t, peer_state_get(&rt, 1) == nil)
+	ctrl.peer_state = peer_state_get(&rt, 2)
+	ps2 := sdk.peer_state(&ctrl, TestState)
+	testing.expect(t, ps2 != nil && ps2.generation == 2)
 }

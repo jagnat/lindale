@@ -82,8 +82,7 @@ AudioProcessContext :: struct {
 	change_indices: []int,
 }
 
-// Returns the processor's session state pinned for the current draw frame,
-// or nil if no peer is linked, setup hasn't run, or DLL generations don't match.
+// nil when unlinked, before setup, or when the state was built by another DLL
 peer_state :: proc(plug: ^PluginController, $T: typeid) -> ^T {
 	if plug == nil || plug.peer_state == nil do return nil
 	return cast(^T)plug.peer_state
@@ -103,7 +102,7 @@ PluginController :: struct {
 	host: ^b.HostContext,
 
 	processor_peer: ^PluginProcessor,
-	peer_state: rawptr, // Pinned processor state for the current draw frame; read via sdk.peer_state
+	peer_state: rawptr, // valid during draw only, read via sdk.peer_state
 
 	// User code state allocated by plugin
 	// Will get reset (through setup_controller) on hotreload
@@ -143,7 +142,12 @@ framework_get_plugin_descriptor :: proc() -> PluginDescriptor {
 
 framework_process_audio :: proc(plug: ^PluginProcessor) {
 	actx := plug.audio_processor
-	if actx == nil || actx.num_channels == 0 || actx.num_samples == 0 do return
+	if actx == nil do return
+	if actx.num_channels == 0 || actx.num_samples == 0 {
+		// flush calls still carry param changes
+		apply_param_changes(actx, int(max(i32)))
+		return
+	}
 	if plugin_api().process_audio != nil do plugin_api().process_audio(plug)
 }
 
@@ -160,16 +164,16 @@ framework_draw :: proc(plug: ^PluginController) {
 	draw_clear(plug.draw)
 	if plugin_api().draw != nil do plugin_api().draw(plug)
 
-	// Re-run once before GPU submit if deferred UI interaction opened a popup or clicked a button
-	if plug.ui.needs_redraw {
-		plug.ui.needs_redraw = false
-		saved_dt := plug.frame_dt
-		plug.frame_dt = 0
-		draw_set_clear_color(plug.draw, plug.ui.theme.bg_color)
-		draw_clear(plug.draw)
-		if plugin_api().draw != nil do plugin_api().draw(plug)
-		plug.frame_dt = saved_dt
-	}
+	// TODO: popups and clicks lag a frame, but re-running draw doubled its side effects
+	// if plug.ui.needs_redraw {
+	// 	plug.ui.needs_redraw = false
+	// 	saved_dt := plug.frame_dt
+	// 	plug.frame_dt = 0
+	// 	draw_set_clear_color(plug.draw, plug.ui.theme.bg_color)
+	// 	draw_clear(plug.draw)
+	// 	if plugin_api().draw != nil do plugin_api().draw(plug)
+	// 	plug.frame_dt = saved_dt
+	// }
 
 	draw_submit(plug.draw)
 }
@@ -231,13 +235,15 @@ framework_setup_processor :: proc(plug: ^PluginProcessor) -> rawptr {
 	params := plug.host.params
 	for p, i in param_descs {
 		initial := f32(params.values[i]) if params != nil else f32(p.default_value)
+		// smooth_ms can change on reload, so it comes from this DLL
+		smooth_ms := desc.params[i].smooth_ms if i < len(desc.params) else p.smooth_ms
 		smooth_time: f32
-		if .List in p.flags || p.smooth_ms < 0 {
+		if .List in p.flags || smooth_ms < 0 {
 			smooth_time = 0 // pass-through
-		} else if p.smooth_ms == 0 {
+		} else if smooth_ms == 0 {
 			smooth_time = DEFAULT_SMOOTH_MS
 		} else {
-			smooth_time = p.smooth_ms
+			smooth_time = smooth_ms
 		}
 		dsp.smoother_init(&actx.smoothers[i], initial, smooth_time, sr)
 	}
@@ -400,7 +406,7 @@ advance_smoothers :: proc(actx: ^AudioProcessContext, sample: int) {
 	}
 }
 
-// Applies all parameter changes up to end_sample and steps smoothers once (for block-rate consumers).
+// Applies all parameter changes up to end_sample and steps smoothers once (for block-rate consumers)
 advance_smoothers_to :: proc(actx: ^AudioProcessContext, end_sample: int) {
 	advance_smoothers(actx, end_sample)
 }

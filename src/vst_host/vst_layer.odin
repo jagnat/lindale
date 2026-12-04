@@ -390,9 +390,7 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 	lp_comp_setActive :: proc "system" (this: rawptr, state: vst3.TBool) -> vst3.TResult {
 		processor := container_of(cast(^vst3.IComponent)this, LindaleProcessor, "component")
 		context = processor.ctx
-		if state == 0 && processor.rt.active_mod.api.reset != nil {
-			processor.rt.active_mod.api.reset(&processor.rt.plugin)
-		}
+		if state == 0 do hs.processor_runtime_reset(&processor.rt)
 		return vst3.kResultOk
 	}
 	lp_comp_setState :: proc "system" (this: rawptr, state: ^vst3.IBStream) -> vst3.TResult {
@@ -451,7 +449,7 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 	) -> vst3.TResult {
 		processor := container_of(cast(^vst3.IAudioProcessor)this, LindaleProcessor, "audio_processor")
 		context = processor.ctx
-		desc := processor.rt.active_mod.api.get_plugin_descriptor()
+		desc := hs.hotload_current().api.get_plugin_descriptor()
 		is_instrument := desc.plugin_type == .Instrument
 
 		reject :: proc(processor: ^LindaleProcessor, max_channels: int, is_instrument: bool) -> vst3.TResult {
@@ -509,7 +507,7 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 	lp_ap_getLatencySamples :: proc "system" (this: rawptr) -> u32 {
 		processor := container_of(cast(^vst3.IAudioProcessor)this, LindaleProcessor, "audio_processor")
 		context = processor.ctx
-		return processor.rt.active_mod.api.get_latency_samples(&processor.rt.plugin)
+		return hs.processor_runtime_latency_samples(&processor.rt)
 	}
 	lp_ap_setupProcessing :: proc "system" (this: rawptr, setup: ^vst3.ProcessSetup) -> vst3.TResult {
 		processor := container_of(cast(^vst3.IAudioProcessor)this, LindaleProcessor, "audio_processor")
@@ -787,7 +785,7 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 	lp_ap_getTailSamples :: proc "system" (this: rawptr) -> u32 {
 		processor := container_of(cast(^vst3.IAudioProcessor)this, LindaleProcessor, "audio_processor")
 		context = processor.ctx
-		return processor.rt.active_mod.api.get_tail_samples(&processor.rt.plugin)
+		return hs.processor_runtime_tail_samples(&processor.rt)
 	}
 
 	// IProcessContextRequirements
@@ -862,7 +860,7 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 		return vst3.kResultOk
 	}
 	// Notify may run on any thread: funnel anything bound for the audio path through a
-	// lock-free queue drained at the top of lp_ap_process, never touch processor.rt.plugin here.
+	// lock-free queue drained at the top of lp_ap_process, never touch processor.rt.plugin here
 	lp_cp_notify :: proc "system" (this: rawptr, message: ^vst3.IMessage) -> vst3.TResult {
 		processor := container_of(cast(^vst3.IConnectionPoint)this, LindaleProcessor, "connection_point")
 		context = processor.ctx
@@ -885,6 +883,7 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 }
 
 // Clears both directions so neither side keeps a pointer into a released peer
+// UI thread only, like draw, so a frame never sees a half-released peer
 unlink_peers :: proc(processor: ^LindaleProcessor, controller: ^LindaleController) {
 	if processor != nil {
 		processor.controller_link = nil
@@ -1131,7 +1130,8 @@ create_lindale_controller :: proc () -> ^LindaleController {
 		state.read(state, raw_data(data), i32(end_pos), &bytes_read)
 		// the processor already holds the state_get data, the controller only needs params
 		if !hs.deserialize_state(&controller.rt.params, &controller.rt.param_values, nil, data[:bytes_read]) do return vst3.kResultFalse
-		controller.rt.active_mod.api.state_changed(&controller.rt.plugin)
+		mod := hs.controller_runtime_sync(&controller.rt, false)
+		mod.api.state_changed(&controller.rt.plugin)
 		return vst3.kResultOk
 	}
 	lc_ec_setState :: proc "system" (this: rawptr, state: ^ vst3.IBStream) -> vst3.TResult {
@@ -1152,7 +1152,7 @@ create_lindale_controller :: proc () -> ^LindaleController {
 			return vst3.kInvalidArgument
 		}
 
-		desc := controller.rt.params.descs[paramIndex]
+		desc := hs.param_desc_live(&controller.rt.params, int(paramIndex))
 
 		flags := vst3.ParameterFlagSet{}
 		if .Automatable in desc.flags do flags += {.kCanAutomate}
@@ -1184,7 +1184,7 @@ create_lindale_controller :: proc () -> ^LindaleController {
 
 		idx, known := hs.param_index_by_host_id(&controller.rt.params, id)
 		if !known do return vst3.kInvalidArgument
-		desc := controller.rt.params.descs[idx]
+		desc := hs.param_desc_live(&controller.rt.params, idx)
 
 		buffer: [128]u8
 		plain_val := bridge.normalized_to_param(valueNormalized, desc)
@@ -1199,7 +1199,7 @@ create_lindale_controller :: proc () -> ^LindaleController {
 
 		idx, known := hs.param_index_by_host_id(&controller.rt.params, id)
 		if !known do return vst3.kInvalidArgument
-		desc := controller.rt.params.descs[idx]
+		desc := hs.param_desc_live(&controller.rt.params, idx)
 
 		buffer: [128]u8
 		utf16.decode_to_utf8(buffer[:], str[:128])
@@ -1323,7 +1323,8 @@ create_lindale_controller :: proc () -> ^LindaleController {
 			controller.processor_link.controller_link = controller
 			hs.controller_runtime_set_peer(&controller.rt, &controller.processor_link.rt)
 			log.info("lc_cp_connect: Connection with processor established.")
-			controller.rt.active_mod.api.state_changed(&controller.rt.plugin)
+			mod := hs.controller_runtime_sync(&controller.rt, false)
+			mod.api.state_changed(&controller.rt.plugin)
 		} else { // Query interface on processor failed - send message to processor instead
 			send_int_message(controller.host_application, controller.peer, "LindaleVST3EditController", transmute(i64)uintptr(controller))
 		}
@@ -1510,7 +1511,7 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 
 		controller := container_of(view, LindaleController, "view")
 
-		if !hs.controller_runtime_attach_view(&controller.rt, parent, repaint_callback, view) {
+		if !hs.controller_runtime_attach_view(&controller.rt, parent, repaint_callback, view, controller.processor_link != nil) {
 			log.error("lv_attached failed to create renderer")
 			return vst3.kResultFalse
 		}
@@ -1589,7 +1590,8 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 		rect := sdk.RectI32{0, 0, newSize.right - newSize.left, newSize.bottom - newSize.top}
 		// log.debug("lv_onSize r:", newSize.right, "l:", newSize.left, "b:", newSize.bottom, "t:", newSize.top)
 		plat.renderer_resize(view.controller.rt.renderer, rect.w, rect.h)
-		view.controller.rt.active_mod.api.view_resized(view.plugin, rect)
+		mod := hs.controller_runtime_sync(&view.controller.rt, view.controller.processor_link != nil)
+		mod.api.view_resized(view.plugin, rect)
 		return vst3.kResultOk
 	}
 	lv_onFocus :: proc "system" (this: rawptr, state: vst3.TBool) -> vst3.TResult {

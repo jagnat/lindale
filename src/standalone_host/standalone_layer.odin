@@ -131,7 +131,7 @@ init_host :: proc(host: ^StandaloneHost) {
 
 attach_view :: proc(host: ^StandaloneHost, parent_view: rawptr) {
 	context = host.controller_ctx
-	if !hs.controller_runtime_attach_view(&host.ctrl_rt, parent_view, sa_repaint_callback, host) {
+	if !hs.controller_runtime_attach_view(&host.ctrl_rt, parent_view, sa_repaint_callback, host, true) {
 		return
 	}
 	host.timer = plat.timer_create(hs.MS_PER_FRAME, sa_timer_proc, host)
