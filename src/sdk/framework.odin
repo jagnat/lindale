@@ -163,6 +163,7 @@ framework_draw :: proc(plug: ^PluginController) {
 	draw_set_clear_color(plug.draw, plug.ui.theme.bg_color)
 	draw_clear(plug.draw)
 	if plugin_api().draw != nil do plugin_api().draw(plug)
+	plug.mouse = {pos = plug.mouse.pos, down = plug.mouse.down, modifiers = plug.mouse.modifiers}
 
 	// TODO: popups and clicks lag a frame, but re-running draw doubled its side effects
 	// if plug.ui.needs_redraw {

@@ -1022,10 +1022,6 @@ ui_close_component :: proc(ctx: ^UIContext) {
 
 ui_frame_begin :: proc(ctx: ^UIContext) {
 	ctx.mouse = ctx.plugin.mouse
-	ctx.plugin.mouse.pressed = {}
-	ctx.plugin.mouse.released = {}
-	ctx.plugin.mouse.double_clicked = {}
-	ctx.plugin.mouse.scroll_delta = {}
 	ctx.hovered_id = 0
 	ctx.first_chunk.count = 0
 	ctx.first_chunk.next = nil

@@ -423,6 +423,15 @@ get_mouse_pos :: #force_inline proc "contextless" (renderer: ^DX11Renderer, lPar
 }
 
 @(private)
+get_modifiers :: proc "contextless" () -> bridge.KeyModifierSet {
+	mods: bridge.KeyModifierSet
+	if win.GetKeyState(win.VK_SHIFT) < 0 do mods += {.Shift}
+	if win.GetKeyState(win.VK_CONTROL) < 0 do mods += {.Ctrl}
+	if win.GetKeyState(win.VK_MENU) < 0 do mods += {.Alt}
+	return mods
+}
+
+@(private)
 WM_MOUSEHWHEEL :: 0x020E
 
 @(private)
@@ -431,6 +440,8 @@ lindale_wndproc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wParam: win.WPA
 	if renderer == nil || renderer.mouse == nil {
 		return win.DefWindowProcW(hwnd, msg, wParam, lParam)
 	}
+
+	renderer.mouse.modifiers = get_modifiers()
 
 	switch msg {
 	case win.WM_MOUSEMOVE:
@@ -498,6 +509,13 @@ lindale_wndproc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wParam: win.WPA
 		delta := win.GET_WHEEL_DELTA_WPARAM(wParam)
 		renderer.mouse.scroll_delta.x += f32(delta) / 120.0
 		if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data)
+
+	// capture lost mid-drag, so no button up will arrive
+	case win.WM_CAPTURECHANGED:
+		if transmute(win.HWND)lParam != hwnd && renderer.mouse.down != {} {
+			renderer.mouse.down = {}
+			if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data)
+		}
 
 	case win.WM_SETCURSOR:
 		if win.LOWORD(u32(lParam)) == win.HTCLIENT {

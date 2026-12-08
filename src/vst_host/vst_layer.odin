@@ -1556,20 +1556,20 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 		context = view.ctx
 		log.info("lv_onWheel")
 		// plugin_draw(view.plugin)
-		return vst3.kResultOk
+		return vst3.kResultFalse
 	}
 	lv_onKeyDown :: proc "system" (this: rawptr, key: u16, keyCode: i16, modifiers: i16) -> vst3.TResult {
 		view := container_of(cast(^vst3.IPlugView)this, LindaleView, "plugin_view")
 		context = view.ctx
 		log.info("lv_onKeyDown")
 		// plugin_draw(view.plugin)
-		return vst3.kResultOk
+		return vst3.kResultFalse
 	}
 	lv_onKeyUp :: proc "system" (this: rawptr, key: u16, keyCode: i16, modifiers: i16) -> vst3.TResult {
 		view := container_of(cast(^vst3.IPlugView)this, LindaleView, "plugin_view")
 		context = view.ctx
 		log.info("lv_onKeyUp")
-		return vst3.kResultOk
+		return vst3.kResultFalse
 	}
 	lv_getSize :: proc "system" (this: rawptr, size: ^vst3.ViewRect) -> vst3.TResult {
 		view := container_of(cast(^vst3.IPlugView)this, LindaleView, "plugin_view")

@@ -117,7 +117,7 @@ lindale_metal_view_init_with_frame_and_context :: proc "c" (self: ^LindaleMetalV
 
 @(objc_type=LindaleMetalView, objc_implement)
 LindaleMetalView_acceptsFirstResponder :: proc (self: ^LindaleMetalView) -> F.BOOL {
-	return true
+	return false
 }
 
 @(objc_type=LindaleMetalView, objc_implement)
@@ -138,10 +138,21 @@ view_get_mouse_pos :: proc(view: ^LindaleMetalView, event: ^F.Event) -> bridge.V
 	return {f32(pt.x), f32(pt.y)}
 }
 
+@(private)
+view_get_modifiers :: proc(event: ^F.Event) -> bridge.KeyModifierSet {
+	flags := event->modifierFlags()
+	mods: bridge.KeyModifierSet
+	if .Shift in flags do mods += {.Shift}
+	if .Control in flags do mods += {.Ctrl}
+	if .Option in flags do mods += {.Alt}
+	return mods
+}
+
 @(objc_type=LindaleMetalView, objc_implement, objc_selector="mouseDown:")
 LindaleMetalView_mouseDown :: proc (self: ^LindaleMetalView, event: ^F.Event) {
 	if self.mouse == nil do return
 	self.mouse.pos = view_get_mouse_pos(self, event)
+	self.mouse.modifiers = view_get_modifiers(event)
 	self.mouse.down += {.Left}
 	self.mouse.pressed += {.Left}
 	if event->clickCount() >= 2 do self.mouse.double_clicked += {.Left}
@@ -152,6 +163,7 @@ LindaleMetalView_mouseDown :: proc (self: ^LindaleMetalView, event: ^F.Event) {
 LindaleMetalView_mouseUp :: proc (self: ^LindaleMetalView, event: ^F.Event) {
 	if self.mouse == nil do return
 	self.mouse.pos = view_get_mouse_pos(self, event)
+	self.mouse.modifiers = view_get_modifiers(event)
 	self.mouse.down -= {.Left}
 	self.mouse.released += {.Left}
 	if self.on_repaint != nil do self.on_repaint(self.on_repaint_data)
@@ -161,6 +173,7 @@ LindaleMetalView_mouseUp :: proc (self: ^LindaleMetalView, event: ^F.Event) {
 LindaleMetalView_mouseDragged :: proc (self: ^LindaleMetalView, event: ^F.Event) {
 	if self.mouse == nil do return
 	self.mouse.pos = view_get_mouse_pos(self, event)
+	self.mouse.modifiers = view_get_modifiers(event)
 	if self.on_repaint != nil do self.on_repaint(self.on_repaint_data)
 }
 
@@ -168,6 +181,7 @@ LindaleMetalView_mouseDragged :: proc (self: ^LindaleMetalView, event: ^F.Event)
 LindaleMetalView_mouseMoved :: proc (self: ^LindaleMetalView, event: ^F.Event) {
 	if self.mouse == nil do return
 	self.mouse.pos = view_get_mouse_pos(self, event)
+	self.mouse.modifiers = view_get_modifiers(event)
 	if self.on_repaint != nil do self.on_repaint(self.on_repaint_data)
 }
 
@@ -175,6 +189,7 @@ LindaleMetalView_mouseMoved :: proc (self: ^LindaleMetalView, event: ^F.Event) {
 LindaleMetalView_rightMouseDown :: proc (self: ^LindaleMetalView, event: ^F.Event) {
 	if self.mouse == nil do return
 	self.mouse.pos = view_get_mouse_pos(self, event)
+	self.mouse.modifiers = view_get_modifiers(event)
 	self.mouse.down += {.Right}
 	self.mouse.pressed += {.Right}
 	if event->clickCount() >= 2 do self.mouse.double_clicked += {.Right}
@@ -185,6 +200,7 @@ LindaleMetalView_rightMouseDown :: proc (self: ^LindaleMetalView, event: ^F.Even
 LindaleMetalView_rightMouseUp :: proc (self: ^LindaleMetalView, event: ^F.Event) {
 	if self.mouse == nil do return
 	self.mouse.pos = view_get_mouse_pos(self, event)
+	self.mouse.modifiers = view_get_modifiers(event)
 	self.mouse.down -= {.Right}
 	self.mouse.released += {.Right}
 	if self.on_repaint != nil do self.on_repaint(self.on_repaint_data)
@@ -193,6 +209,7 @@ LindaleMetalView_rightMouseUp :: proc (self: ^LindaleMetalView, event: ^F.Event)
 @(objc_type=LindaleMetalView, objc_implement, objc_selector="scrollWheel:")
 LindaleMetalView_scrollWheel :: proc (self: ^LindaleMetalView, event: ^F.Event) {
 	if self.mouse == nil do return
+	self.mouse.modifiers = view_get_modifiers(event)
 	dx := intrinsics.objc_send(F.Float, event, "scrollingDeltaX")
 	dy := intrinsics.objc_send(F.Float, event, "scrollingDeltaY")
 	self.mouse.scroll_delta.x += f32(dx)

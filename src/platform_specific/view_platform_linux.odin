@@ -306,6 +306,15 @@ x_button_to_mouse :: proc "contextless" (button: xlib.MouseButton) -> (bridge.Mo
 }
 
 @(private="file")
+x_state_to_modifiers :: proc "contextless" (state: xlib.InputMask) -> bridge.KeyModifierSet {
+	mods: bridge.KeyModifierSet
+	if .ShiftMask in state do mods += {.Shift}
+	if .ControlMask in state do mods += {.Ctrl}
+	if .Mod1Mask in state do mods += {.Alt}
+	return mods
+}
+
+@(private="file")
 process_events :: proc(renderer: ^GLRenderer) {
 	for xlib.Pending(renderer.display) > 0 {
 		event: xlib.XEvent
@@ -315,10 +324,12 @@ process_events :: proc(renderer: ^GLRenderer) {
 		#partial switch event.type {
 		case .MotionNotify:
 			renderer.mouse.pos = get_mouse_pos(renderer, event.xmotion.x, event.xmotion.y)
+			renderer.mouse.modifiers = x_state_to_modifiers(event.xmotion.state)
 
 		case .ButtonPress:
 			ev := &event.xbutton
 			renderer.mouse.pos = get_mouse_pos(renderer, ev.x, ev.y)
+			renderer.mouse.modifiers = x_state_to_modifiers(ev.state)
 			switch i32(ev.button) {
 			case 4: renderer.mouse.scroll_delta.y += 1
 			case 5: renderer.mouse.scroll_delta.y -= 1
@@ -342,6 +353,7 @@ process_events :: proc(renderer: ^GLRenderer) {
 			button, ok := x_button_to_mouse(ev.button)
 			if !ok do continue
 			renderer.mouse.pos = get_mouse_pos(renderer, ev.x, ev.y)
+			renderer.mouse.modifiers = x_state_to_modifiers(ev.state)
 			renderer.mouse.down -= {button}
 			renderer.mouse.released += {button}
 		}
