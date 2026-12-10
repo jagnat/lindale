@@ -684,21 +684,9 @@ ui_open_composite :: proc(ctx: ^UIContext, layout: Layout) {
 	comp.data = PanelData{}
 }
 
-@(private="file")
-// name, short_name and labels from the live DLL, the rest from the locked table
-ui_param_desc :: proc(ctx: ^UIContext, idx: ParamIndex) -> b.ParamDescriptor {
-	live := plugin_api().get_plugin_descriptor().params
-	if ctx.plugin == nil || ctx.plugin.host == nil || len(ctx.plugin.host.param_descs) == 0 do return live[idx]
-	d := ctx.plugin.host.param_descs[idx]
-	if int(idx) < len(live) {
-		d.name, d.short_name, d.labels = live[idx].name, live[idx].short_name, live[idx].labels
-	}
-	return d
-}
-
 ui_slider_param_labeled :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
 	param_idx := ParamIndex(param)
-	desc := ui_param_desc(ctx, param_idx)
+	desc := param_desc(ctx.plugin, param_idx)
 	ui_open_composite(ctx, {dir = .Vertical, h = ui_grow(), gap = 5, align_x = .Center})
 	ui_param_value_label(ctx, param_idx)
 	ui_slider(ctx, desc.name, ParamBinding{param_idx}, loc = loc)
@@ -708,7 +696,7 @@ ui_slider_param_labeled :: proc(ctx: ^UIContext, param: $P, loc := #caller_locat
 
 ui_slider_h_param_labeled :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
 	param_idx := ParamIndex(param)
-	desc := ui_param_desc(ctx, param_idx)
+	desc := param_desc(ctx.plugin, param_idx)
 	ui_open_composite(ctx, {w = ui_grow(), gap = 5, align_y = .Center})
 	ui_label(ctx, desc.name)
 	ui_slider(ctx, desc.name, ParamBinding{param_idx}, orientation = .Horizontal, loc = loc)
@@ -771,7 +759,7 @@ ui_drop_down :: proc(ctx: ^UIContext, label: string, choices: []string, binding:
 // Choices come from desc.labels or the param's step_count
 ui_drop_down_param :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
 	param_idx := ParamIndex(param)
-	desc := ui_param_desc(ctx, param_idx)
+	desc := param_desc(ctx.plugin, param_idx)
 	if len(desc.labels) > 0 {
 		ui_drop_down(ctx, desc.name, desc.labels, ParamBinding{param_idx}, loc = loc)
 		return
@@ -799,7 +787,7 @@ ui_toggle :: proc(ctx: ^UIContext, label: string, binding: ToggleBinding, loc :=
 
 ui_toggle_param_labeled :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
 	param_idx := ParamIndex(param)
-	desc := ui_param_desc(ctx, param_idx)
+	desc := param_desc(ctx.plugin, param_idx)
 	ui_open_composite(ctx, {gap = 6})
 	ui_toggle(ctx, desc.name, ParamBinding{param_idx}, loc = loc)
 	ui_label(ctx, desc.name)
@@ -819,7 +807,7 @@ ui_knob :: proc(ctx: ^UIContext, label: string, binding: ValueBinding, loc := #c
 
 ui_knob_param_labeled :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
 	param_idx := ParamIndex(param)
-	desc := ui_param_desc(ctx, param_idx)
+	desc := param_desc(ctx.plugin, param_idx)
 	ui_open_composite(ctx, {dir = .Vertical, gap = 4, align_x = .Center})
 	ui_label(ctx, desc.name)
 	ui_knob(ctx, desc.name, ParamBinding{param_idx}, loc = loc)
@@ -830,7 +818,7 @@ ui_knob_param_labeled :: proc(ctx: ^UIContext, param: $P, loc := #caller_locatio
 // Returns the width of the widest possible formatted value string for a parameter.
 // Used to pre-size value labels so they don't change width as the value changes.
 ui_slider_param_max_value_width :: proc(ctx: ^UIContext, param_idx: ParamIndex) -> f32 {
-	desc := ui_param_desc(ctx, param_idx)
+	desc := param_desc(ctx.plugin, param_idx)
 	buf := make([]byte, 40, allocator = ctx.plugin.host.frame_allocator)
 	max_width: f32 = 0
 
@@ -850,7 +838,7 @@ ui_slider_param_max_value_width :: proc(ctx: ^UIContext, param_idx: ParamIndex) 
 
 @(private="file")
 ui_param_value_label :: proc(ctx: ^UIContext, param_idx: ParamIndex, text_align: AlignX = .Center) {
-	desc := ui_param_desc(ctx, param_idx)
+	desc := param_desc(ctx.plugin, param_idx)
 	max_w := ui_slider_param_max_value_width(ctx, param_idx)
 	buf := make([]byte, 40, allocator = ctx.plugin.host.frame_allocator)
 	str := b.param_format_value_with_unit(ctx.plugin.host.params.values[param_idx], desc, buf)
@@ -861,44 +849,10 @@ ui_param_value_label :: proc(ctx: ^UIContext, param_idx: ParamIndex, text_align:
 }
 
 @(private="file")
-ui_param_get_normalized :: proc(ctx: ^UIContext, idx: ParamIndex) -> f32 {
-	inst := ctx.plugin.host
-	if inst == nil || inst.params == nil do return 0
-	return f32(b.param_to_normalized(inst.params.values[idx], ui_param_desc(ctx, idx)))
-}
-
-@(private="file")
-ui_param_set_normalized :: proc(ctx: ^UIContext, idx: ParamIndex, norm: f32) {
-	inst := ctx.plugin.host
-	if inst != nil && inst.params != nil {
-		inst.params.values[idx] = b.normalized_to_param(f64(norm), ui_param_desc(ctx, idx))
-	}
-	if inst != nil && inst.host_api != nil && inst.host_api.param_edit_change != nil {
-		inst.host_api.param_edit_change(inst.host_api.ctx, i32(idx), f64(norm))
-	}
-}
-
-@(private="file")
-ui_param_begin_edit :: proc(ctx: ^UIContext, idx: ParamIndex) {
-	inst := ctx.plugin.host
-	if inst != nil && inst.host_api != nil && inst.host_api.param_edit_start != nil {
-		inst.host_api.param_edit_start(inst.host_api.ctx, i32(idx))
-	}
-}
-
-@(private="file")
-ui_param_end_edit :: proc(ctx: ^UIContext, idx: ParamIndex) {
-	inst := ctx.plugin.host
-	if inst != nil && inst.host_api != nil && inst.host_api.param_edit_end != nil {
-		inst.host_api.param_edit_end(inst.host_api.ctx, i32(idx))
-	}
-}
-
-@(private="file")
 binding_get_norm :: proc(ctx: ^UIContext, binding: ValueBinding) -> f32 {
 	switch v in binding {
 	case FloatBinding: return clamp((v.val^ - v.min) / (v.max - v.min), 0, 1)
-	case ParamBinding: return ui_param_get_normalized(ctx, v.param_idx)
+	case ParamBinding: return f32(param_get_normalized(ctx.plugin, v.param_idx))
 	}
 	return 0
 }
@@ -907,7 +861,7 @@ binding_get_norm :: proc(ctx: ^UIContext, binding: ValueBinding) -> f32 {
 binding_set_norm :: proc(ctx: ^UIContext, binding: ValueBinding, norm: f32) {
 	switch v in binding {
 	case FloatBinding: v.val^ = v.min + norm * (v.max - v.min)
-	case ParamBinding: ui_param_set_normalized(ctx, v.param_idx, norm)
+	case ParamBinding: param_set_normalized(ctx.plugin, v.param_idx, f64(norm))
 	}
 }
 
@@ -915,7 +869,7 @@ binding_set_norm :: proc(ctx: ^UIContext, binding: ValueBinding, norm: f32) {
 @(private="file")
 binding_index_to_norm :: proc(ctx: ^UIContext, binding: ValueBinding, index: int, count: int) -> f32 {
 	if pb, ok := binding.(ParamBinding); ok {
-		desc := ui_param_desc(ctx, pb.param_idx)
+		desc := param_desc(ctx.plugin, pb.param_idx)
 		if desc.step_count > 0 do return f32(index) / f32(desc.step_count)
 		return 0
 	}
@@ -927,7 +881,7 @@ binding_index_to_norm :: proc(ctx: ^UIContext, binding: ValueBinding, index: int
 binding_norm_to_index :: proc(ctx: ^UIContext, binding: ValueBinding, count: int) -> int {
 	norm := binding_get_norm(ctx, binding)
 	if pb, ok := binding.(ParamBinding); ok {
-		desc := ui_param_desc(ctx, pb.param_idx)
+		desc := param_desc(ctx.plugin, pb.param_idx)
 		if desc.step_count > 0 do return clamp(int(math.round(norm * f32(desc.step_count))), 0, count - 1)
 		return 0
 	}
@@ -937,23 +891,18 @@ binding_norm_to_index :: proc(ctx: ^UIContext, binding: ValueBinding, count: int
 
 @(private="file")
 binding_begin_edit :: proc(ctx: ^UIContext, binding: ValueBinding) {
-	if pb, ok := binding.(ParamBinding); ok do ui_param_begin_edit(ctx, pb.param_idx)
+	if pb, ok := binding.(ParamBinding); ok do param_begin_edit(ctx.plugin, pb.param_idx)
 }
 
 @(private="file")
 binding_end_edit :: proc(ctx: ^UIContext, binding: ValueBinding) {
-	if pb, ok := binding.(ParamBinding); ok do ui_param_end_edit(ctx, pb.param_idx)
+	if pb, ok := binding.(ParamBinding); ok do param_end_edit(ctx.plugin, pb.param_idx)
 }
 
 @(private="file")
 binding_reset_to_default :: proc(ctx: ^UIContext, binding: ValueBinding) {
 	if pb, ok := binding.(ParamBinding); ok {
-		idx := pb.param_idx
-		ui_param_begin_edit(ctx, idx)
-		desc := ui_param_desc(ctx, idx)
-		default_normalized := f32(b.param_to_normalized(desc.default_value, desc))
-		ui_param_set_normalized(ctx, pb.param_idx, default_normalized)
-		ui_param_end_edit(ctx, idx)
+		param_commit(ctx.plugin, pb.param_idx, param_desc(ctx.plugin, pb.param_idx).default_value)
 	}
 }
 
@@ -1168,11 +1117,10 @@ ui_interact_components :: proc(ctx: ^UIContext) {
 							case ToggleBoolBinding:
 								v.val^ = !v.val^
 							case ParamBinding:
-								cur := ui_param_get_normalized(ctx, v.param_idx)
-								new := f32(0) if cur >= 0.5 else f32(1)
-								ui_param_begin_edit(ctx, v.param_idx)
-								ui_param_set_normalized(ctx, v.param_idx, new)
-								ui_param_end_edit(ctx, v.param_idx)
+								on := param_get_normalized(ctx.plugin, v.param_idx) >= 0.5
+								param_begin_edit(ctx.plugin, v.param_idx)
+								param_set_normalized(ctx.plugin, v.param_idx, 0 if on else 1)
+								param_end_edit(ctx.plugin, v.param_idx)
 							}
 						}
 						ctx.active_id = 0
@@ -1599,7 +1547,7 @@ ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 				case ToggleBoolBinding:
 					on = v.val^
 				case ParamBinding:
-					on = ui_param_get_normalized(ctx, v.param_idx) >= 0.5
+					on = param_get_normalized(ctx.plugin, v.param_idx) >= 0.5
 				}
 
 				t := ui_animate(ctx, c.id, f32(1) if on else f32(0), 18)

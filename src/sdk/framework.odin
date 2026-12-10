@@ -279,8 +279,6 @@ framework_reset :: proc(plug: ^PluginProcessor) {
 
 // Instance state, saved with projects and presets. Controller thread only
 // Not available in setup_controller, read it in state_changed. A missing key means use the default
-// Returned bytes stay valid until the next state_set of that key or a state load
-
 state_set :: proc(plug: ^PluginController, key: string, bytes: []u8) {
 	if strings.has_prefix(key, b.RESERVED_ID_PREFIX) {
 		log.errorf("state key %q uses the reserved prefix %q", key, b.RESERVED_ID_PREFIX)
@@ -294,6 +292,58 @@ state_get :: proc(plug: ^PluginController, key: string) -> []u8 {
 	api := plug.host.host_api
 	if api == nil || api.state_get == nil do return nil
 	return api.state_get(api.ctx, key)
+}
+
+param_desc :: proc(plug: ^PluginController, param: $P) -> b.ParamDescriptor where intrinsics.type_is_enum(P) || P == ParamIndex {
+	idx := ParamIndex(param)
+	live := plugin_api().get_plugin_descriptor().params
+	if plug == nil || plug.host == nil || len(plug.host.param_descs) == 0 do return live[idx]
+	d := plug.host.param_descs[idx]
+	if int(idx) < len(live) {
+		d.name, d.short_name, d.labels = live[idx].name, live[idx].short_name, live[idx].labels
+	}
+	return d
+}
+
+param_get :: proc(plug: ^PluginController, param: $P) -> f64 where intrinsics.type_is_enum(P) || P == ParamIndex {
+	if plug.host.params == nil do return 0
+	return plug.host.params.values[ParamIndex(param)]
+}
+
+param_get_normalized :: proc(plug: ^PluginController, param: $P) -> f64 where intrinsics.type_is_enum(P) || P == ParamIndex {
+	return b.param_to_normalized(param_get(plug, param), param_desc(plug, param))
+}
+
+param_begin_edit :: proc(plug: ^PluginController, param: $P) where intrinsics.type_is_enum(P) || P == ParamIndex {
+	api := plug.host.host_api
+	if api != nil && api.param_edit_start != nil do api.param_edit_start(api.ctx, i32(param))
+}
+
+param_end_edit :: proc(plug: ^PluginController, param: $P) where intrinsics.type_is_enum(P) || P == ParamIndex {
+	api := plug.host.host_api
+	if api != nil && api.param_edit_end != nil do api.param_edit_end(api.ctx, i32(param))
+}
+
+// Wrap with param_begin_edit/param_end_edit so the host sees one gesture
+param_set :: proc(plug: ^PluginController, param: $P, value: f64) where intrinsics.type_is_enum(P) || P == ParamIndex {
+	param_set_normalized(plug, param, b.param_to_normalized(value, param_desc(plug, param)))
+}
+
+// Wrap with param_begin_edit/param_end_edit so the host sees one gesture
+param_set_normalized :: proc(plug: ^PluginController, param: $P, norm: f64) where intrinsics.type_is_enum(P) || P == ParamIndex {
+	host := plug.host
+	if host.params != nil {
+		host.params.values[ParamIndex(param)] = b.normalized_to_param(norm, param_desc(plug, param))
+	}
+	api := host.host_api
+	if api != nil && api.param_edit_change != nil do api.param_edit_change(api.ctx, i32(param), norm)
+}
+
+// begin, set and end in one go, for clicks and preset recalls
+param_commit :: proc(plug: ^PluginController, param: $P, value: f64) where intrinsics.type_is_enum(P) || P == ParamIndex {
+	param_begin_edit(plug, param)
+	param_set(plug, param, value)
+	param_end_edit(plug, param)
 }
 
 // default_* falls back to min_*, then DEFAULT_VIEW_*. min_*/max_* stay zero
