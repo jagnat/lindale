@@ -133,7 +133,8 @@ build_vst3_dylib :: proc(out_path: string, target: string = "") {
 	if !opts.no_hot do append(&args, "-define:HOT_DLL=true")
 	if target != "" do append(&args, fmt.tprintf("-target:%s", target))
 	when ODIN_OS == .Darwin {
-		append(&args, fmt.tprintf("-extra-linker-flags:-install_name @loader_path/%s", plugin))
+		// on mac, we need to disable dyld exporting weak symbols across every plugin and causing shared globasls. only export our required symbols
+		append(&args, fmt.tprintf("-extra-linker-flags:-install_name @loader_path/%s -Wl,-exported_symbol,_GetPluginFactory -Wl,-exported_symbol,_bundleEntry -Wl,-exported_symbol,_bundleExit", plugin))
 	}
 	ps: os.Process_State
 	exec(args[:], ps = &ps)
