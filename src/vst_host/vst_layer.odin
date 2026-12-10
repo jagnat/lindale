@@ -44,7 +44,10 @@ patch_cid_for_plugin :: proc(cid: ^vst3.TUID, plugin: string) {
 	hash.init(&ctx, .SHA256)
 	for part in ([?]string{sdk.PLUGIN_VENDOR_ID, ".", plugin}) do hash.update(&ctx, transmute([]byte)part)
 	hash.final(&ctx, digest[:])
-	for &b, i in cid do b ~= digest[i]
+	// mask through the uid layout so the logical id matches across platforms
+	w := transmute([8]u32be)digest
+	mask := vst3.SMTG_INLINE_UID(u32(w[0]), u32(w[1]), u32(w[2]), u32(w[3]))
+	for &b, i in cid do b ~= mask[i]
 }
 
 LindalePluginFactory :: struct {
