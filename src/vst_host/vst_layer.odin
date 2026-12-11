@@ -99,6 +99,19 @@ when ODIN_OS == .Darwin {
 	}
 }
 
+// Host stream sizes can be reported wrong, so read chunked until empty
+read_state_stream :: proc(state: ^vst3.IBStream) -> (data: [dynamic]u8, ok: bool) {
+	if state.seek(state, 0, 0, nil) != vst3.kResultOk do return
+	chunk: [4096]u8
+	for {
+		n: i32
+		state.read(state, &chunk, len(chunk), &n)
+		if n <= 0 do break
+		append(&data, ..chunk[:min(int(n), len(chunk))])
+	}
+	return data, true
+}
+
 deinit :: proc() {
 	log.info("Deinitializing")
 	hs.hotload_deinit()
@@ -363,6 +376,7 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 			bus.mediaType = type
 			bus.direction = dir
 			bus.channelCount = i32(arrangement_channel_count(arrangement))
+			bus.name = {}
 			utf16.encode_string(bus.name[:], "Main")
 			bus.busType = .Main
 			bus.flags = u32(vst3.BusFlags.kDefaultActive)
@@ -373,6 +387,7 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 			bus.mediaType = type
 			bus.direction = dir
 			bus.channelCount = 1
+			bus.name = {}
 			utf16.encode_string(bus.name[:], "Event In")
 			bus.busType = .Main
 			bus.flags = u32(vst3.BusFlags.kDefaultActive)
@@ -399,15 +414,11 @@ create_lindale_processor :: proc() -> ^LindaleProcessor {
 	lp_comp_setState :: proc "system" (this: rawptr, state: ^vst3.IBStream) -> vst3.TResult {
 		processor := container_of(cast(^vst3.IComponent)this, LindaleProcessor, "component")
 		context = processor.ctx
-		end_pos: i64
-		state.seek(state, 0, 2, &end_pos) // SEEK_END
-		state.seek(state, 0, 0, nil)       // SEEK_SET
-		if end_pos <= 0 do return vst3.kResultOk
-		data := make([]u8, end_pos)
+		data, ok := read_state_stream(state)
 		defer delete(data)
-		bytes_read: i32
-		state.read(state, raw_data(data), i32(end_pos), &bytes_read)
-		if !hs.deserialize_state(&processor.rt.params, &processor.rt.param_values, &processor.state, data[:bytes_read]) do return vst3.kResultFalse
+		if !ok do return vst3.kResultFalse
+		if len(data) == 0 do return vst3.kResultOk
+		if !hs.deserialize_state(&processor.rt.params, &processor.rt.param_values, &processor.state, data[:]) do return vst3.kResultFalse
 		intrinsics.atomic_store(&processor.state_dirty, true)
 		return vst3.kResultOk
 	}
@@ -1123,16 +1134,12 @@ create_lindale_controller :: proc () -> ^LindaleController {
 	lc_ec_setComponentState :: proc "system" (this: rawptr, state: ^vst3.IBStream) -> vst3.TResult {
 		controller := container_of(cast(^vst3.IEditController)this, LindaleController, "edit_controller")
 		context = controller.ctx
-		end_pos: i64
-		state.seek(state, 0, 2, &end_pos) // SEEK_END
-		state.seek(state, 0, 0, nil)       // SEEK_SET
-		if end_pos <= 0 do return vst3.kResultOk
-		data := make([]u8, end_pos)
+		data, ok := read_state_stream(state)
 		defer delete(data)
-		bytes_read: i32
-		state.read(state, raw_data(data), i32(end_pos), &bytes_read)
+		if !ok do return vst3.kResultFalse
+		if len(data) == 0 do return vst3.kResultOk
 		// the processor already holds the state_get data, the controller only needs params
-		if !hs.deserialize_state(&controller.rt.params, &controller.rt.param_values, nil, data[:bytes_read]) do return vst3.kResultFalse
+		if !hs.deserialize_state(&controller.rt.params, &controller.rt.param_values, nil, data[:]) do return vst3.kResultFalse
 		mod := hs.controller_runtime_sync(&controller.rt, false)
 		mod.api.state_changed(&controller.rt.plugin)
 		return vst3.kResultOk
@@ -1189,10 +1196,11 @@ create_lindale_controller :: proc () -> ^LindaleController {
 		if !known do return vst3.kInvalidArgument
 		desc := hs.param_desc_live(&controller.rt.params, idx)
 
-		buffer: [128]u8
+		buffer: [128 * 3]u8
 		plain_val := bridge.normalized_to_param(valueNormalized, desc)
 		display_str := bridge.param_format_value(plain_val, desc, buffer[:])
-		utf16.encode_string(str[:128], display_str)
+		n := utf16.encode_string(str[:127], display_str)
+		str[n] = 0
 
 		return vst3.kResultOk
 	}
@@ -1204,9 +1212,12 @@ create_lindale_controller :: proc () -> ^LindaleController {
 		if !known do return vst3.kInvalidArgument
 		desc := hs.param_desc_live(&controller.rt.params, idx)
 
-		buffer: [128]u8
-		utf16.decode_to_utf8(buffer[:], str[:128])
-		plain_val, ok := bridge.param_parse_value(string(buffer[:]), desc)
+		buffer: [128 * 3]u8
+		n := 0
+		for n < 128 && str[n] != 0 do n+=1
+
+		end := utf16.decode_to_utf8(buffer[:], str[:n])
+		plain_val, ok := bridge.param_parse_value(string(buffer[:end]), desc)
 		if !ok do return vst3.kInvalidArgument
 		valueNormalized^ = bridge.param_to_normalized(plain_val, desc)
 
