@@ -2,7 +2,7 @@ package standalone_host
 
 import "base:runtime"
 import "base:intrinsics"
-import F "core:sys/darwin/Foundation"
+import F "vendor:darwin/AppKit"
 
 import "../bridge"
 import "../sdk"
@@ -41,8 +41,8 @@ window_create :: proc(title: string, cfg: sdk.ViewConfig) -> PlatformWindow {
 	app := F.Application.sharedApplication()
 	app->setActivationPolicy(.Regular)
 
-	style := F.WindowStyleMaskTitled | F.WindowStyleMaskClosable | F.WindowStyleMaskMiniaturizable
-	if cfg.resizable do style |= F.WindowStyleMaskResizable
+	style := F.WindowStyleMask{.Titled, .Closable, .Miniaturizable}
+	if cfg.resizable do style += {.Resizable}
 
 	rect := F.Rect {
 		origin = {0, 0},

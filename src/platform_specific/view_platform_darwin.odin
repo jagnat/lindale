@@ -4,7 +4,7 @@ import "base:runtime"
 import "core:log"
 import "core:math/linalg"
 
-import F "core:sys/darwin/Foundation"
+import F "vendor:darwin/AppKit"
 import MTL "vendor:darwin/Metal"
 import CA "vendor:darwin/QuartzCore"
 
@@ -327,13 +327,13 @@ renderer_create :: proc(parent: rawptr, width, height: i32) -> bridge.Renderer {
 	}
 
 	sampler_desc := F.new(MTL.SamplerDescriptor)
-	defer F.release(sampler_desc)
+	defer sampler_desc->release()
 	sampler_desc->setMinFilter(.Nearest)
 	sampler_desc->setMagFilter(.Nearest)
 	sampler_desc->setMipFilter(.NotMipmapped)
 	sampler_desc->setSAddressMode(.Repeat)
 	sampler_desc->setTAddressMode(.Repeat)
-	renderer.sampler = device->newSamplerState(sampler_desc)
+	renderer.sampler = device->newSamplerStateWithDescriptor(sampler_desc)
 
 	// Create 1x1 white texture for solid color rendering
 	renderer.next_texture_slot = 1 // Reserve slot 0 as invalid
@@ -353,25 +353,25 @@ renderer_destroy :: proc(r: bridge.Renderer) {
 
 	for &slot in renderer.textures {
 		if slot.in_use && slot.texture != nil {
-			F.release(cast(^F.Object)slot.texture)
+			slot.texture->release()
 		}
 	}
 
-	if renderer.sampler != nil do F.release(cast(^F.Object)renderer.sampler)
+	if renderer.sampler != nil do renderer.sampler->release()
 	// In-flight command buffers retain what they use, so no need to wait
 	for &slot in renderer.frame_slots {
-		if slot.command_buffer != nil do F.release(cast(^F.Object)slot.command_buffer)
-		if slot.instance_buffer != nil do F.release(cast(^F.Object)slot.instance_buffer)
+		if slot.command_buffer != nil do slot.command_buffer->release()
+		if slot.instance_buffer != nil do slot.instance_buffer->release()
 	}
-	for pipeline in renderer.pipelines do if pipeline != nil do F.release(cast(^F.Object)pipeline)
-	if renderer.command_queue != nil do F.release(cast(^F.Object)renderer.command_queue)
+	for pipeline in renderer.pipelines do if pipeline != nil do pipeline->release()
+	if renderer.command_queue != nil do renderer.command_queue->release()
 
 	if renderer.view != nil {
 		intrinsics.objc_send(nil, renderer.view, "removeFromSuperview")
-		F.release(cast(^F.Object)renderer.view)
+		renderer.view->release()
 	}
 
-	if renderer.device != nil do F.release(cast(^F.Object)renderer.device)
+	if renderer.device != nil do renderer.device->release()
 
 	free(renderer)
 }
@@ -455,8 +455,8 @@ create_texture_internal :: proc(renderer: ^MetalRenderer, width, height: u32, fo
 	if slot == 0 do return bridge.INVALID_TEXTURE
 
 	desc := F.new(MTL.TextureDescriptor)
-	defer F.release(desc)
-	desc->setTextureType(.Type2D)
+	defer desc->release()
+	desc->setTextureType(._2D)
 	desc->setWidth(F.UInteger(width))
 	desc->setHeight(F.UInteger(height))
 	desc->setStorageMode(.Managed)
@@ -471,7 +471,7 @@ create_texture_internal :: proc(renderer: ^MetalRenderer, width, height: u32, fo
 	}
 	desc->setPixelFormat(mtl_format)
 
-	texture := renderer.device->newTexture(desc)
+	texture := renderer.device->newTextureWithDescriptor(desc)
 	if texture == nil do return bridge.INVALID_TEXTURE
 
 	renderer.textures[slot] = TextureSlot{
@@ -493,7 +493,7 @@ renderer_destroy_texture :: proc(r: bridge.Renderer, handle: bridge.TextureHandl
 
 	slot := &renderer.textures[handle]
 	if slot.in_use && slot.texture != nil {
-		F.release(cast(^F.Object)slot.texture)
+		slot.texture->release()
 		slot^ = {}
 	}
 }
@@ -517,7 +517,7 @@ upload_texture_internal :: proc(renderer: ^MetalRenderer, handle: bridge.Texture
 
 	region := MTL.Region{
 		origin = {0, 0, 0},
-		size = {F.Integer(slot.width), F.Integer(slot.height), 1},
+		size = {F.UInteger(slot.width), F.UInteger(slot.height), 1},
 	}
 
 	slot.texture->replaceRegion(region, 0, raw_data(pixels), F.UInteger(bytes_per_row))
@@ -555,7 +555,7 @@ renderer_begin_frame :: proc(r: bridge.Renderer) -> bool {
 	slot := &renderer.frame_slots[renderer.frame_slot]
 	if slot.command_buffer != nil {
 		slot.command_buffer->waitUntilCompleted()
-		F.release(cast(^F.Object)slot.command_buffer)
+		slot.command_buffer->release()
 		slot.command_buffer = nil
 	}
 
@@ -590,7 +590,7 @@ renderer_end_frame :: proc(r: bridge.Renderer) {
 		(cast(^MTL.Drawable)renderer.current_drawable)->present()
 	}
 
-	F.retain(cast(^F.Object)renderer.command_buffer)
+	renderer.command_buffer->retain()
 	renderer.frame_slots[renderer.frame_slot].command_buffer = renderer.command_buffer
 
 	renderer.command_buffer = nil
@@ -692,10 +692,10 @@ renderer_draw :: proc(r: bridge.Renderer, cmd: bridge.DrawCommand) {
 		y1 := min(cmd.scissor.y + cmd.scissor.h, renderer.physical_height)
 		if x1 <= x0 || y1 <= y0 do return
 		scissor_rect := MTL.ScissorRect{
-			x = F.Integer(x0),
-			y = F.Integer(y0),
-			width = F.Integer(x1 - x0),
-			height = F.Integer(y1 - y0),
+			x = F.UInteger(x0),
+			y = F.UInteger(y0),
+			width = F.UInteger(x1 - x0),
+			height = F.UInteger(y1 - y0),
 		}
 		renderer.render_encoder->setScissorRect(scissor_rect)
 	} else {
@@ -703,8 +703,8 @@ renderer_draw :: proc(r: bridge.Renderer, cmd: bridge.DrawCommand) {
 		scissor_rect := MTL.ScissorRect{
 			x = 0,
 			y = 0,
-			width = F.Integer(renderer.physical_width),
-			height = F.Integer(renderer.physical_height),
+			width = F.UInteger(renderer.physical_width),
+			height = F.UInteger(renderer.physical_height),
 		}
 		renderer.render_encoder->setScissorRect(scissor_rect)
 	}
@@ -732,7 +732,7 @@ renderer_draw :: proc(r: bridge.Renderer, cmd: bridge.DrawCommand) {
 	}
 
 	// 4 vertices per instance (triangle strip quad), starting at the instance offset
-	renderer.render_encoder->drawPrimitivesWithInstances(.TriangleStrip, 0, 4, F.UInteger(cmd.instance_count), F.UInteger(cmd.instance_offset))
+	renderer.render_encoder->drawPrimitives(.TriangleStrip, 0, 4, F.UInteger(cmd.instance_count), F.UInteger(cmd.instance_offset))
 }
 
 // Pipeline creation
@@ -743,7 +743,7 @@ create_instance_buffer :: proc(renderer: ^MetalRenderer, slot: ^FrameSlot, capac
 	buffer := renderer.device->newBufferWithLength(F.UInteger(capacity * size_of(bridge.DrawInstance)), {.StorageModeManaged})
 	if buffer == nil do return false
 
-	if slot.instance_buffer != nil do F.release(cast(^F.Object)slot.instance_buffer)
+	if slot.instance_buffer != nil do slot.instance_buffer->release()
 	slot.instance_buffer = buffer
 	slot.instance_capacity = capacity
 	return true
@@ -753,24 +753,24 @@ create_instance_buffer :: proc(renderer: ^MetalRenderer, slot: ^FrameSlot, capac
 create_pipeline :: proc(renderer: ^MetalRenderer) -> bool {
 	// Compile shader
 	compile_options := F.new(MTL.CompileOptions)
-	defer F.release(compile_options)
+	defer compile_options->release()
 
-	shader_string := F.String.alloc()->initWithBytesNoCopy(raw_data(shader_source), F.UInteger(len(shader_source)), .UTF8, false)
-	defer F.release(shader_string)
+	shader_string := F.String.alloc()->initWithBytesNoCopy(raw_data(shader_source), F.UInteger(len(shader_source)), F.UTF8StringEncoding, false)
+	defer shader_string->release()
 
 	library, err := renderer.device->newLibraryWithSource(shader_string, compile_options)
 	if err != nil do return false
-	defer F.release(cast(^F.Object)library)
+	defer library->release()
 
 	vertex_func := library->newFunctionWithName(F.AT("VSMain"))
 	fragment_func := library->newFunctionWithName(F.AT("PSMain"))
 	if vertex_func == nil || fragment_func == nil do return false
-	defer F.release(cast(^F.Object)vertex_func)
-	defer F.release(cast(^F.Object)fragment_func)
+	defer vertex_func->release()
+	defer fragment_func->release()
 
 	// Create vertex descriptor for instance data
 	vertex_desc := F.new(MTL.VertexDescriptor)
-	defer F.release(vertex_desc)
+	defer vertex_desc->release()
 
 	// Attribute 0: pos0
 	vertex_desc->attributes()->object(0)->setFormat(.Float2)
@@ -823,7 +823,7 @@ create_pipeline :: proc(renderer: ^MetalRenderer) -> bool {
 	vertex_desc->layouts()->object(1)->setStepRate(1)
 
 	pipeline_desc := F.new(MTL.RenderPipelineDescriptor)
-	defer F.release(pipeline_desc)
+	defer pipeline_desc->release()
 
 	pipeline_desc->setVertexFunction(vertex_func)
 	pipeline_desc->setFragmentFunction(fragment_func)
@@ -856,7 +856,7 @@ create_pipeline :: proc(renderer: ^MetalRenderer) -> bool {
 		color_attachment->setDestinationAlphaBlendFactor(dst_alpha)
 		color_attachment->setAlphaBlendOperation(op)
 
-		pipeline, pipeline_err := renderer.device->newRenderPipelineState(pipeline_desc)
+		pipeline, pipeline_err := renderer.device->newRenderPipelineStateWithDescriptor(pipeline_desc)
 		if pipeline_err != nil do return false
 		renderer.pipelines[mode] = pipeline
 	}

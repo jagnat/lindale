@@ -124,8 +124,8 @@ build_vst3_dylib :: proc(out_path: string, target: string = "") {
 	args := make([dynamic]string, allocator = context.temp_allocator)
 	append(&args, "odin", "build", "vst3",
 		LINDALE_COLLECTION,
-		fmt.tprintf("-define:PLUGIN_ID='%s'", plugin),
-		fmt.tprintf("-define:BUILD_ID='%s'", build_id),
+		fmt.tprintf("-define:PLUGIN_ID=%s", plugin),
+		fmt.tprintf("-define:BUILD_ID=%s", build_id),
 		"-build-mode:dynamic",
 		fmt.tprintf("-out:%s", out_path),
 		opts.release ? "-o:speed" : "-debug")
@@ -133,7 +133,8 @@ build_vst3_dylib :: proc(out_path: string, target: string = "") {
 	if !opts.no_hot do append(&args, "-define:HOT_DLL=true")
 	if target != "" do append(&args, fmt.tprintf("-target:%s", target))
 	when ODIN_OS == .Darwin {
-		append(&args, fmt.tprintf("-extra-linker-flags:-install_name @loader_path/%s", plugin))
+		// on mac, we need to disable dyld exporting weak symbols across every plugin and causing shared globasls. only export our required symbols
+		append(&args, fmt.tprintf("-extra-linker-flags:-install_name @loader_path/%s -Wl,-exported_symbol,_GetPluginFactory -Wl,-exported_symbol,_bundleEntry -Wl,-exported_symbol,_bundleExit", plugin))
 	}
 	ps: os.Process_State
 	exec(args[:], ps = &ps)
@@ -210,8 +211,8 @@ build_standalone :: proc() {
 	args := make([dynamic]string, allocator = context.temp_allocator)
 	append(&args, "odin", "build", "standalone",
 		LINDALE_COLLECTION,
-		fmt.tprintf("-define:PLUGIN_ID='%s'", plugin),
-		fmt.tprintf("-define:BUILD_ID='%s'", build_id),
+		fmt.tprintf("-define:PLUGIN_ID=%s", plugin),
+		fmt.tprintf("-define:BUILD_ID=%s", build_id),
 		fmt.tprintf("-out:%s", exe),
 		opts.release ? "-o:speed" : "-debug")
 	append(&args, ..identity_defines[:])
@@ -243,7 +244,7 @@ build_hotloaded :: proc() {
 	args := make([dynamic]string, allocator = context.temp_allocator)
 	append(&args, "odin", "build", "src",
 		LINDALE_COLLECTION,
-		fmt.tprintf("-define:BUILD_ID='%s'", build_id),
+		fmt.tprintf("-define:BUILD_ID=%s", build_id),
 		"-build-mode:dynamic",
 		fmt.tprintf("-out:out/hot/%sHot.%s", plugin, dynlib.LIBRARY_FILE_EXTENSION),
 		opts.release ? "-o:speed" : "-debug")
@@ -367,8 +368,8 @@ check_plugin :: proc() {
 }
 
 load_manifest :: proc() {
-	m, _, ok := ini.load_map_from_path("plugin.ini", context.allocator)
-	if !ok {
+	m, err := ini.load_map_from_path("plugin.ini", context.allocator)
+	if err != nil {
 		fmt.println("Missing plugin.ini in the plugin directory")
 		os.exit(1)
 	}
@@ -382,12 +383,12 @@ load_manifest :: proc() {
 	plugin = manifest["id"]
 	if manifest["name"] == "" do manifest["name"] = plugin
 	identity_defines = {
-		fmt.aprintf("-define:PLUGIN_NAME='%s'", manifest["name"]),
-		fmt.aprintf("-define:PLUGIN_VERSION='%s'", manifest["version"]),
-		fmt.aprintf("-define:PLUGIN_VENDOR='%s'", manifest["vendor"]),
-		fmt.aprintf("-define:PLUGIN_VENDOR_ID='%s'", manifest["vendor_id"]),
-		fmt.aprintf("-define:PLUGIN_URL='%s'", manifest["url"]),
-		fmt.aprintf("-define:PLUGIN_EMAIL='%s'", manifest["email"]),
+		fmt.aprintf("-define:PLUGIN_NAME=%s", manifest["name"]),
+		fmt.aprintf("-define:PLUGIN_VERSION=%s", manifest["version"]),
+		fmt.aprintf("-define:PLUGIN_VENDOR=%s", manifest["vendor"]),
+		fmt.aprintf("-define:PLUGIN_VENDOR_ID=%s", manifest["vendor_id"]),
+		fmt.aprintf("-define:PLUGIN_URL=%s", manifest["url"]),
+		fmt.aprintf("-define:PLUGIN_EMAIL=%s", manifest["email"]),
 	}
 }
 

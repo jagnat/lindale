@@ -17,7 +17,7 @@ I'm using the Odin language, which I find a perfect fit for audio programming. B
 - A few plugins I'm starting to build to exercise all these pieces. A scope plugin with a few different audio visualization views, a simple synth, an emulator for the Atari POKEY chip oscillators.
 
 ## Setting up dev environment
-- Have the latest Odin compiler installed and in your path, along with a DAW to test in. I test regularly in Reaper and Ableton.
+- Install the Odin compiler (currently on version 2026-12) and add it to your path.
 - A plugin consists of a root folder with build scripts which call into the framework's builder code, along with subfolders for the plugin implementation code, and one or more plugin format entry point shims.
 - Builds are invoked using `build.sh`(mac)/`build.bat`(windows), which pass the Lindale collection path to the Odin compiler and run `build.odin`, which calls into the Lindale build system, written in Odin as well. Execute build commands by running `./build.[sh/bat] <command_name> [args]` while in a plugin's root directory. Everything I mention below implicitly uses this format.
 - The build scripts read from a `lindale_collection.txt` file in the plugin directory, which should contain a path pointing to this repository's root directory locally. If the file doesn't exist, they will generate a default one which assumes Lindale is vendored as a submodule (`./lindale` as the collection path).
