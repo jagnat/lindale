@@ -110,6 +110,7 @@ processor_runtime_publish_setup :: proc(rt: ^ProcessorRuntime, mod: HotModule) {
 	rt.host_ctx.session_allocator = vm.arena_allocator(&rt.session_arenas[next])
 	rt.host_ctx.generation = mod.generation
 	state := mod.api.setup_processor(&rt.plugin)
+	free_all(rt.host_ctx.frame_allocator)
 
 	rt.peer_state.slot_state[next] = state
 	rt.peer_state.slot_dll_gen[next] = mod.generation
@@ -168,6 +169,7 @@ processor_runtime_tail_samples :: proc(rt: ^ProcessorRuntime) -> u32 {
 }
 
 processor_runtime_end_block :: proc(rt: ^ProcessorRuntime) {
+	when ODIN_DEBUG do assert(rt.frame_temp.arena.curr_block.prev == nil, "audio frame allocator overflowed to the heap")
 	free_all(rt.host_ctx.frame_allocator)
 }
 

@@ -141,6 +141,7 @@ framework_get_plugin_descriptor :: proc() -> PluginDescriptor {
 }
 
 framework_process_audio :: proc(plug: ^PluginProcessor) {
+	when ODIN_DEBUG do context.allocator = mem.panic_allocator()
 	actx := plug.audio_processor
 	if actx == nil do return
 	if actx.num_channels == 0 || actx.num_samples == 0 {
