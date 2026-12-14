@@ -281,6 +281,17 @@ Retained :: struct #align(16) {
 	rect: RectF32, // last frame
 	hot_t, active_t: f32,
 	touched: u32,
+	z: u32, // draw order, zero = not hit tested
+	blocks: bool,
+}
+
+Signal :: struct {
+	key: Id,
+	hovered, pressed, released, clicked, double_clicked, right_clicked: bool,
+	dragging: bool,
+	drag_delta: Vec2f, // since press
+	local: Vec2f, // mouse relative to last frame's top left
+	mods: b.KeyModifierSet,
 }
 
 ComponentType :: enum {
@@ -380,7 +391,7 @@ ComponentData :: union {
 Component :: struct {
 	type: ComponentType,
 	id: Id,
-	interactive: bool, // takes hover and clicks
+	interactive: bool, // set by ui_signal
 	layout: Layout,
 	// overrides parent cross-axis alignment
 	align_self_x: Maybe(AlignX),
@@ -439,21 +450,18 @@ UIContext :: struct {
 	// Hit testing
 	hovered_id: Id,
 	active_id: Id,
-	last_clicked_id: Id,
-	drag_anchor_mouse_y: f32,
+	drag_start: Vec2f,
 	drag_anchor_norm: f32,
+	last_signal: Signal,
 	mouse: MouseState,
 	theme: Theme,
 	active_theme: ^Theme, // nil = theme
 	theme_stack: [UI_MAX_DEPTH]^Theme,
 	theme_depth: int,
 
-	// One popup open at a time. Component construction reads this a frame behind
-	// the interact pass that writes it
+	// One popup open at a time
 	open_popup_id: Id,
-	open_popup_frame: u32, // suppresses close-on-click-outside on the frame a popup opened
 	popup_blocks_mouse: bool,
-	needs_redraw: bool, // TODO: unused until we find a better solution than calling the draw callback again
 
 	key_stack: [UI_MAX_DEPTH]Id,
 	key_depth: int,
@@ -567,6 +575,41 @@ ui_animate :: proc(ctx: ^UIContext, key: Id, target: f32, rate: f32 = 14) -> f32
 	return v^
 }
 
+// Uses last frame's rect with this frame's mouse, so input lands on the frame it happens
+ui_signal :: proc(ctx: ^UIContext, c: ^Component) -> Signal {
+	c.interactive = true
+	c.retained = _ui_retained_get(ctx, c.id)
+	m := &ctx.mouse
+	s := Signal{key = c.id, mods = m.modifiers}
+	s.local = m.pos - Vec2f{c.retained.rect.x, c.retained.rect.y}
+	s.hovered = ctx.hovered_id == c.id
+	if s.hovered {
+		s.pressed = .Left in m.pressed
+		s.double_clicked = .Left in m.double_clicked
+		s.right_clicked = .Right in m.pressed
+	}
+	if s.pressed {
+		ctx.active_id = c.id
+		ctx.drag_start = m.pos
+	}
+	if ctx.active_id == c.id {
+		s.drag_delta = m.pos - ctx.drag_start
+		s.dragging = .Left in m.down
+		if !s.dragging {
+			s.released = true
+			s.clicked = s.hovered
+			ctx.active_id = 0
+		}
+	}
+	ctx.last_signal = s
+	return s
+}
+
+// Signal of the last widget, for widgets that return something else
+ui_last :: proc(ctx: ^UIContext) -> Signal {
+	return ctx.last_signal
+}
+
 // ui_next_* targets the next opened component, for composites the outer panel
 
 ui_next_w :: proc(ctx: ^UIContext, sizing: AxisSizing) {
@@ -649,14 +692,15 @@ ui_spacer_on_main_axis :: proc(ctx: ^UIContext, sizing: AxisSizing) {
 }
 
 // grows on both axes by default
-ui_canvas :: proc(ctx: ^UIContext, draw_proc: proc(ctx: ^UIContext, this: ^Component, data: rawptr), data: rawptr, loc := #caller_location) {
+ui_canvas :: proc(ctx: ^UIContext, draw_proc: proc(ctx: ^UIContext, this: ^Component, data: rawptr), data: rawptr, loc := #caller_location) -> Signal {
 	comp := ui_open_component(ctx, loc)
 	comp.type = .Canvas
-	comp.interactive = true
+	sig := ui_signal(ctx, comp)
 	comp.data = CanvasData{draw_proc, data}
 	comp.layout.w = ui_grow()
 	comp.layout.h = ui_grow()
 	ui_close_component(ctx)
+	return sig
 }
 
 ui_is_hovered :: proc(ctx: ^UIContext, comp: ^Component) -> bool {
@@ -678,9 +722,7 @@ ui_label :: proc(ctx: ^UIContext, text: string, size: f32 = 0, text_align: Align
 ui_button :: proc(ctx: ^UIContext, label: string, loc := #caller_location) -> bool {
 	comp := ui_open_component(ctx, loc)
 	comp.type = .Button
-	comp.interactive = true
-	clicked := ctx.last_clicked_id == comp.id
-	if clicked do ctx.last_clicked_id = 0
+	sig := ui_signal(ctx, comp)
 	t := ui_theme(ctx)
 	size := t.text_size[t.text_role]
 	text_size := draw_measure_text(ctx.plugin.draw, label, size)
@@ -689,14 +731,22 @@ ui_button :: proc(ctx: ^UIContext, label: string, loc := #caller_location) -> bo
 	comp.layout.h = ui_fixed((ascent - descent) + t.pad * 2)
 	comp.data = ButtonData{label = label}
 	ui_close_component(ctx)
-	return clicked
+	return sig.clicked
 }
 
 ui_slider :: proc(ctx: ^UIContext, binding: ValueBinding, orientation: SliderOrientation = .Vertical, loc := #caller_location) {
 	comp := ui_open_component(ctx, loc)
 	comp.type = .Slider
-	comp.interactive = true
+	sig := ui_signal(ctx, comp)
 	thumb_w := ui_theme(ctx).slider.size.x
+	if _ui_value_drag(ctx, sig, binding) {
+		r := comp.retained.rect
+		if orientation == .Vertical {
+			if range := r.h - thumb_w; range > 0 do binding_set_norm(ctx, binding, clamp(1 - (sig.local.y - thumb_w / 2) / range, 0, 1))
+		} else {
+			if range := r.w - thumb_w; range > 0 do binding_set_norm(ctx, binding, clamp((sig.local.x - thumb_w / 2) / range, 0, 1))
+		}
+	}
 	if orientation == .Vertical {
 		comp.layout.w = ui_fixed(thumb_w)
 		comp.layout.h = ui_grow(min = 200, max = 500)
@@ -742,7 +792,7 @@ ui_slider_h_param_labeled :: proc(ctx: ^UIContext, param: $P) where intrinsics.t
 ui_drop_down :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, loc := #caller_location) {
 	box := ui_open_component(ctx, loc)
 	box.type = .DropDown
-	box.interactive = true
+	if ui_signal(ctx, box).pressed do ctx.open_popup_id = 0 if ctx.open_popup_id == box.id else box.id
 	open := ctx.open_popup_id == box.id
 	t := ui_theme(ctx)
 	widest: f32
@@ -767,7 +817,13 @@ ui_drop_down :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, 
 		for choice, i in choices {
 			item := ui_open_component(ctx)
 			item.type = .DropDownItem
-			item.interactive = true
+			// release counts even if the press was on the drop down, so press drag release picks
+			if ui_signal(ctx, item).hovered && .Left in ctx.mouse.released {
+				binding_begin_edit(ctx, binding)
+				binding_set_norm(ctx, binding, binding_index_to_norm(ctx, binding, i, len(choices)))
+				binding_end_edit(ctx, binding)
+				ctx.open_popup_id = 0
+			}
 			item.layout.w = ui_fixed(item_w)
 			item.layout.h = ui_fixed(t.control_h)
 			item.data = DropDownItemData {
@@ -808,7 +864,17 @@ ui_drop_down_param :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_is_
 ui_toggle :: proc(ctx: ^UIContext, binding: ToggleBinding, loc := #caller_location) {
 	comp := ui_open_component(ctx, loc)
 	comp.type = .Toggle
-	comp.interactive = true
+	if ui_signal(ctx, comp).clicked {
+		switch v in binding {
+		case ToggleBoolBinding:
+			v.val^ = !v.val^
+		case ParamBinding:
+			on := param_get_normalized(ctx.plugin, v.param_idx) >= 0.5
+			param_begin_edit(ctx.plugin, v.param_idx)
+			param_set_normalized(ctx.plugin, v.param_idx, 0 if on else 1)
+			param_end_edit(ctx.plugin, v.param_idx)
+		}
+	}
 	size := ui_theme(ctx).toggle.size
 	comp.layout.w = ui_fixed(size.x)
 	comp.layout.h = ui_fixed(size.y)
@@ -830,7 +896,10 @@ ui_toggle_param_labeled :: proc(ctx: ^UIContext, param: $P) where intrinsics.typ
 ui_knob :: proc(ctx: ^UIContext, binding: ValueBinding, loc := #caller_location) {
 	comp := ui_open_component(ctx, loc)
 	comp.type = .Knob
-	comp.interactive = true
+	sig := ui_signal(ctx, comp)
+	if _ui_value_drag(ctx, sig, binding) {
+		binding_set_norm(ctx, binding, clamp(ctx.drag_anchor_norm - sig.drag_delta.y / ui_theme(ctx).drag_pixels, 0, 1))
+	}
 	size := ui_theme(ctx).knob.size
 	comp.layout.w = ui_fixed(size.x)
 	comp.layout.h = ui_fixed(size.y)
@@ -943,6 +1012,21 @@ binding_reset_to_default :: proc(ctx: ^UIContext, binding: ValueBinding) {
 	}
 }
 
+// Edit gesture around a drag, double click resets. True while the value follows the mouse
+_ui_value_drag :: proc(ctx: ^UIContext, sig: Signal, binding: ValueBinding) -> bool {
+	if sig.double_clicked {
+		binding_reset_to_default(ctx, binding)
+		ctx.active_id = 0
+		return false
+	}
+	if sig.pressed {
+		binding_begin_edit(ctx, binding)
+		ctx.drag_anchor_norm = binding_get_norm(ctx, binding)
+	}
+	if sig.released do binding_end_edit(ctx, binding)
+	return sig.dragging
+}
+
 @(private="file")
 ui_alloc_component :: proc(ctx: ^UIContext) -> ^Component {
 	if ctx.current_chunk == nil {
@@ -1010,7 +1094,10 @@ ui_close_component :: proc(ctx: ^UIContext) {
 
 ui_frame_begin :: proc(ctx: ^UIContext) {
 	ctx.mouse = ctx.plugin.mouse
-	ctx.hovered_id = 0
+	_ui_hit_test(ctx)
+	if ctx.open_popup_id != 0 && .Left in ctx.mouse.pressed && !ctx.popup_blocks_mouse && ctx.hovered_id != ctx.open_popup_id {
+		ctx.open_popup_id = 0
+	}
 	ctx.first_chunk.count = 0
 	ctx.first_chunk.next = nil
 	ctx.current_chunk = &ctx.first_chunk
@@ -1041,8 +1128,6 @@ ui_frame_end :: proc(ctx: ^UIContext) {
 	assert(ctx.override_count == 0, "component left open at frame end")
 	ui_layout_components(ctx)
 	ui_snap_components_to_pixels(ctx)
-	ui_hover_components(ctx)
-	ui_interact_components(ctx)
 	_ui_update_retained(ctx)
 	ui_generate_draw_calls(ctx)
 	_ui_sweep_retained(ctx)
@@ -1061,17 +1146,18 @@ ui_snap_components_to_pixels :: proc(ctx: ^UIContext) {
 	}
 }
 
-ui_hover_components :: proc(ctx: ^UIContext) {
+// Last frame's rects against this frame's mouse, topmost wins
+_ui_hit_test :: proc(ctx: ^UIContext) {
+	ctx.hovered_id = 0
 	ctx.popup_blocks_mouse = false
-	it := ui_iterate_draw_order(ctx)
-	for c in ui_next_draw_order(&it) {
-		if c == ctx.root do continue
-		mouse_over := collide_vec2_rect(ctx.mouse.pos, c.calc_bounds)
-		if c.blocks_input && mouse_over {
-			ctx.hovered_id = 0
-			ctx.popup_blocks_mouse = true
+	top: u32
+	for &r in ctx.retained {
+		if r.z == 0 || !collide_vec2_rect(ctx.mouse.pos, r.rect) do continue
+		if r.blocks do ctx.popup_blocks_mouse = true
+		if r.z > top {
+			top = r.z
+			ctx.hovered_id = 0 if r.blocks else r.key
 		}
-		if c.interactive && mouse_over do ctx.hovered_id = c.id
 	}
 }
 
@@ -1079,142 +1165,25 @@ _comp_theme :: proc(ctx: ^UIContext, c: ^Component) -> ^Theme {
 	return c.theme if c.theme != nil else &ctx.theme
 }
 
-ui_interact_components :: proc(ctx: ^UIContext) {
-	prev_open_popup := ctx.open_popup_id
-	prev_clicked := ctx.last_clicked_id
+// Rects and draw order for next frame's hit test, plus hover and active animation
+_ui_update_retained :: proc(ctx: ^UIContext) {
+	z: u32
+	active_seen := false
 	it := ui_iterate_draw_order(ctx)
 	for c in ui_next_draw_order(&it) {
-		if c == ctx.root do continue
-		theme := _comp_theme(ctx, c)
-		switch c.type {
-			case .Panel, .Label: break
-			case .Canvas: break // TODO: Canvas interact callback?
-			case .Button: {
-				if c.id == ctx.active_id {
-					if .Left not_in ctx.mouse.down {
-						if ctx.hovered_id == c.id do ctx.last_clicked_id = c.id
-						ctx.active_id = 0
-					}
-				} else if c.id == ctx.hovered_id && .Left in ctx.mouse.pressed {
-					ctx.active_id = c.id
-				}
-			}
-			case .Slider: {
-				d := c.data.(SliderData) or_continue
-				if c.id == ctx.active_id {
-					thumb_w := theme.slider.size.x
-					thumb_r := thumb_w / 2
-					if d.orientation == .Vertical {
-						track_range := c.calc_bounds.h - thumb_w
-						if track_range > 0 {
-							mouse_p := clamp(ctx.mouse.pos.y, c.calc_bounds.y + thumb_r, c.calc_bounds.y + c.calc_bounds.h - thumb_r)
-							norm := clamp(1.0 - (mouse_p - c.calc_bounds.y - thumb_r) / track_range, 0, 1)
-							binding_set_norm(ctx, d.binding, norm)
-						}
-					} else {
-						track_range := c.calc_bounds.w - thumb_w
-						if track_range > 0 {
-							mouse_p := clamp(ctx.mouse.pos.x, c.calc_bounds.x + thumb_r, c.calc_bounds.x + c.calc_bounds.w - thumb_r)
-							norm := clamp((mouse_p - c.calc_bounds.x - thumb_r) / track_range, 0, 1)
-							binding_set_norm(ctx, d.binding, norm)
-						}
-					}
-					if .Left not_in ctx.mouse.down {
-						binding_end_edit(ctx, d.binding)
-						ctx.active_id = 0
-					}
-				} else if c.id == ctx.hovered_id && .Left in ctx.mouse.double_clicked {
-					// Reset param to default on double click
-					binding_reset_to_default(ctx, d.binding)
-				} else if c.id == ctx.hovered_id && .Left in ctx.mouse.pressed {
-					ctx.active_id = c.id
-					binding_begin_edit(ctx, d.binding)
-				}
-			}
-			case .Knob: {
-				d := c.data.(KnobData) or_continue
-				if c.id == ctx.active_id {
-					norm := clamp(ctx.drag_anchor_norm + (ctx.drag_anchor_mouse_y - ctx.mouse.pos.y) / theme.drag_pixels, 0, 1)
-					binding_set_norm(ctx, d.binding, norm)
-					if .Left not_in ctx.mouse.down {
-						binding_end_edit(ctx, d.binding)
-						ctx.active_id = 0
-					}
-				} else if c.id == ctx.hovered_id && .Left in ctx.mouse.double_clicked {
-					// Reset param to default on double click
-					binding_reset_to_default(ctx, d.binding)
-				} else if c.id == ctx.hovered_id && .Left in ctx.mouse.pressed {
-					ctx.active_id = c.id
-					ctx.drag_anchor_mouse_y = ctx.mouse.pos.y
-					ctx.drag_anchor_norm = binding_get_norm(ctx, d.binding)
-					binding_begin_edit(ctx, d.binding)
-				}
-			}
-			case .Toggle: {
-				d := c.data.(ToggleData) or_continue
-				// Click = press + release while hovered
-				if c.id == ctx.active_id {
-					if .Left not_in ctx.mouse.down {
-						if c.id == ctx.hovered_id {
-							switch v in d.binding {
-							case ToggleBoolBinding:
-								v.val^ = !v.val^
-							case ParamBinding:
-								on := param_get_normalized(ctx.plugin, v.param_idx) >= 0.5
-								param_begin_edit(ctx.plugin, v.param_idx)
-								param_set_normalized(ctx.plugin, v.param_idx, 0 if on else 1)
-								param_end_edit(ctx.plugin, v.param_idx)
-							}
-						}
-						ctx.active_id = 0
-					}
-				} else if c.id == ctx.hovered_id && .Left in ctx.mouse.pressed {
-					ctx.active_id = c.id
-				}
-			}
-			case .DropDown: {
-				if c.id == ctx.hovered_id && .Left in ctx.mouse.pressed {
-					if ctx.open_popup_id == c.id {
-						ctx.open_popup_id = 0
-					} else {
-						ctx.open_popup_id = c.id
-						ctx.open_popup_frame = ctx.frame_counter
-					}
-				}
-			}
-			case .DropDownItem: {
-				d := c.data.(DropDownItemData) or_continue
-				if c.id == ctx.hovered_id && .Left in ctx.mouse.released {
-					binding_begin_edit(ctx, d.binding)
-					binding_set_norm(ctx, d.binding, binding_index_to_norm(ctx, d.binding, d.index, d.count))
-					binding_end_edit(ctx, d.binding)
-					ctx.open_popup_id = 0
-				}
-			}
-		}
-	}
-
-	if ctx.open_popup_id != 0 && .Left in ctx.mouse.pressed &&
-	   !ctx.popup_blocks_mouse && ctx.open_popup_frame != ctx.frame_counter {
-		ctx.open_popup_id = 0
-	}
-
-	if ctx.open_popup_id != prev_open_popup || ctx.last_clicked_id != prev_clicked {
-		ctx.needs_redraw = true
-	}
-}
-
-_ui_update_retained :: proc(ctx: ^UIContext) {
-	it := ui_iterate_pre_order(ctx)
-	for c in ui_next_pre_order(&it) {
-		if !c.interactive do continue
+		if !c.interactive && !c.blocks_input do continue
 		r := _ui_retained_get(ctx, c.id)
+		z += 1
+		r.z = z
+		r.blocks = c.blocks_input
 		r.parent = c.parent.id
 		r.rect = c.calc_bounds
 		_approach(&r.hot_t, f32(1) if c.id == ctx.hovered_id else 0, 14, ctx.plugin.frame_dt)
 		_approach(&r.active_t, f32(1) if c.id == ctx.active_id else 0, 14, ctx.plugin.frame_dt)
 		c.retained = r
+		if c.id == ctx.active_id do active_seen = true
 	}
+	if !active_seen do ctx.active_id = 0
 }
 
 // Backward shift deletion, so probe chains stay intact without tombstones
@@ -2470,4 +2439,34 @@ test_retained_payload_and_sweep :: proc(t: ^testing.T) {
 	testing.expect_value(t, ctx.retained_count, 1)
 	testing.expect_value(t, ctx.retained[1].key, 1 + 2 * RETAINED_SIZE)
 	testing.expect_value(t, _ui_retained_get(&ctx, 1 + 2 * RETAINED_SIZE).hot_t, 0.5)
+}
+
+_test_signal_frame :: proc(ctx: ^UIContext, mouse: MouseState) -> Signal {
+	ctx.mouse = mouse
+	_ui_hit_test(ctx)
+	test_init_ctx(ctx)
+	c := ui_open_component(ctx)
+	s := ui_signal(ctx, c)
+	ui_close_component(ctx)
+	c.retained.rect = {10, 10, 20, 20}
+	c.retained.z = 1
+	return s
+}
+
+@(test)
+test_signal_click_lands_on_its_frame :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	ctx: UIContext
+	_test_signal_frame(&ctx, {pos = {15, 15}})
+	s := _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}, pressed = {.Left}})
+	testing.expect(t, s.hovered && s.pressed && s.dragging && !s.clicked, "press")
+	s = _test_signal_frame(&ctx, {pos = {18, 12}, released = {.Left}})
+	testing.expect(t, s.released && s.clicked, "release over it clicks")
+	testing.expect_value(t, s.drag_delta, Vec2f{3, -3})
+	testing.expect_value(t, ctx.active_id, 0)
+
+	blocker := _ui_retained_get(&ctx, 99)
+	blocker^ = {key = 99, rect = {0, 0, 50, 50}, z = 2, blocks = true}
+	s = _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}, pressed = {.Left}})
+	testing.expect(t, !s.hovered && ctx.popup_blocks_mouse, "a popup on top blocks it")
 }
