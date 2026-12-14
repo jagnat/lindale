@@ -599,7 +599,7 @@ pokey_draw_waveform_canvas :: proc(ctx: ^sdk.UIContext, comp: ^sdk.Component, da
 			r.y + r.h / 2 - (r.h / 2 - PAD) * vals[i] / peak,
 		}
 	}
-	sdk.draw_polyline(ctx.plugin.draw, pts, 1.5, {fill = ctx.theme.slider_color})
+	sdk.draw_polyline(ctx.plugin.draw, pts, 1.5, {fill = ctx.theme.accent})
 }
 
 // Snapshots the latest samples and picks a view window phase-locked to the scope voice's period

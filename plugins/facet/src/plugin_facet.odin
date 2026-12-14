@@ -73,11 +73,11 @@ Param :: enum {
 
 @(rodata) facet_param_table := [Param]b.ParamDescriptor {
 	.FFTSize = { id = "fft_size", name = "FFT Size", short_name = "fftsz", min = 0, max = 3, default_value = 2,
-		step_count = 3, unit = .None, flags = {.List, .Hidden}, smooth_ms = sdk.NO_SMOOTHING,
+		step_count = 3, unit = .None, flags = {.List}, smooth_ms = sdk.NO_SMOOTHING,
 		labels = {"1024", "2048", "4096", "8192"},
 	},
 	.FFTMode = { id = "fft_mode", name = "FFT Mode", short_name = "fftmd", min = 0, max = 4, default_value = 0,
-		step_count = 4, unit = .None, flags = {.List, .Hidden}, smooth_ms = sdk.NO_SMOOTHING,
+		step_count = 4, unit = .None, flags = {.List}, smooth_ms = sdk.NO_SMOOTHING,
 		labels = {"L+R", "L", "R", "Sum", "M/S"},
 	},
 }
@@ -610,7 +610,7 @@ draw_hilbert_canvas :: proc(ctx: ^sdk.UIContext, comp: ^sdk.Component, data: raw
 		p0 := a.hilbert_trail[(start + k) % HILBERT_TRAIL_SIZE]
 		p1 := a.hilbert_trail[(start + k + 1) % HILBERT_TRAIL_SIZE]
 		opacity := trail_alpha(f32(k + 1) * inv_n)
-		col := sdk.color_u8_lerp(ctx.theme.bg_color, trace_color, opacity)
+		col := sdk.color_u8_lerp(ctx.theme.bg, trace_color, opacity)
 		x0 := cx + real(p0) * scale
 		y0 := cy - imag(p0) * scale
 		x1 := cx + real(p1) * scale
@@ -771,17 +771,15 @@ init_fft :: proc(plug: ^sdk.PluginController, state: ^FacetControlState) {
 }
 
 facet_setup_controller :: proc(plug: ^sdk.PluginController) -> rawptr {
-	theme := sdk.THEME_JQ
-	theme.font_size = LABEL_SIZE
-	theme.menu_item_height = LABEL_SIZE + 8
-	theme.button_color.a = CONTROL_BG_ALPHA
-	theme.button_hover_color.a = CONTROL_BG_ALPHA
-	theme.button_active_color.a = CONTROL_BG_ALPHA
-	theme.popup_bg_color.a = CONTROL_BG_ALPHA
-	theme.menu_item_hover_color = CONTROL_HOVER_COLOR
-	theme.text_color = CONTROL_TEXT_COLOR
-	theme.border_color = GRID_COLOR
-	theme.popup_border_color = GRID_COLOR
+	theme := sdk.DEFAULT_THEME
+	theme.text_size[.Body] = LABEL_SIZE
+	theme.text_size[.Value] = LABEL_SIZE
+	theme.control_h = LABEL_SIZE + 8
+	theme.raised.a = CONTROL_BG_ALPHA
+	theme.overlay.a = CONTROL_BG_ALPHA
+	theme.menu.colors[.FillSelected] = CONTROL_HOVER_COLOR
+	theme.text = CONTROL_TEXT_COLOR
+	theme.border = GRID_COLOR
 	sdk.ui_set_theme(plug.ui, theme)
 
 	state := new(FacetControlState, allocator = plug.host.session_allocator)

@@ -2,193 +2,184 @@ package sdk
 
 import "base:intrinsics"
 import "core:math"
+import "core:mem"
 import "core:log"
 import "core:testing"
 import b "../bridge"
 
-UITheme :: struct {
-	bg_color: ColorU8,
-	panel_bg_color: ColorU8,
+TextRole :: enum { Body, Small, Caption, Title, Value }
 
-	button_color: ColorU8,
-	button_hover_color: ColorU8,
-	button_active_color: ColorU8,
+ColorRole :: enum { Fill, FillHover, FillActive, FillSelected, Track, Text, Border }
 
-	slider_track_color: ColorU8,
-	slider_color: ColorU8,
-	slider_hover_color: ColorU8,
-	slider_active_color: ColorU8,
-
-	toggle_on_color: ColorU8,
-	toggle_off_color: ColorU8,
-	toggle_thumb_color: ColorU8,
-
-	text_color: ColorU8,
-
-	border_color: ColorU8,
-	panel_border_color: ColorU8,
-
-	padding: f32,
-	item_spacing: f32,
-	corner_radius: f32,
-	border_width: f32,
-	font_size: f32,
-	panel_border_width: f32,
-
-	slider_width: f32,
-	slider_rail_width: f32,
-	slider_rail_border_width: f32,
-	slider_thumb_border_width: f32,
-
-	knob_size: f32,
-	knob_arc_thickness: f32,
-	knob_track_thickness: f32,
-	knob_indicator_inset: f32,
-	knob_start_angle: f32,
-	knob_sweep_angle: f32,
-	knob_drag_pixels: f32,
-
-	toggle_width: f32,
-	toggle_height: f32,
-	toggle_thumb_margin: f32,
-
-	popup_bg_color: ColorU8,
-	popup_border_color: ColorU8,
-	menu_item_hover_color: ColorU8,
-	menu_item_height: f32,
-	menu_gap: f32,
-	chevron_size: f32,
+// radians, 0 = east, increasing clockwise
+KnobArc :: struct {
+	start_angle, sweep: f32,
+	arc_width, track_width: f32,
 }
 
-DEFAULT_THEME : UITheme : {
-	bg_color = {0x3c, 0x3f, 0x41, 0xff},
-	panel_bg_color = {0x3c, 0x3f, 0x41, 0xff},
-	button_color = {0x4e, 0x50, 0x52, 0xff},
-	button_hover_color = {0x55, 0x58, 0x5a, 0xff},
-	button_active_color = {0x5d, 0x5f, 0x62, 0xff},
-	slider_track_color = {0x61, 0x66, 0x69, 0xff},
-	slider_color = {0x4c, 0x87, 0xc8, 0xff},
-	slider_hover_color = {0x60, 0x94, 0xce, 0xff},
-	slider_active_color = {0x6b, 0x9c, 0xd2, 0xff},
-	toggle_on_color = {0x4c, 0x87, 0xc8, 0xff},
-	toggle_off_color = {0x61, 0x66, 0x69, 0xff},
-	toggle_thumb_color = {0xff, 0xff, 0xff, 0xff},
-	text_color = {0xff, 0xff, 0xff, 0xff},
-	border_color = {0x61, 0x63, 0x65, 0xff},
-	panel_border_color = {0xff, 0xff, 0xff, 0xff},
+PainterParams :: union { KnobArc }
 
-	padding = 10,
-	item_spacing = 10,
-	corner_radius = 10,
-	border_width = 1.5,
-	font_size = FONT_SIZE_DEFAULT,
-	panel_border_width = 0.4,
-
-	slider_width = 20,
-	slider_rail_width = 4,
-	slider_rail_border_width = 0.8,
-	slider_thumb_border_width = 0.5,
-
-	knob_size = 64,
-	knob_arc_thickness = 5,
-	knob_track_thickness = 3,
-	knob_indicator_inset = 2,
-	knob_start_angle = f32(3 * math.PI / 4),
-	knob_sweep_angle = f32(3 * math.PI / 2),
-	knob_drag_pixels = 200,
-
-	toggle_width = 40,
-	toggle_height = 22,
-	toggle_thumb_margin = 3,
-
-	popup_bg_color = {0x45, 0x47, 0x49, 0xff},
-	popup_border_color = {0x61, 0x63, 0x65, 0xff},
-	menu_item_hover_color = {0x4c, 0x87, 0xc8, 0xff},
-	menu_item_height = 24,
-	menu_gap = 4,
-	chevron_size = 8,
+Painter :: struct {
+	size: Vec2f, // zero = painter default
+	colors: [ColorRole]Maybe(ColorU8), // nil = derived from the theme
+	params: PainterParams, // nil = painter defaults
 }
 
-THEME_JQ : UITheme : {
-	bg_color = {0x1b, 0x1c, 0x19, 0xff},
-	panel_bg_color = {0x1b, 0x1c, 0x19, 0xff},
-	button_color = {0x4e, 0x50, 0x52, 0xff},
-	button_hover_color = {0x55, 0x58, 0x5a, 0xff},
-	button_active_color = {0x5d, 0x5f, 0x62, 0xff},
-	slider_track_color = {0xcc, 0xc5, 0xb9, 0xff},
-	slider_color = {0x8d, 0xb3, 0x67, 0xff},
-	slider_hover_color = {0x9a, 0xbe, 0x6f, 0xff},
-	slider_active_color = {0xb2, 0xd9, 0x8c, 0xff},
-	toggle_on_color = {0x57, 0x72, 0x77, 0xff},
-	toggle_off_color = {0x40, 0x35, 0x44, 0xff},
-	toggle_thumb_color = {0xeb, 0xed, 0xe9, 0xff},
-	text_color = {0xe9, 0xe6, 0xde, 0xff},
-	border_color = {0xe9, 0xe6, 0xde, 0xff},
-	panel_border_color = {0x50, 0x50, 0x50, 0xff},
+Theme :: struct {
+	bg: ColorU8,
+	surface: ColorU8,
+	raised: ColorU8,
+	track: ColorU8,
+	overlay: ColorU8,
+	border: ColorU8,
+	text: ColorU8,
+	text_dim: ColorU8,
+	accent: ColorU8,
+	on_accent: ColorU8,
 
-	padding = 10,
-	item_spacing = 10,
-	corner_radius = 10,
-	border_width = 1.2,
-	font_size = FONT_SIZE_DEFAULT,
-	panel_border_width = 1.2,
+	// hover and active mix toward text, selected toward accent
+	hover_mix: f32,
+	active_mix: f32,
+	select_mix: f32,
 
-	slider_width = 20,
-	slider_rail_width = 4,
-	slider_rail_border_width = 0.8,
-	slider_thumb_border_width = 0.5,
+	pad: f32,
+	gap: f32,
+	radius: f32,
+	stroke: f32,
+	control_h: f32,
+	text_size: [TextRole]f32,
+	text_role: TextRole,
+	drag_pixels: f32,
 
-	knob_size = 64,
-	knob_arc_thickness = 5,
-	knob_track_thickness = 3,
-	knob_indicator_inset = 2,
-	knob_start_angle = f32(3 * math.PI / 4),
-	knob_sweep_angle = f32(3 * math.PI / 2),
-	knob_drag_pixels = 200,
+	panel, button, knob, slider, toggle, drop_down, menu: Painter,
+}
 
-	toggle_width = 40,
-	toggle_height = 22,
-	toggle_thumb_margin = 3,
+KNOB_ARC_DEFAULT :: KnobArc{
+	start_angle = f32(3 * math.PI / 4),
+	sweep = f32(3 * math.PI / 2),
+	arc_width = 5,
+	track_width = 3,
+}
 
-	popup_bg_color = {0x26, 0x28, 0x23, 0xff},
-	popup_border_color = {0xe9, 0xe6, 0xde, 0xff},
-	menu_item_hover_color = {0x3d, 0x47, 0x32, 0xff},
-	menu_item_height = 24,
-	menu_gap = 4,
-	chevron_size = 8,
+_TEXT_SIZES :: [TextRole]f32{
+	.Body = FONT_SIZE_DEFAULT,
+	.Small = 16,
+	.Caption = 12,
+	.Title = 28,
+	.Value = FONT_SIZE_DEFAULT,
+}
+
+DEFAULT_THEME :: Theme{
+	bg = {0x1b, 0x1c, 0x19, 0xff},
+	surface = {0x1b, 0x1c, 0x19, 0xff},
+	raised = {0x4e, 0x50, 0x52, 0xff},
+	track = {0xcc, 0xc5, 0xb9, 0xff},
+	overlay = {0x26, 0x28, 0x23, 0xff},
+	border = {0xe9, 0xe6, 0xde, 0xff},
+	text = {0xe9, 0xe6, 0xde, 0xff},
+	text_dim = {0x9a, 0x97, 0x8f, 0xff},
+	accent = {0x8d, 0xb3, 0x67, 0xff},
+	on_accent = {0xeb, 0xed, 0xe9, 0xff},
+
+	hover_mix = 0.08,
+	active_mix = 0.16,
+	select_mix = 0.22,
+
+	pad = 10,
+	gap = 4,
+	radius = 10,
+	stroke = 1.2,
+	control_h = 24,
+	text_size = _TEXT_SIZES,
+	drag_pixels = 200,
+
+	panel = {colors = #partial {.Border = ColorU8{0x50, 0x50, 0x50, 0xff}}},
+	knob = {size = {64, 64}},
+	slider = {size = {20, 0}},
+	toggle = {
+		size = {40, 22},
+		colors = #partial {.Fill = ColorU8{0x57, 0x72, 0x77, 0xff}, .Track = ColorU8{0x40, 0x35, 0x44, 0xff}},
+	},
+}
+
+// keeps base alpha
+_mix :: proc(base, toward: ColorU8, t: f32) -> ColorU8 {
+	c := color_u8_lerp(base, toward, t)
+	c.a = base.a
+	return c
+}
+
+// fill is the painter kind's default when .Fill isn't pinned
+paint_color :: proc(t: ^Theme, p: ^Painter, c: ColorRole, fill: ColorU8) -> ColorU8 {
+	if pinned, ok := p.colors[c].?; ok do return pinned
+	base := p.colors[.Fill].? or_else fill
+	switch c {
+	case .Fill: return base
+	case .FillHover: return _mix(base, t.text, t.hover_mix)
+	case .FillActive: return _mix(base, t.text, t.active_mix)
+	case .FillSelected: return _mix(base, t.accent, t.select_mix)
+	case .Track: return t.track
+	case .Text: return t.text
+	case .Border: return t.border
+	}
+	return base
 }
 
 // Persists across frames; call in setup_controller so theme edits survive hot-reload
-ui_set_theme :: proc(ctx: ^UIContext, theme: UITheme) {
+ui_set_theme :: proc(ctx: ^UIContext, theme: Theme) {
 	ctx.theme = theme
 }
 
-ui_push_theme :: proc(ctx: ^UIContext, theme: UITheme) {
-	assert(ctx.theme_depth < UI_MAX_DEPTH)
-	ctx.theme_stack[ctx.theme_depth] = ctx.theme
-	ctx.theme_ptr_stack[ctx.theme_depth] = ctx.active_theme
-	ctx.theme_depth += 1
-	ctx.theme = theme
-	alloc := ctx.plugin.host.frame_allocator if (ctx.plugin != nil && ctx.plugin.host != nil) else context.temp_allocator
-	copy_ptr := new(UITheme, alloc)
-	copy_ptr^ = theme
-	ctx.active_theme = copy_ptr
+ui_theme :: proc(ctx: ^UIContext) -> ^Theme {
+	return ctx.active_theme if ctx.active_theme != nil else &ctx.theme
 }
+
+_ui_frame_alloc :: proc(ctx: ^UIContext) -> mem.Allocator {
+	return ctx.plugin.host.frame_allocator if (ctx.plugin != nil && ctx.plugin.host != nil) else context.temp_allocator
+}
+
+_ui_push_theme_ptr :: proc(ctx: ^UIContext, t: ^Theme) {
+	assert(ctx.theme_depth < UI_MAX_DEPTH)
+	ctx.theme_stack[ctx.theme_depth] = ctx.active_theme
+	ctx.theme_depth += 1
+	ctx.active_theme = t
+}
+
+// Edit the returned copy before building anything under it
+ui_push_theme_copy :: proc(ctx: ^UIContext) -> ^Theme {
+	return ui_push_theme_value(ctx, ui_theme(ctx)^)
+}
+
+ui_push_theme_value :: proc(ctx: ^UIContext, theme: Theme) -> ^Theme {
+	t := new_clone(theme, _ui_frame_alloc(ctx))
+	_ui_push_theme_ptr(ctx, t)
+	return t
+}
+
+ui_push_theme :: proc {ui_push_theme_copy, ui_push_theme_value}
 
 ui_pop_theme :: proc(ctx: ^UIContext) {
 	assert(ctx.theme_depth > 0)
 	ctx.theme_depth -= 1
-	ctx.theme = ctx.theme_stack[ctx.theme_depth]
-	ctx.active_theme = ctx.theme_ptr_stack[ctx.theme_depth]
+	ctx.active_theme = ctx.theme_stack[ctx.theme_depth]
 }
 
-@(deferred_in = _ui_theme_scope_end)
-ui_theme_scope :: proc(ctx: ^UIContext, theme: UITheme) -> bool {
-	ui_push_theme(ctx, theme)
-	return true
+// Popped at the end of the enclosing block
+@(deferred_in = _ui_pop_theme_scoped)
+ui_push_theme_scoped :: proc(ctx: ^UIContext) -> ^Theme {
+	return ui_push_theme_copy(ctx)
 }
-_ui_theme_scope_end :: proc(ctx: ^UIContext, theme: UITheme) {
+_ui_pop_theme_scoped :: proc(ctx: ^UIContext) {
 	ui_pop_theme(ctx)
+}
+
+// Applies to the next widget call only, popped when it returns
+ui_next_widget_theme :: proc(ctx: ^UIContext) -> ^Theme {
+	if ctx.next.theme == nil {
+		ctx.next.theme = new_clone(ui_theme(ctx)^, _ui_frame_alloc(ctx))
+		ctx.next_pending = true
+	}
+	return ctx.next.theme
 }
 
 // zero values are the defaults
@@ -247,6 +238,7 @@ ComponentOverrides :: struct {
 	align_x: Maybe(AlignX),
 	align_y: Maybe(AlignY),
 	float: Maybe(FloatPlacement),
+	theme: ^Theme,
 }
 
 ui_fixed :: proc(pixels: f32) -> AxisSizing {
@@ -392,7 +384,7 @@ Component :: struct {
 	first_child: ^Component,
 	last_child: ^Component,
 	next_sibling: ^Component,
-	theme: ^UITheme, // nil = use ctx.theme
+	theme: ^Theme, // nil = use ctx.theme
 
 	data: ComponentData,
 }
@@ -440,10 +432,9 @@ UIContext :: struct {
 	drag_anchor_mouse_y: f32,
 	drag_anchor_norm: f32,
 	mouse: MouseState,
-	theme: UITheme,
-	active_theme: ^UITheme,
-	theme_stack: [UI_MAX_DEPTH]UITheme,
-	theme_ptr_stack: [UI_MAX_DEPTH]^UITheme,
+	theme: Theme,
+	active_theme: ^Theme, // nil = theme
+	theme_stack: [UI_MAX_DEPTH]^Theme,
 	theme_depth: int,
 
 	// One popup open at a time. Component construction reads this a frame behind
@@ -636,7 +627,8 @@ ui_is_hovered :: proc(ctx: ^UIContext, comp: ^Component) -> bool {
 ui_label :: proc(ctx: ^UIContext, text: string, size: f32 = 0, text_align: AlignX = .Left) {
 	comp := ui_open_component(ctx)
 	comp.type = .Label
-	resolved_size := size if size > 0 else ctx.theme.font_size
+	t := ui_theme(ctx)
+	resolved_size := size if size > 0 else t.text_size[t.text_role]
 	text_size := draw_measure_text(ctx.plugin.draw, text, resolved_size)
 	comp.layout.w = ui_fixed(text_size.x)
 	comp.layout.h = ui_fixed(text_size.y)
@@ -651,10 +643,12 @@ ui_button :: proc(ctx: ^UIContext, label: string, loc := #caller_location) -> bo
 
 	comp := ui_open_component(ctx)
 	comp.type = .Button
-	text_size := draw_measure_text(ctx.plugin.draw, label, ctx.theme.font_size)
-	ascent, descent, _ := font_get_vertical_metrics(&ctx.plugin.draw.font_state, ctx.theme.font_size)
-	comp.layout.w = ui_fixed(text_size.x + ctx.theme.padding * 2)
-	comp.layout.h = ui_fixed((ascent - descent) + ctx.theme.padding * 2)
+	t := ui_theme(ctx)
+	size := t.text_size[t.text_role]
+	text_size := draw_measure_text(ctx.plugin.draw, label, size)
+	ascent, descent, _ := font_get_vertical_metrics(&ctx.plugin.draw.font_state, size)
+	comp.layout.w = ui_fixed(text_size.x + t.pad * 2)
+	comp.layout.h = ui_fixed((ascent - descent) + t.pad * 2)
 	comp.id = id
 	comp.data = ButtonData{label = label}
 	ui_close_component(ctx)
@@ -665,12 +659,13 @@ ui_slider :: proc(ctx: ^UIContext, label: string, binding: ValueBinding, orienta
 	id := ui_make_id(ctx, label, loc)
 	comp := ui_open_component(ctx)
 	comp.type = .Slider
+	thumb_w := ui_theme(ctx).slider.size.x
 	if orientation == .Vertical {
-		comp.layout.w = ui_fixed(ctx.theme.slider_width)
+		comp.layout.w = ui_fixed(thumb_w)
 		comp.layout.h = ui_grow(min = 200, max = 500)
 	} else {
 		comp.layout.w = ui_grow(min = 100, max = 500)
-		comp.layout.h = ui_fixed(ctx.theme.slider_width)
+		comp.layout.h = ui_fixed(thumb_w)
 	}
 	comp.id = id
 	comp.data = SliderData{orientation, binding}
@@ -708,17 +703,17 @@ ui_drop_down :: proc(ctx: ^UIContext, label: string, choices: []string, binding:
 	id := ui_make_id(ctx, label, loc)
 	open := ctx.open_popup_id == id
 
-	widest: f32
-	for choice in choices {
-		widest = math.max(widest, draw_measure_text(ctx.plugin.draw, choice, ctx.theme.font_size).x)
-	}
-	item_w := widest + ctx.theme.padding * 3
-
 	box := ui_open_component(ctx)
 	box.type = .DropDown
+	t := ui_theme(ctx)
+	widest: f32
+	for choice in choices {
+		widest = math.max(widest, draw_measure_text(ctx.plugin.draw, choice, t.text_size[t.text_role]).x)
+	}
+	item_w := widest + t.pad * 3
 	box.id = id
-	box.layout.w = ui_fixed(item_w + ctx.theme.chevron_size + ctx.theme.padding)
-	box.layout.h = ui_fixed(ctx.theme.menu_item_height)
+	box.layout.w = ui_fixed(item_w + t.control_h / 3 + t.pad)
+	box.layout.h = ui_fixed(t.control_h)
 	box.data = DropDownData{choices = choices, binding = binding}
 
 	if open {
@@ -726,9 +721,9 @@ ui_drop_down :: proc(ctx: ^UIContext, label: string, choices: []string, binding:
 		popup := ui_open_component(ctx)
 		popup.type = .Panel
 		popup.data = PanelData{popup = true}
-		popup.layout = {dir = .Vertical, padding = ui_pad(ctx.theme.menu_gap)}
+		popup.layout = {dir = .Vertical, padding = ui_pad(t.gap)}
 		popup.floating = true
-		popup.float = {anchor = .OutsideBottom, flip = true, offset = {0, ctx.theme.menu_gap}}
+		popup.float = {anchor = .OutsideBottom, flip = true, offset = {0, t.gap}}
 		popup.blocks_input = true
 
 		ui_push_id_string(ctx, label)
@@ -738,7 +733,7 @@ ui_drop_down :: proc(ctx: ^UIContext, label: string, choices: []string, binding:
 			item.type = .DropDownItem
 			item.id = ui_make_id(ctx, choice)
 			item.layout.w = ui_fixed(item_w)
-			item.layout.h = ui_fixed(ctx.theme.menu_item_height)
+			item.layout.h = ui_fixed(t.control_h)
 			item.data = DropDownItemData {
 				owner_id = id,
 				index = i,
@@ -778,8 +773,9 @@ ui_toggle :: proc(ctx: ^UIContext, label: string, binding: ToggleBinding, loc :=
 	id := ui_make_id(ctx, label, loc)
 	comp := ui_open_component(ctx)
 	comp.type = .Toggle
-	comp.layout.w = ui_fixed(ctx.theme.toggle_width)
-	comp.layout.h = ui_fixed(ctx.theme.toggle_height)
+	size := ui_theme(ctx).toggle.size
+	comp.layout.w = ui_fixed(size.x)
+	comp.layout.h = ui_fixed(size.y)
 	comp.id = id
 	comp.data = ToggleData{binding = binding}
 	ui_close_component(ctx)
@@ -798,8 +794,9 @@ ui_knob :: proc(ctx: ^UIContext, label: string, binding: ValueBinding, loc := #c
 	id := ui_make_id(ctx, label, loc)
 	comp := ui_open_component(ctx)
 	comp.type = .Knob
-	comp.layout.w = ui_fixed(ctx.theme.knob_size)
-	comp.layout.h = ui_fixed(ctx.theme.knob_size)
+	size := ui_theme(ctx).knob.size
+	comp.layout.w = ui_fixed(size.x)
+	comp.layout.h = ui_fixed(size.y)
 	comp.id = id
 	comp.data = KnobData{binding}
 	ui_close_component(ctx)
@@ -820,18 +817,19 @@ ui_knob_param_labeled :: proc(ctx: ^UIContext, param: $P, loc := #caller_locatio
 ui_slider_param_max_value_width :: proc(ctx: ^UIContext, param_idx: ParamIndex) -> f32 {
 	desc := param_desc(ctx.plugin, param_idx)
 	buf := make([]byte, 40, allocator = ctx.plugin.host.frame_allocator)
+	size := ui_theme(ctx).text_size[.Value]
 	max_width: f32 = 0
 
 	if len(desc.labels) > 0 {
 		for label in desc.labels {
-			w := draw_measure_text(ctx.plugin.draw, label, ctx.theme.font_size).x
+			w := draw_measure_text(ctx.plugin.draw, label, size).x
 			max_width = math.max(max_width, w)
 		}
 	} else {
 		str := b.param_format_value_with_unit(desc.min, desc, buf)
-		max_width = math.max(max_width, draw_measure_text(ctx.plugin.draw, str, ctx.theme.font_size).x)
+		max_width = math.max(max_width, draw_measure_text(ctx.plugin.draw, str, size).x)
 		str = b.param_format_value_with_unit(desc.max, desc, buf)
-		max_width = math.max(max_width, draw_measure_text(ctx.plugin.draw, str, ctx.theme.font_size).x)
+		max_width = math.max(max_width, draw_measure_text(ctx.plugin.draw, str, size).x)
 	}
 	return max_width
 }
@@ -842,10 +840,11 @@ ui_param_value_label :: proc(ctx: ^UIContext, param_idx: ParamIndex, text_align:
 	max_w := ui_slider_param_max_value_width(ctx, param_idx)
 	buf := make([]byte, 40, allocator = ctx.plugin.host.frame_allocator)
 	str := b.param_format_value_with_unit(ctx.plugin.host.params.values[param_idx], desc, buf)
+	size := ui_theme(ctx).text_size[.Value]
 	// widest value so layout doesn't shift
-	w := math.max(max_w, draw_measure_text(ctx.plugin.draw, str, ctx.theme.font_size).x)
+	w := math.max(max_w, draw_measure_text(ctx.plugin.draw, str, size).x)
 	ui_next_w(ctx, ui_fixed(w))
-	ui_label(ctx, str, text_align = text_align)
+	ui_label(ctx, str, size, text_align)
 }
 
 @(private="file")
@@ -915,8 +914,7 @@ ui_alloc_component :: proc(ctx: ^UIContext) -> ^Component {
 	}
 	chunk := ctx.current_chunk
 	if chunk.count >= UI_CHUNK_SIZE {
-		alloc := ctx.plugin.host.frame_allocator if (ctx.plugin != nil && ctx.plugin.host != nil) else context.temp_allocator
-		next := new(UIComponentChunk, alloc)
+		next := new(UIComponentChunk, _ui_frame_alloc(ctx))
 		chunk.next = next
 		ctx.current_chunk = next
 		chunk = next
@@ -942,6 +940,7 @@ ui_add_child_component :: proc(parent, child: ^Component) {
 ui_open_component :: proc(ctx: ^UIContext) -> ^Component {
 	assert(ctx.override_count < UI_MAX_DEPTH)
 	comp := ui_alloc_component(ctx)
+	if ctx.next.theme != nil do _ui_push_theme_ptr(ctx, ctx.next.theme)
 	comp.theme = ctx.active_theme
 	parent := ctx.current_component
 	ui_add_child_component(parent, comp)
@@ -966,6 +965,7 @@ ui_close_component :: proc(ctx: ^UIContext) {
 		comp.floating = true
 		comp.float = f
 	}
+	if over.theme != nil do ui_pop_theme(ctx)
 	ctx.current_component = comp.parent
 }
 
@@ -1032,8 +1032,7 @@ ui_hover_components :: proc(ctx: ^UIContext) {
 	}
 }
 
-@(private="file")
-comp_theme :: proc(ctx: ^UIContext, c: ^Component) -> ^UITheme {
+_comp_theme :: proc(ctx: ^UIContext, c: ^Component) -> ^Theme {
 	return c.theme if c.theme != nil else &ctx.theme
 }
 
@@ -1043,7 +1042,7 @@ ui_interact_components :: proc(ctx: ^UIContext) {
 	it := ui_iterate_draw_order(ctx)
 	for c in ui_next_draw_order(&it) {
 		if c == ctx.root do continue
-		theme := comp_theme(ctx, c)
+		theme := _comp_theme(ctx, c)
 		switch c.type {
 			case .Panel, .Label: break
 			case .Canvas: break // TODO: Canvas interact callback?
@@ -1060,16 +1059,17 @@ ui_interact_components :: proc(ctx: ^UIContext) {
 			case .Slider: {
 				d := c.data.(SliderData) or_continue
 				if c.id == ctx.active_id {
-					thumb_r := theme.slider_width / 2
+					thumb_w := theme.slider.size.x
+					thumb_r := thumb_w / 2
 					if d.orientation == .Vertical {
-						track_range := c.calc_bounds.h - theme.slider_width
+						track_range := c.calc_bounds.h - thumb_w
 						if track_range > 0 {
 							mouse_p := clamp(ctx.mouse.pos.y, c.calc_bounds.y + thumb_r, c.calc_bounds.y + c.calc_bounds.h - thumb_r)
 							norm := clamp(1.0 - (mouse_p - c.calc_bounds.y - thumb_r) / track_range, 0, 1)
 							binding_set_norm(ctx, d.binding, norm)
 						}
 					} else {
-						track_range := c.calc_bounds.w - theme.slider_width
+						track_range := c.calc_bounds.w - thumb_w
 						if track_range > 0 {
 							mouse_p := clamp(ctx.mouse.pos.x, c.calc_bounds.x + thumb_r, c.calc_bounds.x + c.calc_bounds.w - thumb_r)
 							norm := clamp((mouse_p - c.calc_bounds.x - thumb_r) / track_range, 0, 1)
@@ -1091,7 +1091,7 @@ ui_interact_components :: proc(ctx: ^UIContext) {
 			case .Knob: {
 				d := c.data.(KnobData) or_continue
 				if c.id == ctx.active_id {
-					norm := clamp(ctx.drag_anchor_norm + (ctx.drag_anchor_mouse_y - ctx.mouse.pos.y) / theme.knob_drag_pixels, 0, 1)
+					norm := clamp(ctx.drag_anchor_norm + (ctx.drag_anchor_mouse_y - ctx.mouse.pos.y) / theme.drag_pixels, 0, 1)
 					binding_set_norm(ctx, d.binding, norm)
 					if .Left not_in ctx.mouse.down {
 						binding_end_edit(ctx, d.binding)
@@ -1421,16 +1421,18 @@ ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 
 	for c in ui_next_draw_order(&it) {
 		if c == ctx.root do continue // Skip root node
-		theme := comp_theme(ctx, c)
+		theme := _comp_theme(ctx, c)
 		switch c.type {
 			case .Panel: {
 				d := c.data.(PanelData) or_continue
 				if !d.background && !d.popup do continue
+				p := &theme.menu if d.popup else &theme.panel
+				fill := theme.overlay if d.popup else theme.surface
 				draw_rect(ctx.plugin.draw, c.calc_bounds, {
-					fill = theme.popup_bg_color if d.popup else theme.panel_bg_color,
-					border = theme.popup_border_color if d.popup else theme.panel_border_color,
-					border_width = theme.border_width if d.popup else theme.panel_border_width,
-				}, theme.corner_radius)
+					fill = paint_color(theme, p, .Fill, fill),
+					border = paint_color(theme, p, .Border, fill),
+					border_width = theme.stroke,
+				}, theme.radius)
 			}
 			case .Label: {
 				d := c.data.(LabelData) or_continue
@@ -1441,106 +1443,114 @@ ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 				case .Center: text_x = c.calc_bounds.x + (c.calc_bounds.w - text_size.x) * 0.5
 				case .Right:  text_x = c.calc_bounds.x + c.calc_bounds.w - text_size.x
 				}
-				draw_text(ctx.plugin.draw, d.text, {text_x, c.calc_bounds.y}, theme.text_color, d.size)
+				draw_text(ctx.plugin.draw, d.text, {text_x, c.calc_bounds.y}, theme.text, d.size)
 			}
 			case .Button: {
 				d := c.data.(ButtonData) or_continue
+				p := &theme.button
+				fill := theme.raised
 				hover_t := ui_animate(ctx, c.id, f32(1) if c.id == ctx.hovered_id else f32(0))
-				bg_color := color_u8_lerp(theme.button_color, theme.button_hover_color, hover_t)
-				if c.id == ctx.active_id do bg_color = theme.button_active_color
+				bg_color := color_u8_lerp(paint_color(theme, p, .Fill, fill), paint_color(theme, p, .FillHover, fill), hover_t)
+				if c.id == ctx.active_id do bg_color = paint_color(theme, p, .FillActive, fill)
 				draw_rect(ctx.plugin.draw, c.calc_bounds, {
 					fill = bg_color,
-					border = theme.border_color,
-					border_width = theme.border_width,
-				}, theme.corner_radius)
-				text_size := draw_measure_text(ctx.plugin.draw, d.label, theme.font_size)
+					border = paint_color(theme, p, .Border, fill),
+					border_width = theme.stroke,
+				}, theme.radius)
+				size := theme.text_size[theme.text_role]
+				text_size := draw_measure_text(ctx.plugin.draw, d.label, size)
 				draw_text(ctx.plugin.draw, d.label, {
 					c.calc_bounds.x + (c.calc_bounds.w - text_size.x) * 0.5,
 					c.calc_bounds.y + (c.calc_bounds.h - text_size.y) * 0.5,
-				}, theme.text_color, theme.font_size)
+				}, paint_color(theme, p, .Text, fill), size)
 			}
 			case .Slider: {
 				bounds := c.calc_bounds
 				d := c.data.(SliderData) or_continue
-				thumb_r := theme.slider_width / 2
+				p := &theme.slider
+				RAIL_W :: 4
+				RAIL_BORDER :: 0.8
+				THUMB_BORDER :: 0.5
+				thumb_w := p.size.x
+				thumb_r := thumb_w / 2
+				fill := paint_color(theme, p, .Fill, theme.accent)
+				active := paint_color(theme, p, .FillActive, theme.accent)
+				rail_style := Style{
+					fill = paint_color(theme, p, .Track, theme.accent),
+					border = paint_color(theme, p, .Border, theme.accent),
+					border_width = RAIL_BORDER,
+				}
 
 				norm := binding_get_norm(ctx, d.binding)
 
 				hover_t := ui_animate(ctx, c.id, f32(1) if c.id == ctx.hovered_id else f32(0))
-				thumb_color := color_u8_lerp(theme.slider_color, theme.slider_hover_color, hover_t)
-				if c.id == ctx.active_id do thumb_color = theme.slider_active_color
+				thumb_color := color_u8_lerp(fill, paint_color(theme, p, .FillHover, theme.accent), hover_t)
+				if c.id == ctx.active_id do thumb_color = active
 
 				if d.orientation == .Vertical {
-					track_range := bounds.h - theme.slider_width
+					track_range := bounds.h - thumb_w
 					slider_y := norm * track_range
 
 					// Rail background
 					draw_rect(ctx.plugin.draw, {
-						bounds.x + (bounds.w / 2) - (theme.slider_rail_width / 2),
+						bounds.x + (bounds.w / 2) - (RAIL_W / 2),
 						bounds.y + thumb_r,
-						theme.slider_rail_width,
+						RAIL_W,
 						track_range,
-					}, {
-						fill = theme.slider_track_color,
-						border = theme.border_color,
-						border_width = theme.slider_rail_border_width,
-					}, theme.slider_rail_width / 2)
+					}, rail_style, RAIL_W / 2)
 					// Filled portion
 					draw_rect(ctx.plugin.draw, {
-						bounds.x + (bounds.w / 2) - (theme.slider_rail_width / 2),
+						bounds.x + (bounds.w / 2) - (RAIL_W / 2),
 						bounds.y + thumb_r + (track_range - slider_y),
-						theme.slider_rail_width,
+						RAIL_W,
 						slider_y,
-					}, {fill = theme.slider_color}, theme.slider_rail_width / 2)
+					}, {fill = fill}, RAIL_W / 2)
 					// Thumb circle
 					draw_rect(ctx.plugin.draw, {
-						bounds.x + (bounds.w / 2) - (theme.slider_width / 2),
+						bounds.x + (bounds.w / 2) - (thumb_w / 2),
 						bounds.y + (track_range - slider_y),
-						theme.slider_width,
-						theme.slider_width,
+						thumb_w,
+						thumb_w,
 					}, {
 						fill = thumb_color,
-						border = theme.slider_active_color,
-						border_width = theme.slider_thumb_border_width,
-					}, theme.slider_width / 2)
+						border = active,
+						border_width = THUMB_BORDER,
+					}, thumb_w / 2)
 				} else {
-					track_range := bounds.w - theme.slider_width
+					track_range := bounds.w - thumb_w
 					slider_x := norm * track_range
 
 					// Rail background
 					draw_rect(ctx.plugin.draw, {
 						bounds.x + thumb_r,
-						bounds.y + (bounds.h / 2) - (theme.slider_rail_width / 2),
+						bounds.y + (bounds.h / 2) - (RAIL_W / 2),
 						track_range,
-						theme.slider_rail_width,
-					}, {
-						fill = theme.slider_track_color,
-						border = theme.border_color,
-						border_width = theme.slider_rail_border_width,
-					}, theme.slider_rail_width / 2)
+						RAIL_W,
+					}, rail_style, RAIL_W / 2)
 					// Filled portion
 					draw_rect(ctx.plugin.draw, {
 						bounds.x + thumb_r,
-						bounds.y + (bounds.h / 2) - (theme.slider_rail_width / 2),
+						bounds.y + (bounds.h / 2) - (RAIL_W / 2),
 						slider_x,
-						theme.slider_rail_width,
-					}, {fill = theme.slider_color}, theme.slider_rail_width / 2)
+						RAIL_W,
+					}, {fill = fill}, RAIL_W / 2)
 					// Thumb circle
 					draw_rect(ctx.plugin.draw, {
 						bounds.x + slider_x,
-						bounds.y + (bounds.h / 2) - (theme.slider_width / 2),
-						theme.slider_width,
-						theme.slider_width,
+						bounds.y + (bounds.h / 2) - (thumb_w / 2),
+						thumb_w,
+						thumb_w,
 					}, {
 						fill = thumb_color,
-						border = theme.slider_active_color,
-						border_width = theme.slider_thumb_border_width,
-					}, theme.slider_width / 2)
+						border = active,
+						border_width = THUMB_BORDER,
+					}, thumb_w / 2)
 				}
 			}
 			case .Toggle: {
 				bounds := c.calc_bounds
 				d := c.data.(ToggleData) or_continue
+				p := &theme.toggle
 
 				on: bool
 				switch v in d.binding {
@@ -1551,47 +1561,50 @@ ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 				}
 
 				t := ui_animate(ctx, c.id, f32(1) if on else f32(0), 18)
-				bg_color := color_u8_lerp(theme.toggle_off_color, theme.toggle_on_color, t)
+				bg_color := color_u8_lerp(paint_color(theme, p, .Track, theme.accent), paint_color(theme, p, .Fill, theme.accent), t)
 				pill_rad := bounds.h / 2
 				// Pill background
 				draw_rect(ctx.plugin.draw, bounds, {fill = bg_color}, pill_rad)
 				// Thumb circle
-				margin := theme.toggle_thumb_margin
-				thumb_r := pill_rad - margin
-				thumb_x := bounds.x + margin + thumb_r + (bounds.w - bounds.h) * t
+				MARGIN :: 3
+				thumb_r := pill_rad - MARGIN
+				thumb_x := bounds.x + MARGIN + thumb_r + (bounds.w - bounds.h) * t
 				thumb_y := bounds.y + pill_rad
-				draw_circle(ctx.plugin.draw, {thumb_x, thumb_y}, thumb_r, {fill = theme.toggle_thumb_color})
+				draw_circle(ctx.plugin.draw, {thumb_x, thumb_y}, thumb_r, {fill = theme.on_accent})
 			}
 			case .Knob: {
 				bounds := c.calc_bounds
 				d := c.data.(KnobData) or_continue
+				p := &theme.knob
+				arc := p.params.(KnobArc) or_else KNOB_ARC_DEFAULT
+				INSET :: 2
 
 				norm := binding_get_norm(ctx, d.binding)
 
 				hover_t := ui_animate(ctx, c.id, f32(1) if c.id == ctx.hovered_id else f32(0))
-				arc_color := color_u8_lerp(theme.slider_color, theme.slider_hover_color, hover_t)
-				if c.id == ctx.active_id do arc_color = theme.slider_active_color
+				arc_color := color_u8_lerp(paint_color(theme, p, .Fill, theme.accent), paint_color(theme, p, .FillHover, theme.accent), hover_t)
+				if c.id == ctx.active_id do arc_color = paint_color(theme, p, .FillActive, theme.accent)
 
 				center := Vec2f{bounds.x + bounds.w * 0.5, bounds.y + bounds.h * 0.5}
-				radius := math.min(bounds.w, bounds.h) * 0.5 - theme.knob_arc_thickness
+				radius := math.min(bounds.w, bounds.h) * 0.5 - arc.arc_width
 
 				// Track arc (full sweep)
 				draw_arc(ctx.plugin.draw, center, radius,
-					theme.knob_start_angle, theme.knob_start_angle + theme.knob_sweep_angle,
-					theme.knob_track_thickness, {fill = theme.slider_track_color})
+					arc.start_angle, arc.start_angle + arc.sweep,
+					arc.track_width, {fill = paint_color(theme, p, .Track, theme.accent)})
 
-				end_fill := theme.knob_start_angle + norm * theme.knob_sweep_angle
+				end_fill := arc.start_angle + norm * arc.sweep
 				if norm > 0.001 {
 					draw_arc(ctx.plugin.draw, center, radius,
-						theme.knob_start_angle, end_fill,
-						theme.knob_arc_thickness, {fill = arc_color})
+						arc.start_angle, end_fill,
+						arc.arc_width, {fill = arc_color})
 				}
 
 				// Indicator line + end-cap dot at the current angle
 				dir := Vec2f{math.cos(end_fill), math.sin(end_fill)}
-				inner := Vec2f{center.x + dir.x * theme.knob_indicator_inset, center.y + dir.y * theme.knob_indicator_inset}
-				outer := Vec2f{center.x + dir.x * (radius - theme.knob_arc_thickness - 4), center.y + dir.y * (radius - theme.knob_arc_thickness - 4)}
-				draw_line(ctx.plugin.draw, inner, outer, theme.knob_track_thickness, {fill = arc_color})
+				inner := Vec2f{center.x + dir.x * INSET, center.y + dir.y * INSET}
+				outer := Vec2f{center.x + dir.x * (radius - arc.arc_width - 4), center.y + dir.y * (radius - arc.arc_width - 4)}
+				draw_line(ctx.plugin.draw, inner, outer, arc.track_width, {fill = arc_color})
 			}
 			case .Canvas: {
 				d := c.data.(CanvasData) or_continue
@@ -1603,52 +1616,59 @@ ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 			case .DropDown: {
 				bounds := c.calc_bounds
 				d := c.data.(DropDownData) or_continue
+				p := &theme.drop_down
+				fill := theme.raised
 
 				hover_t := ui_animate(ctx, c.id, f32(1) if c.id == ctx.hovered_id else f32(0))
-				bg_color := color_u8_lerp(theme.button_color, theme.button_hover_color, hover_t)
-				if ctx.open_popup_id == c.id do bg_color = theme.button_active_color
+				bg_color := color_u8_lerp(paint_color(theme, p, .Fill, fill), paint_color(theme, p, .FillHover, fill), hover_t)
+				if ctx.open_popup_id == c.id do bg_color = paint_color(theme, p, .FillActive, fill)
 
 				draw_rect(ctx.plugin.draw, bounds, {
 					fill = bg_color,
-					border = theme.border_color,
-					border_width = theme.border_width,
-				}, theme.corner_radius)
+					border = paint_color(theme, p, .Border, fill),
+					border_width = theme.stroke,
+				}, theme.radius)
 
+				text_color := paint_color(theme, p, .Text, fill)
 				idx := binding_norm_to_index(ctx, d.binding, len(d.choices))
 				if len(d.choices) > 0 {
+					size := theme.text_size[theme.text_role]
 					text := d.choices[clamp(idx, 0, len(d.choices) - 1)]
-					text_size := draw_measure_text(ctx.plugin.draw, text, theme.font_size)
+					text_size := draw_measure_text(ctx.plugin.draw, text, size)
 					draw_text(ctx.plugin.draw, text, {
-						bounds.x + theme.padding,
+						bounds.x + theme.pad,
 						bounds.y + (bounds.h - text_size.y) * 0.5,
-					}, theme.text_color, theme.font_size)
+					}, text_color, size)
 				}
 
-				cs := theme.chevron_size
-				cx := bounds.x + bounds.w - theme.padding - cs * 0.5
+				cs := theme.control_h / 3
+				cx := bounds.x + bounds.w - theme.pad - cs * 0.5
 				cy := bounds.y + bounds.h * 0.5
 				flip := f32(-1) if ctx.open_popup_id == c.id else f32(1)
 				left := Vec2f{cx - cs * 0.5, cy - cs * 0.25 * flip}
 				mid := Vec2f{cx, cy + cs * 0.25 * flip}
 				right := Vec2f{cx + cs * 0.5, cy - cs * 0.25 * flip}
-				draw_line(ctx.plugin.draw, left, mid, 1.5, {fill = theme.text_color})
-				draw_line(ctx.plugin.draw, mid, right, 1.5, {fill = theme.text_color})
+				draw_line(ctx.plugin.draw, left, mid, 1.5, {fill = text_color})
+				draw_line(ctx.plugin.draw, mid, right, 1.5, {fill = text_color})
 			}
 			case .DropDownItem: {
 				bounds := c.calc_bounds
 				d := c.data.(DropDownItemData) or_continue
+				p := &theme.menu
 
 				if c.id == ctx.hovered_id {
-					draw_rect(ctx.plugin.draw, bounds, {fill = theme.menu_item_hover_color}, theme.corner_radius * 0.5)
+					draw_rect(ctx.plugin.draw, bounds, {fill = paint_color(theme, p, .FillSelected, theme.overlay)}, theme.radius * 0.5)
 				}
 
-				text_size := draw_measure_text(ctx.plugin.draw, d.text, theme.font_size)
+				size := theme.text_size[theme.text_role]
+				text_color := paint_color(theme, p, .Text, theme.overlay)
+				text_size := draw_measure_text(ctx.plugin.draw, d.text, size)
 				text_y := bounds.y + (bounds.h - text_size.y) * 0.5
-				draw_text(ctx.plugin.draw, d.text, {bounds.x + theme.padding * 1.5, text_y}, theme.text_color, theme.font_size)
+				draw_text(ctx.plugin.draw, d.text, {bounds.x + theme.pad * 1.5, text_y}, text_color, size)
 
 				if d.selected {
-					r := theme.font_size * 0.15
-					draw_circle(ctx.plugin.draw, {bounds.x + theme.padding * 0.75, bounds.y + bounds.h * 0.5}, r, {fill = theme.text_color})
+					r := size * 0.15
+					draw_circle(ctx.plugin.draw, {bounds.x + theme.pad * 0.75, bounds.y + bounds.h * 0.5}, r, {fill = text_color})
 				}
 			}
 		}
@@ -2263,19 +2283,49 @@ test_component_pool_grows_past_chunk_limit :: proc(t: ^testing.T) {
 	testing.expect(t, approx(last.calc_bounds.y, f32((count - 1) * 2)), "last component laid out")
 }
 
+_TEST_ACCENT :: ColorU8{1, 2, 3, 0xff}
+
 @(test)
-test_theme_scope_restores_theme :: proc(t: ^testing.T) {
+test_theme_scoped_push_pops_at_block_end :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	ctx: UIContext
 	test_init_ctx(&ctx)
 	ctx.theme = DEFAULT_THEME
 	inner: ^Component
-	if ui_theme_scope(&ctx, THEME_JQ) {
-		testing.expect_value(t, ctx.theme.bg_color, THEME_JQ.bg_color)
+	{
+		th := ui_push_theme_scoped(&ctx)
+		th.accent = _TEST_ACCENT
+		testing.expect_value(t, ui_theme(&ctx).accent, _TEST_ACCENT)
 		inner = test_leaf(&ctx, ui_fixed(10), ui_fixed(10))
 	}
 	outer := test_leaf(&ctx, ui_fixed(10), ui_fixed(10))
-	testing.expect_value(t, ctx.theme.bg_color, DEFAULT_THEME.bg_color)
-	testing.expect(t, inner.theme != nil && inner.theme.bg_color == THEME_JQ.bg_color, "scoped component retains pushed theme for draw")
+	testing.expect_value(t, ui_theme(&ctx).accent, DEFAULT_THEME.accent)
+	testing.expect(t, inner.theme != nil && inner.theme.accent == _TEST_ACCENT, "scoped component retains pushed theme for draw")
 	testing.expect(t, outer.theme == nil, "outer component uses ctx.theme")
+}
+
+@(test)
+test_next_widget_theme_covers_one_subtree :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	ctx: UIContext
+	test_init_ctx(&ctx)
+	ctx.theme = DEFAULT_THEME
+	ui_next_widget_theme(&ctx).accent = _TEST_ACCENT
+	parent := test_open_comp(&ctx, ui_fit(), ui_fit())
+	child := test_leaf(&ctx, ui_fixed(10), ui_fixed(10))
+	test_close_comp(&ctx)
+	after := test_leaf(&ctx, ui_fixed(10), ui_fixed(10))
+	testing.expect(t, parent.theme != nil && parent.theme.accent == _TEST_ACCENT, "next widget gets the theme")
+	testing.expect(t, child.theme == parent.theme, "its children share it")
+	testing.expect(t, after.theme == nil, "popped when the widget closes")
+	testing.expect_value(t, ctx.theme_depth, 0)
+}
+
+@(test)
+test_paint_color_pins_and_derives :: proc(t: ^testing.T) {
+	th := DEFAULT_THEME
+	testing.expect_value(t, paint_color(&th, &th.knob, .Fill, th.accent), th.accent)
+	testing.expect_value(t, paint_color(&th, &th.toggle, .Fill, th.accent), ColorU8{0x57, 0x72, 0x77, 0xff})
+	th.raised.a = 0x80
+	testing.expect_value(t, paint_color(&th, &th.button, .FillHover, th.raised).a, u8(0x80))
 }

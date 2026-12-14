@@ -161,7 +161,7 @@ framework_draw :: proc(plug: ^PluginController) {
 	plug.in_draw = true
 	defer plug.in_draw = false
 
-	draw_set_clear_color(plug.draw, plug.ui.theme.bg_color)
+	draw_set_clear_color(plug.draw, plug.ui.theme.bg)
 	draw_clear(plug.draw)
 	if plugin_api().draw != nil do plugin_api().draw(plug)
 	plug.mouse = {pos = plug.mouse.pos, down = plug.mouse.down, modifiers = plug.mouse.modifiers}
@@ -171,7 +171,7 @@ framework_draw :: proc(plug: ^PluginController) {
 	// 	plug.ui.needs_redraw = false
 	// 	saved_dt := plug.frame_dt
 	// 	plug.frame_dt = 0
-	// 	draw_set_clear_color(plug.draw, plug.ui.theme.bg_color)
+	// 	draw_set_clear_color(plug.draw, plug.ui.theme.bg)
 	// 	draw_clear(plug.draw)
 	// 	if plugin_api().draw != nil do plugin_api().draw(plug)
 	// 	plug.frame_dt = saved_dt
@@ -192,7 +192,7 @@ framework_setup_controller :: proc(plug: ^PluginController) -> rawptr {
 
 	plug.ui = new(UIContext, plug.host.session_allocator)
 	plug.ui.plugin = plug
-	plug.ui.theme = THEME_JQ
+	plug.ui.theme = DEFAULT_THEME
 
 	plug.state = nil
 	if plugin_api().setup_controller != nil do plug.state = plugin_api().setup_controller(plug)
