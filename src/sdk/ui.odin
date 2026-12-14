@@ -1,6 +1,7 @@
 package sdk
 
 import "base:intrinsics"
+import "base:runtime"
 import "core:math"
 import "core:mem"
 import "core:log"
@@ -267,6 +268,21 @@ ui_pad_xy :: proc(x, y: f32) -> Padding {
 
 ui_pad :: proc {ui_pad_all, ui_pad_xy}
 
+Id :: u64
+
+RETAINED_SIZE :: 1024 // power of two
+RETAINED_PAYLOAD_SIZE :: 64
+
+Retained :: struct #align(16) {
+	payload: [RETAINED_PAYLOAD_SIZE]u8, // 16 byte aligned
+	payload_type: typeid,
+	key: Id, // zero = empty slot
+	parent: Id,
+	rect: RectF32, // last frame
+	hot_t, active_t: f32,
+	touched: u32,
+}
+
 ComponentType :: enum {
 	Panel,
 	Label,
@@ -341,7 +357,7 @@ DropDownData :: struct {
 }
 
 DropDownItemData :: struct {
-	owner_id: u32,
+	owner_id: Id,
 	index: int,
 	count: int,
 	text: string,
@@ -363,7 +379,8 @@ ComponentData :: union {
 
 Component :: struct {
 	type: ComponentType,
-	id: u32, // zero = doesn't want input
+	id: Id,
+	interactive: bool, // takes hover and clicks
 	layout: Layout,
 	// overrides parent cross-axis alignment
 	align_self_x: Maybe(AlignX),
@@ -385,6 +402,7 @@ Component :: struct {
 	last_child: ^Component,
 	next_sibling: ^Component,
 	theme: ^Theme, // nil = use ctx.theme
+	retained: ^Retained, // interactive components only, valid until the sweep at frame end
 
 	data: ComponentData,
 }
@@ -395,18 +413,11 @@ ComponentIterator :: struct {
 
 UI_CHUNK_SIZE :: 64
 UI_MAX_DEPTH :: 128
-UI_MAX_ANIMS :: 128
 
 UIComponentChunk :: struct {
 	next: ^UIComponentChunk,
 	count: int,
 	pool: [UI_CHUNK_SIZE]Component,
-}
-
-UIAnimState :: struct {
-	id: u32,
-	value: f32,
-	last_frame_touched: u32,
 }
 
 UIContext :: struct {
@@ -426,9 +437,9 @@ UIContext :: struct {
 	override_count: int,
 
 	// Hit testing
-	hovered_id: u32,
-	active_id: u32,
-	last_clicked_id: u32,
+	hovered_id: Id,
+	active_id: Id,
+	last_clicked_id: Id,
 	drag_anchor_mouse_y: f32,
 	drag_anchor_norm: f32,
 	mouse: MouseState,
@@ -439,66 +450,121 @@ UIContext :: struct {
 
 	// One popup open at a time. Component construction reads this a frame behind
 	// the interact pass that writes it
-	open_popup_id: u32,
+	open_popup_id: Id,
 	open_popup_frame: u32, // suppresses close-on-click-outside on the frame a popup opened
 	popup_blocks_mouse: bool,
 	needs_redraw: bool, // TODO: unused until we find a better solution than calling the draw callback again
 
-	// Id scoping
-	id_seed_stack: [UI_MAX_DEPTH]u32,
-	id_seed_count: int,
+	key_stack: [UI_MAX_DEPTH]Id,
+	key_depth: int,
+	site_counts: map[Id]u32, // frame memory
+	key_sites: map[Id]runtime.Source_Code_Location, // debug only, frame memory
+	dup_key_warned: bool,
 
-	// Retained animation state by widget ID
-	anims: [UI_MAX_ANIMS]UIAnimState,
-	anim_count: int,
+	// Kept across frames by key, swept when not touched for a frame
+	retained: [RETAINED_SIZE]Retained,
+	retained_count: int,
+	retained_scratch: Retained, // handed out when the store is full
 	frame_counter: u32,
 
 	plugin: ^PluginController
 }
 
-// Salted with the call site, so the same label at two places in the source is
-// distinct without manual scoping. Widgets built in a loop share a call site --
-// scope those with ui_push_id. Ids change on rebuild since line numbers move
-ui_make_id :: proc(ctx: ^UIContext, label: string, loc := #caller_location) -> u32 {
-	id := string_hash_u32(label)
-	id = (id ~ string_hash_u32(loc.file_path)) * 0x01000193
-	id = (id ~ u32(loc.line)) * 0x01000193
-	id = (id ~ u32(loc.column)) * 0x01000193
-	if ctx.id_seed_count > 0 {
-		id = (id ~ ctx.id_seed_stack[ctx.id_seed_count - 1]) * 0x01000193
+_key_mix :: proc(h, v: u64) -> u64 {
+	x := (h ~ v) * 0x100000001b3
+	return x ~ (x >> 32)
+}
+
+// Parent key, call site and key scope, then how often that ran under the parent this frame
+_ui_make_key :: proc(ctx: ^UIContext, parent: Id, loc: runtime.Source_Code_Location) -> Id {
+	site := _key_mix(_key_mix(string_hash_u64(loc.file_path), u64(loc.line)), u64(loc.column))
+	if ctx.key_depth > 0 do site = _key_mix(site, ctx.key_stack[ctx.key_depth - 1])
+	site = _key_mix(parent, site)
+	n := ctx.site_counts[site]
+	ctx.site_counts[site] = n + 1
+	key := _key_mix(site, u64(n))
+	return key if key != 0 else 1
+}
+
+_ui_push_key_raw :: proc(ctx: ^UIContext, value: u64) {
+	assert(ctx.key_depth < UI_MAX_DEPTH)
+	seed := ctx.key_stack[ctx.key_depth - 1] if ctx.key_depth > 0 else 0
+	ctx.key_stack[ctx.key_depth] = _key_mix(seed, value)
+	ctx.key_depth += 1
+}
+
+// Keys what is built until ui_pop_key by value. Use it for lists that filter or reorder
+ui_push_key :: proc(ctx: ^UIContext, value: $T, loc := #caller_location) where intrinsics.type_is_integer(T) || T == string {
+	when T == string {
+		_ui_push_key_raw(ctx, string_hash_u64(value))
+	} else {
+		_ui_push_key_raw(ctx, u64(value))
 	}
-	return id
+	when ODIN_DEBUG {
+		k := _key_mix(ctx.current_component.id, ctx.key_stack[ctx.key_depth - 1])
+		if prev, dup := ctx.key_sites[k]; dup && !ctx.dup_key_warned {
+			log.warnf("ui_key %v used twice under one parent, at %v and %v", value, prev, loc)
+			ctx.dup_key_warned = true
+		}
+		ctx.key_sites[k] = loc
+	}
 }
 
-ui_push_id_raw :: proc(ctx: ^UIContext, value: u32) {
-	assert(ctx.id_seed_count < UI_MAX_DEPTH)
-	seed := ctx.id_seed_stack[ctx.id_seed_count - 1] if ctx.id_seed_count > 0 else 0
-	ctx.id_seed_stack[ctx.id_seed_count] = (seed ~ value) * 0x01000193
-	ctx.id_seed_count += 1
+ui_pop_key :: proc(ctx: ^UIContext) {
+	assert(ctx.key_depth > 0)
+	ctx.key_depth -= 1
 }
 
-ui_push_id_string :: proc(ctx: ^UIContext, label: string) {
-	ui_push_id_raw(ctx, string_hash_u32(label))
-}
-
-ui_push_id_index :: proc(ctx: ^UIContext, index: int) {
-	ui_push_id_raw(ctx, u32(index) * 0x9E3779B1)
-}
-
-ui_push_id :: proc {ui_push_id_string, ui_push_id_index}
-
-ui_pop_id :: proc(ctx: ^UIContext) {
-	assert(ctx.id_seed_count > 0)
-	ctx.id_seed_count -= 1
-}
-
-@(deferred_in = _ui_id_scope_end)
-ui_id_scope :: proc(ctx: ^UIContext, label: string) -> bool {
-	ui_push_id_string(ctx, label)
+@(deferred_in = _ui_key_end)
+ui_key :: proc(ctx: ^UIContext, value: $T, loc := #caller_location) -> bool where intrinsics.type_is_integer(T) || T == string {
+	ui_push_key(ctx, value, loc)
 	return true
 }
-_ui_id_scope_end :: proc(ctx: ^UIContext, label: string) {
-	ui_pop_id(ctx)
+_ui_key_end :: proc(ctx: ^UIContext, value: $T, loc: runtime.Source_Code_Location) {
+	ui_pop_key(ctx)
+}
+
+ui_push_id :: ui_push_key
+ui_pop_id :: ui_pop_key
+
+_ui_retained_get :: proc(ctx: ^UIContext, key: Id) -> ^Retained {
+	mask := Id(RETAINED_SIZE - 1)
+	i := key & mask
+	for ctx.retained[i].key != 0 {
+		if ctx.retained[i].key == key {
+			ctx.retained[i].touched = ctx.frame_counter
+			return &ctx.retained[i]
+		}
+		i = (i + 1) & mask
+	}
+	if ctx.retained_count >= RETAINED_SIZE * 3 / 4 {
+		ctx.retained_scratch = {key = key}
+		return &ctx.retained_scratch
+	}
+	ctx.retained_count += 1
+	ctx.retained[i] = {key = key, touched = ctx.frame_counter}
+	return &ctx.retained[i]
+}
+
+// fresh = new entry, or the key came back holding a different type
+ui_retained :: proc(ctx: ^UIContext, key: Id, $T: typeid) -> (s: ^T, fresh: bool) {
+	#assert(size_of(T) <= RETAINED_PAYLOAD_SIZE)
+	#assert(align_of(T) <= 16)
+	r := _ui_retained_get(ctx, key)
+	if r.payload_type != T {
+		r.payload = {}
+		r.payload_type = T
+		fresh = true
+	}
+	return (^T)(&r.payload), fresh
+}
+
+// Exponential approach toward target, kept in the retained payload
+ui_animate :: proc(ctx: ^UIContext, key: Id, target: f32, rate: f32 = 14) -> f32 {
+	v, fresh := ui_retained(ctx, key, f32)
+	if fresh do v^ = target
+	_approach(v, target, rate, ctx.plugin.frame_dt)
+	return v^
 }
 
 // ui_next_* targets the next opened component, for composites the outer panel
@@ -529,33 +595,6 @@ ui_next_float :: proc(ctx: ^UIContext, placement: FloatPlacement) {
 	ctx.next_pending = true
 }
 
-// Exponential approach toward target
-ui_animate :: proc(ctx: ^UIContext, id: u32, target: f32, rate: f32 = 14) -> f32 {
-	slot: ^UIAnimState
-	for &a in ctx.anims[:ctx.anim_count] {
-		if a.id == id {
-			slot = &a
-			break
-		}
-	}
-	if slot == nil {
-		if ctx.anim_count < UI_MAX_ANIMS {
-			slot = &ctx.anims[ctx.anim_count]
-			ctx.anim_count += 1
-		} else {
-			// Evict the least recently touched entry
-			slot = &ctx.anims[0]
-			for &a in ctx.anims[1:] {
-				if a.last_frame_touched < slot.last_frame_touched do slot = &a
-			}
-		}
-		slot^ = {id = id, value = target}
-	}
-	slot.last_frame_touched = ctx.frame_counter
-	slot.value += (target - slot.value) * (1 - math.exp(-rate * ctx.plugin.frame_dt))
-	return slot.value
-}
-
 @(deferred_in = ui_frame_end)
 ui_frame_scoped :: proc(ctx: ^UIContext) -> bool {
 	ui_frame_begin(ctx)
@@ -564,25 +603,25 @@ ui_frame_scoped :: proc(ctx: ^UIContext) -> bool {
 
 // invisible
 @(deferred_in = _ui_panel_close)
-ui_panel :: proc(ctx: ^UIContext, layout: Layout) -> bool {
-	comp := ui_open_component(ctx)
+ui_panel :: proc(ctx: ^UIContext, layout: Layout, loc := #caller_location) -> bool {
+	comp := ui_open_component(ctx, loc)
 	comp.layout = layout
 	comp.data = PanelData{}
 	return true
 }
-_ui_panel_close :: proc(ctx: ^UIContext, layout: Layout) {
+_ui_panel_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Source_Code_Location) {
 	ui_close_component(ctx)
 }
 
 // draws the theme panel background
 @(deferred_in = _ui_box_close)
-ui_box :: proc(ctx: ^UIContext, layout: Layout) -> bool {
-	comp := ui_open_component(ctx)
+ui_box :: proc(ctx: ^UIContext, layout: Layout, loc := #caller_location) -> bool {
+	comp := ui_open_component(ctx, loc)
 	comp.layout = layout
 	comp.data = PanelData{background = true}
 	return true
 }
-_ui_box_close :: proc(ctx: ^UIContext, layout: Layout) {
+_ui_box_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Source_Code_Location) {
 	ui_close_component(ctx)
 }
 
@@ -611,9 +650,9 @@ ui_spacer_on_main_axis :: proc(ctx: ^UIContext, sizing: AxisSizing) {
 
 // grows on both axes by default
 ui_canvas :: proc(ctx: ^UIContext, draw_proc: proc(ctx: ^UIContext, this: ^Component, data: rawptr), data: rawptr, loc := #caller_location) {
-	comp := ui_open_component(ctx)
+	comp := ui_open_component(ctx, loc)
 	comp.type = .Canvas
-	comp.id = ui_make_id(ctx, "canvas", loc)
+	comp.interactive = true
 	comp.data = CanvasData{draw_proc, data}
 	comp.layout.w = ui_grow()
 	comp.layout.h = ui_grow()
@@ -621,7 +660,7 @@ ui_canvas :: proc(ctx: ^UIContext, draw_proc: proc(ctx: ^UIContext, this: ^Compo
 }
 
 ui_is_hovered :: proc(ctx: ^UIContext, comp: ^Component) -> bool {
-	return comp != nil && comp.id != 0 && ctx.hovered_id == comp.id
+	return comp != nil && comp.interactive && ctx.hovered_id == comp.id
 }
 
 ui_label :: proc(ctx: ^UIContext, text: string, size: f32 = 0, text_align: AlignX = .Left) {
@@ -637,28 +676,26 @@ ui_label :: proc(ctx: ^UIContext, text: string, size: f32 = 0, text_align: Align
 }
 
 ui_button :: proc(ctx: ^UIContext, label: string, loc := #caller_location) -> bool {
-	id := ui_make_id(ctx, label, loc)
-	clicked := ctx.last_clicked_id == id
-	if clicked do ctx.last_clicked_id = 0
-
-	comp := ui_open_component(ctx)
+	comp := ui_open_component(ctx, loc)
 	comp.type = .Button
+	comp.interactive = true
+	clicked := ctx.last_clicked_id == comp.id
+	if clicked do ctx.last_clicked_id = 0
 	t := ui_theme(ctx)
 	size := t.text_size[t.text_role]
 	text_size := draw_measure_text(ctx.plugin.draw, label, size)
 	ascent, descent, _ := font_get_vertical_metrics(&ctx.plugin.draw.font_state, size)
 	comp.layout.w = ui_fixed(text_size.x + t.pad * 2)
 	comp.layout.h = ui_fixed((ascent - descent) + t.pad * 2)
-	comp.id = id
 	comp.data = ButtonData{label = label}
 	ui_close_component(ctx)
 	return clicked
 }
 
-ui_slider :: proc(ctx: ^UIContext, label: string, binding: ValueBinding, orientation: SliderOrientation = .Vertical, loc := #caller_location) {
-	id := ui_make_id(ctx, label, loc)
-	comp := ui_open_component(ctx)
+ui_slider :: proc(ctx: ^UIContext, binding: ValueBinding, orientation: SliderOrientation = .Vertical, loc := #caller_location) {
+	comp := ui_open_component(ctx, loc)
 	comp.type = .Slider
+	comp.interactive = true
 	thumb_w := ui_theme(ctx).slider.size.x
 	if orientation == .Vertical {
 		comp.layout.w = ui_fixed(thumb_w)
@@ -667,7 +704,6 @@ ui_slider :: proc(ctx: ^UIContext, label: string, binding: ValueBinding, orienta
 		comp.layout.w = ui_grow(min = 100, max = 500)
 		comp.layout.h = ui_fixed(thumb_w)
 	}
-	comp.id = id
 	comp.data = SliderData{orientation, binding}
 	ui_close_component(ctx)
 }
@@ -679,39 +715,41 @@ ui_open_composite :: proc(ctx: ^UIContext, layout: Layout) {
 	comp.data = PanelData{}
 }
 
-ui_slider_param_labeled :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
+ui_slider_param_labeled :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_is_enum(P) {
 	param_idx := ParamIndex(param)
 	desc := param_desc(ctx.plugin, param_idx)
+	_ui_push_key_raw(ctx, u64(param_idx))
+	defer ui_pop_key(ctx)
 	ui_open_composite(ctx, {dir = .Vertical, h = ui_grow(), gap = 5, align_x = .Center})
 	ui_param_value_label(ctx, param_idx)
-	ui_slider(ctx, desc.name, ParamBinding{param_idx}, loc = loc)
+	ui_slider(ctx, ParamBinding{param_idx})
 	ui_label(ctx, desc.name)
 	ui_close_component(ctx)
 }
 
-ui_slider_h_param_labeled :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
+ui_slider_h_param_labeled :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_is_enum(P) {
 	param_idx := ParamIndex(param)
 	desc := param_desc(ctx.plugin, param_idx)
+	_ui_push_key_raw(ctx, u64(param_idx))
+	defer ui_pop_key(ctx)
 	ui_open_composite(ctx, {w = ui_grow(), gap = 5, align_y = .Center})
 	ui_label(ctx, desc.name)
-	ui_slider(ctx, desc.name, ParamBinding{param_idx}, orientation = .Horizontal, loc = loc)
+	ui_slider(ctx, ParamBinding{param_idx}, orientation = .Horizontal)
 	ui_param_value_label(ctx, param_idx, text_align = .Right)
 	ui_close_component(ctx)
 }
 
-ui_drop_down :: proc(ctx: ^UIContext, label: string, choices: []string, binding: ValueBinding, loc := #caller_location) {
-	id := ui_make_id(ctx, label, loc)
-	open := ctx.open_popup_id == id
-
-	box := ui_open_component(ctx)
+ui_drop_down :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, loc := #caller_location) {
+	box := ui_open_component(ctx, loc)
 	box.type = .DropDown
+	box.interactive = true
+	open := ctx.open_popup_id == box.id
 	t := ui_theme(ctx)
 	widest: f32
 	for choice in choices {
 		widest = math.max(widest, draw_measure_text(ctx.plugin.draw, choice, t.text_size[t.text_role]).x)
 	}
 	item_w := widest + t.pad * 3
-	box.id = id
 	box.layout.w = ui_fixed(item_w + t.control_h / 3 + t.pad)
 	box.layout.h = ui_fixed(t.control_h)
 	box.data = DropDownData{choices = choices, binding = binding}
@@ -726,16 +764,14 @@ ui_drop_down :: proc(ctx: ^UIContext, label: string, choices: []string, binding:
 		popup.float = {anchor = .OutsideBottom, flip = true, offset = {0, t.gap}}
 		popup.blocks_input = true
 
-		ui_push_id_string(ctx, label)
 		for choice, i in choices {
-			ui_push_id_index(ctx, i) // choice text may repeat
 			item := ui_open_component(ctx)
 			item.type = .DropDownItem
-			item.id = ui_make_id(ctx, choice)
+			item.interactive = true
 			item.layout.w = ui_fixed(item_w)
 			item.layout.h = ui_fixed(t.control_h)
 			item.data = DropDownItemData {
-				owner_id = id,
+				owner_id = box.id,
 				index = i,
 				count = len(choices),
 				text = choice,
@@ -743,20 +779,20 @@ ui_drop_down :: proc(ctx: ^UIContext, label: string, choices: []string, binding:
 				binding = binding,
 			}
 			ui_close_component(ctx)
-			ui_pop_id(ctx)
 		}
-		ui_pop_id(ctx)
 		ui_close_component(ctx)
 	}
 	ui_close_component(ctx)
 }
 
 // Choices come from desc.labels or the param's step_count
-ui_drop_down_param :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
+ui_drop_down_param :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_is_enum(P) {
 	param_idx := ParamIndex(param)
 	desc := param_desc(ctx.plugin, param_idx)
+	_ui_push_key_raw(ctx, u64(param_idx))
+	defer ui_pop_key(ctx)
 	if len(desc.labels) > 0 {
-		ui_drop_down(ctx, desc.name, desc.labels, ParamBinding{param_idx}, loc = loc)
+		ui_drop_down(ctx, desc.labels, ParamBinding{param_idx})
 		return
 	}
 	count := int(desc.step_count) + 1
@@ -766,48 +802,50 @@ ui_drop_down_param :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) 
 		norm := f64(i) / f64(desc.step_count) if desc.step_count > 0 else 0
 		choices[i] = b.param_format_value_with_unit(b.normalized_to_param(norm, desc), desc, buf)
 	}
-	ui_drop_down(ctx, desc.name, choices, ParamBinding{param_idx}, loc = loc)
+	ui_drop_down(ctx, choices, ParamBinding{param_idx})
 }
 
-ui_toggle :: proc(ctx: ^UIContext, label: string, binding: ToggleBinding, loc := #caller_location) {
-	id := ui_make_id(ctx, label, loc)
-	comp := ui_open_component(ctx)
+ui_toggle :: proc(ctx: ^UIContext, binding: ToggleBinding, loc := #caller_location) {
+	comp := ui_open_component(ctx, loc)
 	comp.type = .Toggle
+	comp.interactive = true
 	size := ui_theme(ctx).toggle.size
 	comp.layout.w = ui_fixed(size.x)
 	comp.layout.h = ui_fixed(size.y)
-	comp.id = id
 	comp.data = ToggleData{binding = binding}
 	ui_close_component(ctx)
 }
 
-ui_toggle_param_labeled :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
+ui_toggle_param_labeled :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_is_enum(P) {
 	param_idx := ParamIndex(param)
 	desc := param_desc(ctx.plugin, param_idx)
+	_ui_push_key_raw(ctx, u64(param_idx))
+	defer ui_pop_key(ctx)
 	ui_open_composite(ctx, {gap = 6})
-	ui_toggle(ctx, desc.name, ParamBinding{param_idx}, loc = loc)
+	ui_toggle(ctx, ParamBinding{param_idx})
 	ui_label(ctx, desc.name)
 	ui_close_component(ctx)
 }
 
-ui_knob :: proc(ctx: ^UIContext, label: string, binding: ValueBinding, loc := #caller_location) {
-	id := ui_make_id(ctx, label, loc)
-	comp := ui_open_component(ctx)
+ui_knob :: proc(ctx: ^UIContext, binding: ValueBinding, loc := #caller_location) {
+	comp := ui_open_component(ctx, loc)
 	comp.type = .Knob
+	comp.interactive = true
 	size := ui_theme(ctx).knob.size
 	comp.layout.w = ui_fixed(size.x)
 	comp.layout.h = ui_fixed(size.y)
-	comp.id = id
 	comp.data = KnobData{binding}
 	ui_close_component(ctx)
 }
 
-ui_knob_param_labeled :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
+ui_knob_param_labeled :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_is_enum(P) {
 	param_idx := ParamIndex(param)
 	desc := param_desc(ctx.plugin, param_idx)
+	_ui_push_key_raw(ctx, u64(param_idx))
+	defer ui_pop_key(ctx)
 	ui_open_composite(ctx, {dir = .Vertical, gap = 4, align_x = .Center})
 	ui_label(ctx, desc.name)
-	ui_knob(ctx, desc.name, ParamBinding{param_idx}, loc = loc)
+	ui_knob(ctx, ParamBinding{param_idx})
 	ui_param_value_label(ctx, param_idx)
 	ui_close_component(ctx)
 }
@@ -937,13 +975,14 @@ ui_add_child_component :: proc(parent, child: ^Component) {
 	child.parent = parent
 }
 
-ui_open_component :: proc(ctx: ^UIContext) -> ^Component {
+ui_open_component :: proc(ctx: ^UIContext, loc := #caller_location) -> ^Component {
 	assert(ctx.override_count < UI_MAX_DEPTH)
 	comp := ui_alloc_component(ctx)
 	if ctx.next.theme != nil do _ui_push_theme_ptr(ctx, ctx.next.theme)
 	comp.theme = ctx.active_theme
 	parent := ctx.current_component
 	ui_add_child_component(parent, comp)
+	comp.id = _ui_make_key(ctx, parent.id, loc)
 	ctx.current_component = comp
 	ctx.override_stack[ctx.override_count] = ctx.next
 	ctx.override_count += 1
@@ -976,7 +1015,9 @@ ui_frame_begin :: proc(ctx: ^UIContext) {
 	ctx.first_chunk.next = nil
 	ctx.current_chunk = &ctx.first_chunk
 	ctx.component_count = 0
-	ctx.id_seed_count = 0
+	ctx.key_depth = 0
+	ctx.site_counts = make(map[Id]u32, allocator = _ui_frame_alloc(ctx))
+	when ODIN_DEBUG do ctx.key_sites = make(map[Id]runtime.Source_Code_Location, allocator = _ui_frame_alloc(ctx))
 	ctx.override_count = 0
 	ctx.theme_depth = 0
 	ctx.active_theme = nil
@@ -1002,7 +1043,9 @@ ui_frame_end :: proc(ctx: ^UIContext) {
 	ui_snap_components_to_pixels(ctx)
 	ui_hover_components(ctx)
 	ui_interact_components(ctx)
+	_ui_update_retained(ctx)
 	ui_generate_draw_calls(ctx)
+	_ui_sweep_retained(ctx)
 }
 
 // Endpoint-round to physical pixels so siblings stay flush
@@ -1028,7 +1071,7 @@ ui_hover_components :: proc(ctx: ^UIContext) {
 			ctx.hovered_id = 0
 			ctx.popup_blocks_mouse = true
 		}
-		if c.id != 0 && mouse_over do ctx.hovered_id = c.id
+		if c.interactive && mouse_over do ctx.hovered_id = c.id
 	}
 }
 
@@ -1158,6 +1201,45 @@ ui_interact_components :: proc(ctx: ^UIContext) {
 
 	if ctx.open_popup_id != prev_open_popup || ctx.last_clicked_id != prev_clicked {
 		ctx.needs_redraw = true
+	}
+}
+
+_ui_update_retained :: proc(ctx: ^UIContext) {
+	it := ui_iterate_pre_order(ctx)
+	for c in ui_next_pre_order(&it) {
+		if !c.interactive do continue
+		r := _ui_retained_get(ctx, c.id)
+		r.parent = c.parent.id
+		r.rect = c.calc_bounds
+		_approach(&r.hot_t, f32(1) if c.id == ctx.hovered_id else 0, 14, ctx.plugin.frame_dt)
+		_approach(&r.active_t, f32(1) if c.id == ctx.active_id else 0, 14, ctx.plugin.frame_dt)
+		c.retained = r
+	}
+}
+
+// Backward shift deletion, so probe chains stay intact without tombstones
+_ui_sweep_retained :: proc(ctx: ^UIContext) {
+	mask := RETAINED_SIZE - 1
+	i := 0
+	for i < RETAINED_SIZE {
+		if ctx.retained[i].key == 0 || ctx.retained[i].touched == ctx.frame_counter {
+			i += 1
+			continue
+		}
+		hole := i
+		j := i
+		for {
+			j = (j + 1) & mask
+			k := ctx.retained[j].key
+			if k == 0 do break
+			home := int(k) & mask
+			stays := (hole < home && home <= j) if hole <= j else (hole < home || home <= j)
+			if stays do continue
+			ctx.retained[hole] = ctx.retained[j]
+			hole = j
+		}
+		ctx.retained[hole] = {}
+		ctx.retained_count -= 1
 	}
 }
 
@@ -1449,7 +1531,7 @@ ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 				d := c.data.(ButtonData) or_continue
 				p := &theme.button
 				fill := theme.raised
-				hover_t := ui_animate(ctx, c.id, f32(1) if c.id == ctx.hovered_id else f32(0))
+				hover_t := c.retained.hot_t
 				bg_color := color_u8_lerp(paint_color(theme, p, .Fill, fill), paint_color(theme, p, .FillHover, fill), hover_t)
 				if c.id == ctx.active_id do bg_color = paint_color(theme, p, .FillActive, fill)
 				draw_rect(ctx.plugin.draw, c.calc_bounds, {
@@ -1483,7 +1565,7 @@ ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 
 				norm := binding_get_norm(ctx, d.binding)
 
-				hover_t := ui_animate(ctx, c.id, f32(1) if c.id == ctx.hovered_id else f32(0))
+				hover_t := c.retained.hot_t
 				thumb_color := color_u8_lerp(fill, paint_color(theme, p, .FillHover, theme.accent), hover_t)
 				if c.id == ctx.active_id do thumb_color = active
 
@@ -1581,7 +1663,7 @@ ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 
 				norm := binding_get_norm(ctx, d.binding)
 
-				hover_t := ui_animate(ctx, c.id, f32(1) if c.id == ctx.hovered_id else f32(0))
+				hover_t := c.retained.hot_t
 				arc_color := color_u8_lerp(paint_color(theme, p, .Fill, theme.accent), paint_color(theme, p, .FillHover, theme.accent), hover_t)
 				if c.id == ctx.active_id do arc_color = paint_color(theme, p, .FillActive, theme.accent)
 
@@ -1619,7 +1701,7 @@ ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 				p := &theme.drop_down
 				fill := theme.raised
 
-				hover_t := ui_animate(ctx, c.id, f32(1) if c.id == ctx.hovered_id else f32(0))
+				hover_t := c.retained.hot_t
 				bg_color := color_u8_lerp(paint_color(theme, p, .Fill, fill), paint_color(theme, p, .FillHover, fill), hover_t)
 				if ctx.open_popup_id == c.id do bg_color = paint_color(theme, p, .FillActive, fill)
 
@@ -1774,6 +1856,9 @@ test_init_ctx :: proc(ctx: ^UIContext) {
 	ctx.first_chunk.next = nil
 	ctx.current_chunk = &ctx.first_chunk
 	ctx.component_count = 0
+	ctx.key_depth = 0
+	ctx.site_counts = make(map[Id]u32, allocator = context.temp_allocator)
+	ctx.key_sites = make(map[Id]runtime.Source_Code_Location, allocator = context.temp_allocator)
 	ctx.root = ui_alloc_component(ctx)
 	ui_set_root_size(ctx, 400, 300)
 	ctx.current_component = ctx.root
@@ -2328,4 +2413,61 @@ test_paint_color_pins_and_derives :: proc(t: ^testing.T) {
 	testing.expect_value(t, paint_color(&th, &th.toggle, .Fill, th.accent), ColorU8{0x57, 0x72, 0x77, 0xff})
 	th.raised.a = 0x80
 	testing.expect_value(t, paint_color(&th, &th.button, .FillHover, th.raised).a, u8(0x80))
+}
+
+_test_cond_sibling :: proc(ctx: ^UIContext, cond: bool) -> Id {
+	test_init_ctx(ctx)
+	if cond {
+		ui_open_component(ctx)
+		ui_close_component(ctx)
+	}
+	c := ui_open_component(ctx)
+	ui_close_component(ctx)
+	return c.id
+}
+
+_test_row :: proc(ctx: ^UIContext, items: []int, keyed: bool) -> (ids: [4]Id) {
+	test_init_ctx(ctx)
+	for v, i in items {
+		if keyed do ui_push_key(ctx, v)
+		ids[i] = ui_open_component(ctx).id
+		ui_close_component(ctx)
+		if keyed do ui_pop_key(ctx)
+	}
+	return
+}
+
+@(test)
+test_keys_follow_site_count_and_key_scope :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	ctx: UIContext
+	testing.expect_value(t, _test_cond_sibling(&ctx, true), _test_cond_sibling(&ctx, false))
+	auto := _test_row(&ctx, []int{1, 2, 3}, false)
+	testing.expect(t, auto[0] != auto[1] && auto[1] != auto[2], "loop items get distinct keys")
+	testing.expect_value(t, _test_row(&ctx, []int{1, 3}, false)[1], auto[1])
+	keyed := _test_row(&ctx, []int{1, 2, 3}, true)
+	testing.expect_value(t, _test_row(&ctx, []int{1, 3}, true)[1], keyed[2])
+}
+
+@(test)
+test_retained_payload_and_sweep :: proc(t: ^testing.T) {
+	ctx: UIContext
+	ctx.frame_counter = 1
+	s, fresh := ui_retained(&ctx, 1, [2]f32)
+	testing.expect(t, fresh, "new entry is fresh")
+	s[0] = 5
+	s, fresh = ui_retained(&ctx, 1, [2]f32)
+	testing.expect(t, !fresh && s[0] == 5, "payload kept")
+	_, fresh = ui_retained(&ctx, 1, f32)
+	testing.expect(t, fresh, "type change resets the payload")
+
+	// same home slot, so the survivor has to shift back over the swept ones
+	_ui_retained_get(&ctx, 1 + RETAINED_SIZE)
+	_ui_retained_get(&ctx, 1 + 2 * RETAINED_SIZE).hot_t = 0.5
+	ctx.frame_counter = 2
+	_ui_retained_get(&ctx, 1 + 2 * RETAINED_SIZE)
+	_ui_sweep_retained(&ctx)
+	testing.expect_value(t, ctx.retained_count, 1)
+	testing.expect_value(t, ctx.retained[1].key, 1 + 2 * RETAINED_SIZE)
+	testing.expect_value(t, _ui_retained_get(&ctx, 1 + 2 * RETAINED_SIZE).hot_t, 0.5)
 }

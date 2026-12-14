@@ -87,21 +87,17 @@ collide_vec2_rect :: proc(v: Vec2f, r: RectF32) -> bool {
 		v.y >= r.y && v.y <= r.y + r.h
 }
 
+// Exponential approach toward target, frame rate independent
+_approach :: proc(v: ^f32, target, rate, dt: f32) {
+	v^ += (target - v^) * (1 - math.exp(-rate * dt))
+}
+
 // FNV-1
 string_hash_u64 :: proc(str: string) -> u64 {
 	hash: u64 = 0xcbf29ce484222325
 	for idx in 0..<len(str) {
 		hash *= 0x100000001b3
 		hash ~= u64(str[idx])
-	}
-	return hash
-}
-
-string_hash_u32 :: proc(str: string) -> u32 {
-	hash: u32 = 0x811c9dc5
-	for idx in 0..<len(str) {
-		hash *= 0x01000193
-		hash ~= u32(str[idx])
 	}
 	return hash
 }
