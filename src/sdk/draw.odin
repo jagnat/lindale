@@ -8,6 +8,7 @@ import "core:math/linalg"
 
 DRAW_CHUNK_COUNT :: 128
 SCISSOR_STACK_DEPTH :: 32
+TRANSFORM_STACK_DEPTH :: 32
 
 RectDrawChunk :: struct {
 	next: ^RectDrawChunk,
@@ -42,6 +43,13 @@ Style :: struct {
 	border_width: f32,
 }
 
+// screen = origin + (local * scale)
+DrawTransform :: struct {
+	origin: Vec2f,
+	scale: f32,
+	alpha: f32,
+}
+
 DrawContext :: struct {
 	plugin: ^PluginController,
 	initialized: bool,
@@ -52,6 +60,56 @@ DrawContext :: struct {
 	clear_color: ColorF32,
 	scissor_stack: [SCISSOR_STACK_DEPTH]RectF32,
 	scissor_depth: int,
+	transform: DrawTransform,
+	transform_stack: [TRANSFORM_STACK_DEPTH]DrawTransform,
+	transform_depth: int,
+}
+
+_draw_push_transform :: proc(ctx: ^DrawContext, t: DrawTransform) {
+	assert(ctx.transform_depth < TRANSFORM_STACK_DEPTH)
+	ctx.transform_stack[ctx.transform_depth] = ctx.transform
+	ctx.transform_depth += 1
+	ctx.transform = t
+}
+
+// offset is in the current local space
+draw_push_offset :: proc(ctx: ^DrawContext, offset: Vec2f) {
+	t := ctx.transform
+	t.origin += offset * t.scale
+	_draw_push_transform(ctx, t)
+}
+
+draw_push_scale :: proc(ctx: ^DrawContext, scale: f32) {
+	t := ctx.transform
+	t.scale *= scale
+	_draw_push_transform(ctx, t)
+}
+
+draw_push_alpha :: proc(ctx: ^DrawContext, alpha: f32) {
+	t := ctx.transform
+	t.alpha *= clamp(alpha, 0, 1)
+	_draw_push_transform(ctx, t)
+}
+
+// pops the last draw_push_offset, draw_push_scale or draw_push_alpha
+draw_pop_transform :: proc(ctx: ^DrawContext) {
+	assert(ctx.transform_depth > 0)
+	ctx.transform_depth -= 1
+	ctx.transform = ctx.transform_stack[ctx.transform_depth]
+}
+
+_to_screen :: #force_inline proc(ctx: ^DrawContext, p: Vec2f) -> Vec2f {
+	return ctx.transform.origin + p * ctx.transform.scale
+}
+
+_rect_to_screen :: proc(ctx: ^DrawContext, r: RectF32) -> RectF32 {
+	p := _to_screen(ctx, {r.x, r.y})
+	s := ctx.transform.scale
+	return {p.x, p.y, r.w * s, r.h * s}
+}
+
+_fade :: #force_inline proc(ctx: ^DrawContext, c: ColorU8) -> ColorU8 {
+	return {c.r, c.g, c.b, u8(f32(c.a) * ctx.transform.alpha + 0.5)}
 }
 
 draw_set_clear_color_f32 :: proc(ctx: ^DrawContext, color: ColorF32) {
@@ -164,7 +222,7 @@ draw_remove_scissor :: proc(ctx: ^DrawContext) {
 
 draw_push_scissor :: proc(ctx: ^DrawContext, rect: RectF32) {
 	assert(ctx.scissor_depth < SCISSOR_STACK_DEPTH)
-	clipped := rect
+	clipped := _rect_to_screen(ctx, rect)
 	if ctx.scissor_depth > 0 {
 		prev := ctx.scissor_stack[ctx.scissor_depth - 1]
 		x0 := max(clipped.x, prev.x)
@@ -189,13 +247,15 @@ draw_pop_scissor :: proc(ctx: ^DrawContext) {
 }
 
 draw_rect :: proc(ctx: ^DrawContext, rect: RectF32, style: Style, corner_rad: f32 = 0) {
+	r := _rect_to_screen(ctx, rect)
+	s := ctx.transform.scale
 	draw_instance(ctx, DrawInstance{
-		pos0 = {rect.x, rect.y},
-		pos1 = {rect.x + rect.w, rect.y + rect.h},
-		color = style.fill,
-		border_color = style.border,
-		border_width = style.border_width,
-		shape_param = corner_rad,
+		pos0 = {r.x, r.y},
+		pos1 = {r.x + r.w, r.y + r.h},
+		color = _fade(ctx, style.fill),
+		border_color = _fade(ctx, style.border),
+		border_width = style.border_width * s,
+		shape_param = corner_rad * s,
 		mode = ShaderMode.Rect,
 	})
 }
@@ -206,15 +266,18 @@ draw_circle :: proc(ctx: ^DrawContext, center: Vec2f, radius: f32, style: Style)
 
 // PIll from p0 to p1
 draw_line :: proc(ctx: ^DrawContext, p0, p1: Vec2f, thickness: f32, style: Style) {
+	s := ctx.transform.scale
+	p0, p1 := _to_screen(ctx, p0), _to_screen(ctx, p1)
+	thickness := thickness * s
 	r := thickness * 0.5 + 1.0
 	draw_instance(ctx, DrawInstance{
 		pos0 = {min(p0.x, p1.x) - r, min(p0.y, p1.y) - r},
 		pos1 = {max(p0.x, p1.x) + r, max(p0.y, p1.y) + r},
 		uv0 = p0,
 		uv1 = p1,
-		color = style.fill,
-		border_color = style.border,
-		border_width = style.border_width,
+		color = _fade(ctx, style.fill),
+		border_color = _fade(ctx, style.border),
+		border_width = style.border_width * s,
 		shape_param = thickness,
 		mode = ShaderMode.Pill,
 	})
@@ -229,15 +292,19 @@ draw_polyline :: proc(ctx: ^DrawContext, pts: []Vec2f, thickness: f32, style: St
 
 // Angles in radians, 0 = east, increasing clockwise
 draw_arc :: proc(ctx: ^DrawContext, center: Vec2f, radius: f32, start_angle, end_angle: f32, thickness: f32, style: Style) {
+	s := ctx.transform.scale
+	center := _to_screen(ctx, center)
+	radius := radius * s
+	thickness := thickness * s
 	margin := radius + thickness * 0.5 + 1.0
 	draw_instance(ctx, DrawInstance{
 		pos0 = {center.x - margin, center.y - margin},
 		pos1 = {center.x + margin, center.y + margin},
 		uv0 = center,
 		uv1 = {start_angle, end_angle},
-		color = style.fill,
-		border_color = style.border,
-		border_width = style.border_width,
+		color = _fade(ctx, style.fill),
+		border_color = _fade(ctx, style.border),
+		border_width = style.border_width * s,
 		shape_param = thickness,
 		mode = ShaderMode.Arc,
 		extra0 = radius,
@@ -253,12 +320,15 @@ draw_clear :: proc(ctx: ^DrawContext) {
 	ctx.batches_last = nil
 	ctx.total_instance_count = 0
 	ctx.scissor_depth = 0
+	ctx.transform = {scale = 1, alpha = 1}
+	ctx.transform_depth = 0
 
 	size := ctx.plugin.host.platform.get_size(ctx.plugin.host.renderer)
 	font_set_scale(&ctx.font_state, size.scale_factor)
 }
 
 draw_submit :: proc(ctx: ^DrawContext) {
+	assert(ctx.transform_depth == 0, "draw transform left pushed at submit")
 	p := ctx.plugin.host.platform
 	r := ctx.plugin.host.renderer
 
@@ -302,6 +372,9 @@ draw_submit :: proc(ctx: ^DrawContext) {
 
 // pos is the top-left of the text box
 draw_text :: proc(ctx: ^DrawContext, text: string, pos: Vec2f, color: ColorU8 = {255, 255, 255, 255}, size: f32 = FONT_SIZE_DEFAULT) {
+	pos := _to_screen(ctx, pos)
+	size := size * ctx.transform.scale
+	color := _fade(ctx, color)
 	buf := make([]DrawInstance, len(text), ctx.plugin.host.frame_allocator)
 
 	ascent, _, _ := font_get_vertical_metrics(&ctx.font_state, size)
