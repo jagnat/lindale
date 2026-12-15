@@ -292,10 +292,10 @@ renderer_create :: proc(parent: rawptr, width, height: i32) -> bridge.Renderer {
 	}
 
 	sampler_desc := d3d11.SAMPLER_DESC{
-		Filter = .MIN_MAG_MIP_POINT,
-		AddressU = .WRAP,
-		AddressV = .WRAP,
-		AddressW = .WRAP,
+		Filter = .MIN_MAG_MIP_LINEAR,
+		AddressU = .CLAMP,
+		AddressV = .CLAMP,
+		AddressW = .CLAMP,
 		ComparisonFunc = .NEVER,
 		MinLOD = 0,
 		MaxLOD = d3d11.FLOAT32_MAX,

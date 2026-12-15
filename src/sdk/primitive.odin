@@ -17,6 +17,7 @@ BlendMode :: b.BlendMode
 DrawFlag :: b.DrawFlag
 DrawFlags :: b.DrawFlags
 TextureHandle :: b.TextureHandle
+INVALID_TEXTURE :: b.INVALID_TEXTURE
 DrawCommand :: b.DrawCommand
 MouseState :: b.MouseState
 KeyState :: b.KeyState

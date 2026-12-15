@@ -394,11 +394,11 @@ renderer_create :: proc(parent: rawptr, width, height: i32) -> bridge.Renderer {
 
 	sampler_desc := F.new(MTL.SamplerDescriptor)
 	defer sampler_desc->release()
-	sampler_desc->setMinFilter(.Nearest)
-	sampler_desc->setMagFilter(.Nearest)
+	sampler_desc->setMinFilter(.Linear)
+	sampler_desc->setMagFilter(.Linear)
 	sampler_desc->setMipFilter(.NotMipmapped)
-	sampler_desc->setSAddressMode(.Repeat)
-	sampler_desc->setTAddressMode(.Repeat)
+	sampler_desc->setSAddressMode(.ClampToEdge)
+	sampler_desc->setTAddressMode(.ClampToEdge)
 	renderer.sampler = device->newSamplerStateWithDescriptor(sampler_desc)
 
 	// Create 1x1 white texture for solid color rendering

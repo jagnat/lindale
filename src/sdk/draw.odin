@@ -1,6 +1,8 @@
 package sdk
 
 import "core:fmt"
+import "core:image/png"
+import "core:log"
 import "core:math"
 import "core:slice"
 import "core:math/rand"
@@ -50,6 +52,29 @@ DrawTransform :: struct {
 	alpha: f32,
 }
 
+MAX_IMAGES :: 32
+
+ImageId :: distinct u32 // 0 is none
+
+// on the plugin so reloads reuse the texture
+ImageTexture :: struct {
+	key: u64,
+	handle: TextureHandle,
+	w, h: i32,
+}
+
+_ImagePixels :: struct {
+	w, h: i32,
+	pixels: []u8, // premultiplied RGBA8
+}
+
+_Image :: struct {
+	slot: int, // into plug.image_textures
+	size: Vec2f,
+	variants: [2]_ImagePixels, // 1x, 2x
+	uploaded: int, // variant + 1, 0 = not uploaded this session
+}
+
 DrawContext :: struct {
 	plugin: ^PluginController,
 	initialized: bool,
@@ -63,6 +88,8 @@ DrawContext :: struct {
 	transform: DrawTransform,
 	transform_stack: [TRANSFORM_STACK_DEPTH]DrawTransform,
 	transform_depth: int,
+	images: [MAX_IMAGES]_Image,
+	image_count: int,
 }
 
 _draw_push_transform :: proc(ctx: ^DrawContext, t: DrawTransform) {
@@ -387,6 +414,112 @@ draw_text :: proc(ctx: ^DrawContext, text: string, pos: Vec2f, color: ColorU8 = 
 		rect.color = color
 		draw_instance(ctx, rect)
 	}
+}
+
+// Call in setup_controller. The 2x variant is drawn when OS scale x zoom is above 1
+image_embedded :: proc(plug: ^PluginController, key: string, png_1x: []u8, png_2x: []u8 = nil) -> ImageId {
+	d := plug.draw
+	if d.image_count == MAX_IMAGES {
+		log.errorf("image %q: more than %d images", key, MAX_IMAGES)
+		return 0
+	}
+	img := _Image{slot = -1}
+	ok: bool
+	if img.variants[0], ok = _image_decode(plug, key, png_1x); !ok do return 0
+	if png_2x != nil {
+		if img.variants[1], ok = _image_decode(plug, key, png_2x); !ok do return 0
+	}
+	img.size = {f32(img.variants[0].w), f32(img.variants[0].h)}
+
+	hash := string_hash_u64(key)
+	hash = hash if hash != 0 else 1
+	for t, i in plug.image_textures {
+		if t.key == hash {
+			img.slot = i
+			break
+		}
+		if t.key == 0 && img.slot < 0 do img.slot = i
+	}
+	if img.slot < 0 {
+		log.errorf("image %q: no free texture slot", key)
+		return 0
+	}
+	plug.image_textures[img.slot].key = hash
+	d.images[d.image_count] = img
+	d.image_count += 1
+	return ImageId(d.image_count)
+}
+
+_image_decode :: proc(plug: ^PluginController, key: string, data: []u8) -> (_ImagePixels, bool) {
+	img, err := png.load_from_bytes(data, {.alpha_add_if_missing, .alpha_premultiply}, plug.host.session_allocator)
+	if err != nil || img.depth != 8 || img.channels != 4 {
+		log.errorf("image %q: not an 8 bit PNG (%v)", key, err)
+		return {}, false
+	}
+	return {i32(img.width), i32(img.height), img.pixels[:]}, true
+}
+
+// design units
+image_size :: proc(plug: ^PluginController, id: ImageId) -> Vec2f {
+	if id == 0 || int(id) > plug.draw.image_count do return {}
+	return plug.draw.images[id - 1].size
+}
+
+_image_texture :: proc(ctx: ^DrawContext, id: ImageId) -> TextureHandle {
+	if id == 0 || int(id) > ctx.image_count do return INVALID_TEXTURE
+	plug := ctx.plugin
+	p, r := plug.host.platform, plug.host.renderer
+	img := &ctx.images[id - 1]
+	v := 1 if img.variants[1].pixels != nil && p.get_size(r).scale_factor * ui_zoom(plug) > 1 else 0
+	tex := &plug.image_textures[img.slot]
+	if img.uploaded != v + 1 {
+		px := img.variants[v]
+		if tex.handle == INVALID_TEXTURE || tex.w != px.w || tex.h != px.h {
+			if tex.handle != INVALID_TEXTURE do p.destroy_texture(r, tex.handle)
+			tex.handle = p.create_texture(r, u32(px.w), u32(px.h), .RGBA8)
+			tex.w, tex.h = px.w, px.h
+		}
+		p.upload_texture(r, tex.handle, px.pixels)
+		img.uploaded = v + 1
+	}
+	return tex.handle
+}
+
+// uv is normalized
+draw_image :: proc(ctx: ^DrawContext, id: ImageId, rect: RectF32, uv := RectF32{0, 0, 1, 1}, tint := ColorU8{255, 255, 255, 255}) {
+	tex := _image_texture(ctx, id)
+	if tex == INVALID_TEXTURE do return
+	r := _rect_to_screen(ctx, rect)
+	draw_set_texture(ctx, tex)
+	draw_instance(ctx, DrawInstance{
+		pos0 = {r.x, r.y},
+		pos1 = {r.x + r.w, r.y + r.h},
+		uv0 = {uv.x, uv.y},
+		uv1 = {uv.x + uv.w, uv.y + uv.h},
+		color = _fade(ctx, tint),
+		mode = ShaderMode.Rect,
+		flags = {.Textured},
+	})
+}
+
+// cell in 1x pixels, zero for the whole image
+Icon :: struct {
+	image: ImageId,
+	cell: RectF32,
+}
+
+icon_size :: proc(plug: ^PluginController, icon: Icon) -> Vec2f {
+	if icon.cell.w > 0 do return {icon.cell.w, icon.cell.h}
+	return image_size(plug, icon.image)
+}
+
+draw_icon :: proc(ctx: ^DrawContext, icon: Icon, rect: RectF32, tint: ColorU8) {
+	uv := RectF32{0, 0, 1, 1}
+	if icon.cell.w > 0 {
+		sz := image_size(ctx.plugin, icon.image)
+		uv = {icon.cell.x / sz.x, icon.cell.y / sz.y, icon.cell.w / sz.x, icon.cell.h / sz.y}
+	}
+	draw_image(ctx, icon.image, rect, uv, tint)
 }
 
 draw_measure_text :: proc(ctx: ^DrawContext, text: string, size: f32 = FONT_SIZE_DEFAULT) -> Vec2f {

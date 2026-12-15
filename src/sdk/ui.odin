@@ -19,7 +19,20 @@ KnobArc :: struct {
 	arc_width, track_width: f32,
 }
 
-PainterParams :: union { KnobArc }
+// frames stacked down the image, or across when horizontal
+Filmstrip :: struct {
+	image: ImageId,
+	frames: int,
+	horizontal: bool,
+}
+
+// insets in 1x pixels
+NineSlice :: struct {
+	image: ImageId,
+	insets: Padding,
+}
+
+PainterParams :: union { KnobArc, Filmstrip, NineSlice }
 
 AlignX :: enum { Left, Center, Right, }
 AlignY :: enum { Top, Center, Bottom, }
@@ -40,6 +53,7 @@ PaintArgs :: struct {
 	theme: ^Theme,
 	painter: ^Painter, // for its colors and params, nil for canvases
 	user: rawptr, // canvas data
+	icon: Icon,
 }
 
 PaintProc :: proc(d: ^DrawContext, p: ^PaintArgs)
@@ -751,16 +765,23 @@ ui_label :: proc(ctx: ^UIContext, text: string, size: f32 = 0, text_align: Align
 	ui_close_component(ctx)
 }
 
-ui_button :: proc(ctx: ^UIContext, label: string, loc := #caller_location) -> bool {
+// icon takes the text color
+ui_button :: proc(ctx: ^UIContext, label: string, icon := Icon{}, loc := #caller_location) -> bool {
 	comp := ui_open_component(ctx, loc)
 	sig := ui_signal(ctx, comp)
 	t := ui_theme(ctx)
 	size := t.text_size[t.text_role]
 	text_size := draw_measure_text(ctx.plugin.draw, label, size)
 	ascent, descent, _ := font_get_vertical_metrics(&ctx.plugin.draw.font_state, size)
-	comp.layout.w = ui_fixed(text_size.x + t.pad * 2)
-	comp.layout.h = ui_fixed((ascent - descent) + t.pad * 2)
-	comp.paint_args = {text = label, text_size = size}
+	content := Vec2f{text_size.x, ascent - descent}
+	if icon.image != 0 {
+		isz := icon_size(ctx.plugin, icon)
+		content.x += isz.x + (t.gap if label != "" else 0)
+		content.y = max(content.y, isz.y)
+	}
+	comp.layout.w = ui_fixed(content.x + t.pad * 2)
+	comp.layout.h = ui_fixed(content.y + t.pad * 2)
+	comp.paint_args = {text = label, text_size = size, icon = icon}
 	_ui_set_painter(comp, &t.button, paint_button)
 	ui_close_component(ctx)
 	return sig.clicked
@@ -907,6 +928,21 @@ ui_zoom_drop_down :: proc(ctx: ^UIContext, loc := #caller_location) {
 	if selected != before do ui_set_zoom(ctx.plugin, levels[int(math.round(selected))])
 }
 
+// size zero is the image's own size
+ui_image :: proc(ctx: ^UIContext, img: ImageId, size := Vec2f{}, loc := #caller_location) {
+	comp := ui_open_component(ctx, loc)
+	sz := size if size != {} else image_size(ctx.plugin, img)
+	comp.layout.w = ui_fixed(sz.x)
+	comp.layout.h = ui_fixed(sz.y)
+	comp.paint = _paint_image
+	comp.paint_args.icon = {image = img}
+	ui_close_component(ctx)
+}
+
+_paint_image :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	draw_icon(d, p.icon, {0, 0, p.size.x, p.size.y}, {255, 255, 255, 255})
+}
+
 ui_toggle :: proc(ctx: ^UIContext, binding: ToggleBinding, loc := #caller_location) {
 	comp := ui_open_component(ctx, loc)
 	on: bool
@@ -952,8 +988,17 @@ ui_knob :: proc(ctx: ^UIContext, binding: ValueBinding, loc := #caller_location)
 	if _ui_value_drag(ctx, sig, binding) {
 		binding_set_norm(ctx, binding, clamp(ctx.drag_anchor_norm - sig.drag_delta.y / t.drag_pixels, 0, 1))
 	}
-	comp.layout.w = ui_fixed(t.knob.size.x)
-	comp.layout.h = ui_fixed(t.knob.size.y)
+	size := t.knob.size
+	if fs, ok := t.knob.params.(Filmstrip); ok && size == {} && fs.frames > 0 {
+		size = image_size(ctx.plugin, fs.image)
+		if fs.horizontal {
+			size.x /= f32(fs.frames)
+		} else {
+			size.y /= f32(fs.frames)
+		}
+	}
+	comp.layout.w = ui_fixed(size.x)
+	comp.layout.h = ui_fixed(size.y)
 	comp.paint_args.value = binding_get_norm(ctx, binding)
 	_ui_set_painter(comp, &t.knob, paint_knob)
 	ui_close_component(ctx)
@@ -1719,6 +1764,26 @@ paint_panel :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	_paint_box(d, p, p.theme.surface)
 }
 
+// needs NineSlice params
+paint_panel_nine_slice :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	ns, ok := p.painter.params.(NineSlice)
+	if !ok do return
+	sz := image_size(d.plugin, ns.image)
+	if sz.x <= 0 || sz.y <= 0 do return
+	ins := ns.insets
+	xs := [4]f32{0, ins.left, p.size.x - ins.right, p.size.x}
+	ys := [4]f32{0, ins.top, p.size.y - ins.bottom, p.size.y}
+	us := [4]f32{0, ins.left / sz.x, 1 - ins.right / sz.x, 1}
+	vs := [4]f32{0, ins.top / sz.y, 1 - ins.bottom / sz.y, 1}
+	for j in 0..<3 {
+		for i in 0..<3 {
+			r := RectF32{xs[i], ys[j], xs[i + 1] - xs[i], ys[j + 1] - ys[j]}
+			if r.w <= 0 || r.h <= 0 do continue
+			draw_image(d, ns.image, r, {us[i], vs[j], us[i + 1] - us[i], vs[j + 1] - vs[j]})
+		}
+	}
+}
+
 paint_popup :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	_paint_box(d, p, p.theme.overlay)
 }
@@ -1753,8 +1818,17 @@ paint_button :: proc(d: ^DrawContext, p: ^PaintArgs) {
 		border = paint_color(t, pt, .Border, fill),
 		border_width = t.stroke,
 	}, t.radius)
+	text_color := paint_color(t, pt, .Text, fill)
 	text_size := draw_measure_text(d, p.text, p.text_size)
-	draw_text(d, p.text, (p.size - text_size) * 0.5, paint_color(t, pt, .Text, fill), p.text_size)
+	if p.icon.image == 0 {
+		draw_text(d, p.text, (p.size - text_size) * 0.5, text_color, p.text_size)
+		return
+	}
+	isz := icon_size(d.plugin, p.icon)
+	gap := t.gap if p.text != "" else 0
+	x := (p.size.x - isz.x - gap - text_size.x) * 0.5
+	draw_icon(d, p.icon, {x, (p.size.y - isz.y) * 0.5, isz.x, isz.y}, text_color)
+	draw_text(d, p.text, {x + isz.x + gap, (p.size.y - text_size.y) * 0.5}, text_color, p.text_size)
 }
 
 // lo is along the value axis from the zero end, thick is centered across it
@@ -1793,6 +1867,16 @@ paint_knob :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	if p.value > 0.001 do draw_arc(d, center, radius, arc.start_angle, angle, arc.arc_width, {fill = color})
 	dir := Vec2f{math.cos(angle), math.sin(angle)}
 	draw_line(d, center + dir * 2, center + dir * (radius - arc.arc_width - 4), arc.track_width, {fill = color})
+}
+
+// needs Filmstrip params, a zero painter size is the frame size
+paint_knob_filmstrip :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	fs, ok := p.painter.params.(Filmstrip)
+	if !ok || fs.frames < 1 do return
+	n := f32(fs.frames)
+	i := math.round(p.value * (n - 1))
+	uv := RectF32{i / n, 0, 1 / n, 1} if fs.horizontal else RectF32{0, i / n, 1, 1 / n}
+	draw_image(d, fs.image, {0, 0, p.size.x, p.size.y}, uv)
 }
 
 paint_toggle :: proc(d: ^DrawContext, p: ^PaintArgs) {

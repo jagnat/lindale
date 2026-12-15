@@ -116,6 +116,7 @@ PluginController :: struct {
 	view_bounds: RectI32,
 	zoom: f32, // 0 means 1, read through ui_zoom
 	pending_zoom: f32, // applied before the next draw
+	image_textures: [MAX_IMAGES]ImageTexture,
 	in_draw: bool,
 	last_draw_time: time.Tick,
 	frame_dt: f32, // seconds since previous draw
@@ -201,7 +202,10 @@ framework_setup_controller :: proc(plug: ^PluginController) -> rawptr {
 framework_view_attached :: proc(plug: ^PluginController) {
 	if plug.draw != nil {
 		font_invalidate_texture(&plug.draw.font_state)
+		for &img in plug.draw.images do img.uploaded = 0
 	}
+	// the old renderer took its textures with it
+	for &t in plug.image_textures do t.handle = b.INVALID_TEXTURE
 	if plugin_api().view_attached != nil do plugin_api().view_attached(plug)
 }
 
