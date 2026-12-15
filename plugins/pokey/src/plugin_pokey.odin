@@ -530,6 +530,7 @@ pokey_draw :: proc(plug: ^sdk.PluginController) {
 		if sdk.ui_panel(ui, {dir = .Vertical, w = sdk.ui_grow(), h = sdk.ui_grow(), padding = sdk.ui_pad(14), gap = 14}) {
 			if sdk.ui_panel(ui, {w = sdk.ui_grow(), gap = 14}) {
 				if sdk.ui_box(ui, {dir = .Vertical, h = sdk.ui_grow(), padding = sdk.ui_pad(12), gap = 8, align_y = .Center}) {
+					sdk.ui_next_widget_theme(ui).knob.paint = pokey_paint_timbre_knob
 					sdk.ui_knob_param_labeled(ui, Param.Timbre)
 				}
 				if sdk.ui_box(ui, {dir = .Vertical, padding = sdk.ui_pad(12), gap = 8, align_x = .Center}) {
@@ -573,6 +574,28 @@ pokey_draw :: proc(plug: ^sdk.PluginController) {
 			}
 		}
 	}
+}
+
+// One dot per timbre class, pointer snaps to the selected one
+pokey_paint_timbre_knob :: proc(d: ^sdk.DrawContext, p: ^sdk.PaintArgs) {
+	t := p.theme
+	arc := sdk.KNOB_ARC_DEFAULT
+	steps := len(PokeyTimbre)
+	selected := int(p.value * f32(steps - 1) + 0.5)
+	center := p.size * 0.5
+	ring := min(p.size.x, p.size.y) * 0.5 - 4
+	body := ring - 9
+	fill := sdk.color_u8_lerp(sdk.paint_color(t, p.painter, .Fill, t.raised), sdk.paint_color(t, p.painter, .FillHover, t.raised), p.hover_t)
+	sdk.draw_circle(d, center, body, {fill = fill, border = t.border, border_width = t.stroke})
+	for i in 0 ..< steps {
+		a := arc.start_angle + arc.sweep * f32(i) / f32(steps - 1)
+		dir := sdk.Vec2f{math.cos(a), math.sin(a)}
+		on := i == selected
+		sdk.draw_circle(d, center + dir * ring, 3.5 if on else 2, {fill = t.accent if on else t.text_dim})
+	}
+	a := arc.start_angle + arc.sweep * f32(selected) / f32(steps - 1)
+	dir := sdk.Vec2f{math.cos(a), math.sin(a)}
+	sdk.draw_line(d, center + dir * body * 0.3, center + dir * (body - 4), 3, {fill = t.accent if .Active in p.state else t.text})
 }
 
 pokey_draw_waveform_canvas :: proc(ctx: ^sdk.UIContext, comp: ^sdk.Component, data: rawptr) {

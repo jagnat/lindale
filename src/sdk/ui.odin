@@ -20,7 +20,29 @@ KnobArc :: struct {
 
 PainterParams :: union { KnobArc }
 
+AlignX :: enum { Left, Center, Right, }
+AlignY :: enum { Top, Center, Bottom, }
+
+WidgetState :: enum { Hover, Active, Open, Selected }
+
+// Drawn in local coordinates, from {0, 0} to size
+PaintArgs :: struct {
+	size: Vec2f,
+	value: f32, // normalized
+	text: string,
+	text_size: f32,
+	text_align: AlignX,
+	state: bit_set[WidgetState],
+	hover_t, active_t: f32, // animated 0..1
+	vertical: bool,
+	theme: ^Theme,
+	painter: ^Painter, // for its colors and params
+}
+
+PaintProc :: proc(d: ^DrawContext, p: ^PaintArgs)
+
 Painter :: struct {
+	paint: PaintProc, // nil = the built-in painter
 	size: Vec2f, // zero = painter default
 	colors: [ColorRole]Maybe(ColorU8), // nil = derived from the theme
 	params: PainterParams, // nil = painter defaults
@@ -52,7 +74,7 @@ Theme :: struct {
 	text_role: TextRole,
 	drag_pixels: f32,
 
-	panel, button, knob, slider, toggle, drop_down, menu: Painter,
+	panel, popup, label, button, knob, slider, toggle, drop_down, menu: Painter,
 }
 
 KNOB_ARC_DEFAULT :: KnobArc{
@@ -187,9 +209,6 @@ ui_next_widget_theme :: proc(ctx: ^UIContext) -> ^Theme {
 LayoutDirection :: enum { Horizontal, Vertical }
 SliderOrientation :: enum { Vertical, Horizontal }
 
-AlignX :: enum { Left, Center, Right, }
-AlignY :: enum { Top, Center, Bottom, }
-
 // grow is content size plus a weighted share of leftover space
 SizingType :: enum { Fit, Fixed, Grow, Percent }
 
@@ -279,7 +298,7 @@ Retained :: struct #align(16) {
 	key: Id, // zero = empty slot
 	parent: Id,
 	rect: RectF32, // last frame
-	hot_t, active_t: f32,
+	hover_t, active_t: f32,
 	touched: u32,
 	z: u32, // draw order, zero = not hit tested
 	blocks: bool,
@@ -295,30 +314,11 @@ Signal :: struct {
 }
 
 ComponentType :: enum {
-	Panel,
-	Label,
-	Button,
-	Slider,
+	None,
 	Toggle,
-	Knob,
 	Canvas,
 	DropDown,
 	DropDownItem,
-}
-
-PanelData :: struct {
-	background: bool,
-	popup: bool,
-}
-
-LabelData :: struct {
-	text: string,
-	size: f32,
-	text_align: AlignX,
-}
-
-ButtonData :: struct {
-	label: string,
 }
 
 FloatBinding :: struct {
@@ -344,17 +344,8 @@ ToggleBinding :: union {
 	ParamBinding,
 }
 
-SliderData :: struct {
-	orientation: SliderOrientation,
-	binding: ValueBinding,
-}
-
 ToggleData :: struct {
 	binding: ToggleBinding,
-}
-
-KnobData :: struct {
-	binding: ValueBinding,
 }
 
 CanvasData :: struct {
@@ -377,12 +368,7 @@ DropDownItemData :: struct {
 }
 
 ComponentData :: union {
-	PanelData,
-	LabelData,
-	ButtonData,
-	SliderData,
 	ToggleData,
-	KnobData,
 	CanvasData,
 	DropDownData,
 	DropDownItemData,
@@ -414,6 +400,8 @@ Component :: struct {
 	next_sibling: ^Component,
 	theme: ^Theme, // nil = use ctx.theme
 	retained: ^Retained, // interactive components only, valid until the sweep at frame end
+	paint: PaintProc, // nil = nothing drawn
+	paint_args: PaintArgs,
 
 	data: ComponentData,
 }
@@ -610,6 +598,12 @@ ui_last :: proc(ctx: ^UIContext) -> Signal {
 	return ctx.last_signal
 }
 
+// p points into the component's theme
+_ui_set_painter :: proc(c: ^Component, p: ^Painter, builtin: PaintProc) {
+	c.paint = p.paint if p.paint != nil else builtin
+	c.paint_args.painter = p
+}
+
 // ui_next_* targets the next opened component, for composites the outer panel
 
 ui_next_w :: proc(ctx: ^UIContext, sizing: AxisSizing) {
@@ -649,7 +643,6 @@ ui_frame_scoped :: proc(ctx: ^UIContext) -> bool {
 ui_panel :: proc(ctx: ^UIContext, layout: Layout, loc := #caller_location) -> bool {
 	comp := ui_open_component(ctx, loc)
 	comp.layout = layout
-	comp.data = PanelData{}
 	return true
 }
 _ui_panel_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Source_Code_Location) {
@@ -661,7 +654,7 @@ _ui_panel_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Source_Cod
 ui_box :: proc(ctx: ^UIContext, layout: Layout, loc := #caller_location) -> bool {
 	comp := ui_open_component(ctx, loc)
 	comp.layout = layout
-	comp.data = PanelData{background = true}
+	_ui_set_painter(comp, &ui_theme(ctx).panel, paint_panel)
 	return true
 }
 _ui_box_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Source_Code_Location) {
@@ -682,7 +675,6 @@ ui_spacer :: proc {ui_spacer_grow, ui_spacer_fixed}
 @(private="file")
 ui_spacer_on_main_axis :: proc(ctx: ^UIContext, sizing: AxisSizing) {
 	comp := ui_open_component(ctx)
-	comp.data = PanelData{}
 	if comp.parent.layout.dir == .Horizontal {
 		comp.layout.w = sizing
 	} else {
@@ -709,19 +701,18 @@ ui_is_hovered :: proc(ctx: ^UIContext, comp: ^Component) -> bool {
 
 ui_label :: proc(ctx: ^UIContext, text: string, size: f32 = 0, text_align: AlignX = .Left) {
 	comp := ui_open_component(ctx)
-	comp.type = .Label
 	t := ui_theme(ctx)
 	resolved_size := size if size > 0 else t.text_size[t.text_role]
 	text_size := draw_measure_text(ctx.plugin.draw, text, resolved_size)
 	comp.layout.w = ui_fixed(text_size.x)
 	comp.layout.h = ui_fixed(text_size.y)
-	comp.data = LabelData{text = text, size = resolved_size, text_align = text_align}
+	comp.paint_args = {text = text, text_size = resolved_size, text_align = text_align}
+	_ui_set_painter(comp, &t.label, paint_label)
 	ui_close_component(ctx)
 }
 
 ui_button :: proc(ctx: ^UIContext, label: string, loc := #caller_location) -> bool {
 	comp := ui_open_component(ctx, loc)
-	comp.type = .Button
 	sig := ui_signal(ctx, comp)
 	t := ui_theme(ctx)
 	size := t.text_size[t.text_role]
@@ -729,16 +720,17 @@ ui_button :: proc(ctx: ^UIContext, label: string, loc := #caller_location) -> bo
 	ascent, descent, _ := font_get_vertical_metrics(&ctx.plugin.draw.font_state, size)
 	comp.layout.w = ui_fixed(text_size.x + t.pad * 2)
 	comp.layout.h = ui_fixed((ascent - descent) + t.pad * 2)
-	comp.data = ButtonData{label = label}
+	comp.paint_args = {text = label, text_size = size}
+	_ui_set_painter(comp, &t.button, paint_button)
 	ui_close_component(ctx)
 	return sig.clicked
 }
 
 ui_slider :: proc(ctx: ^UIContext, binding: ValueBinding, orientation: SliderOrientation = .Vertical, loc := #caller_location) {
 	comp := ui_open_component(ctx, loc)
-	comp.type = .Slider
 	sig := ui_signal(ctx, comp)
-	thumb_w := ui_theme(ctx).slider.size.x
+	t := ui_theme(ctx)
+	thumb_w := t.slider.size.x
 	if _ui_value_drag(ctx, sig, binding) {
 		r := comp.retained.rect
 		if orientation == .Vertical {
@@ -754,7 +746,8 @@ ui_slider :: proc(ctx: ^UIContext, binding: ValueBinding, orientation: SliderOri
 		comp.layout.w = ui_grow(min = 100, max = 500)
 		comp.layout.h = ui_fixed(thumb_w)
 	}
-	comp.data = SliderData{orientation, binding}
+	comp.paint_args = {value = binding_get_norm(ctx, binding), vertical = orientation == .Vertical}
+	_ui_set_painter(comp, &t.slider, paint_slider)
 	ui_close_component(ctx)
 }
 
@@ -762,7 +755,6 @@ ui_slider :: proc(ctx: ^UIContext, binding: ValueBinding, orientation: SliderOri
 ui_open_composite :: proc(ctx: ^UIContext, layout: Layout) {
 	comp := ui_open_component(ctx)
 	comp.layout = layout
-	comp.data = PanelData{}
 }
 
 ui_slider_param_labeled :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_is_enum(P) {
@@ -807,8 +799,7 @@ ui_drop_down :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, 
 	if open {
 		selected := binding_norm_to_index(ctx, binding, len(choices))
 		popup := ui_open_component(ctx)
-		popup.type = .Panel
-		popup.data = PanelData{popup = true}
+		_ui_set_painter(popup, &t.popup, paint_popup)
 		popup.layout = {dir = .Vertical, padding = ui_pad(t.gap)}
 		popup.floating = true
 		popup.float = {anchor = .OutsideBottom, flip = true, offset = {0, t.gap}}
@@ -895,15 +886,15 @@ ui_toggle_param_labeled :: proc(ctx: ^UIContext, param: $P) where intrinsics.typ
 
 ui_knob :: proc(ctx: ^UIContext, binding: ValueBinding, loc := #caller_location) {
 	comp := ui_open_component(ctx, loc)
-	comp.type = .Knob
 	sig := ui_signal(ctx, comp)
+	t := ui_theme(ctx)
 	if _ui_value_drag(ctx, sig, binding) {
-		binding_set_norm(ctx, binding, clamp(ctx.drag_anchor_norm - sig.drag_delta.y / ui_theme(ctx).drag_pixels, 0, 1))
+		binding_set_norm(ctx, binding, clamp(ctx.drag_anchor_norm - sig.drag_delta.y / t.drag_pixels, 0, 1))
 	}
-	size := ui_theme(ctx).knob.size
-	comp.layout.w = ui_fixed(size.x)
-	comp.layout.h = ui_fixed(size.y)
-	comp.data = KnobData{binding}
+	comp.layout.w = ui_fixed(t.knob.size.x)
+	comp.layout.h = ui_fixed(t.knob.size.y)
+	comp.paint_args.value = binding_get_norm(ctx, binding)
+	_ui_set_painter(comp, &t.knob, paint_knob)
 	ui_close_component(ctx)
 }
 
@@ -1178,7 +1169,7 @@ _ui_update_retained :: proc(ctx: ^UIContext) {
 		r.blocks = c.blocks_input
 		r.parent = c.parent.id
 		r.rect = c.calc_bounds
-		_approach(&r.hot_t, f32(1) if c.id == ctx.hovered_id else 0, 14, ctx.plugin.frame_dt)
+		_approach(&r.hover_t, f32(1) if c.id == ctx.hovered_id else 0, 14, ctx.plugin.frame_dt)
 		_approach(&r.active_t, f32(1) if c.id == ctx.active_id else 0, 14, ctx.plugin.frame_dt)
 		c.retained = r
 		if c.id == ctx.active_id do active_seen = true
@@ -1467,137 +1458,108 @@ ui_position_components :: proc(ctx: ^UIContext) {
 	}
 }
 
+paint_panel :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	_paint_box(d, p, p.theme.surface)
+}
+
+paint_popup :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	_paint_box(d, p, p.theme.overlay)
+}
+
+_paint_box :: proc(d: ^DrawContext, p: ^PaintArgs, fill: ColorU8) {
+	t := p.theme
+	draw_rect(d, {0, 0, p.size.x, p.size.y}, {
+		fill = paint_color(t, p.painter, .Fill, fill),
+		border = paint_color(t, p.painter, .Border, fill),
+		border_width = t.stroke,
+	}, t.radius)
+}
+
+// Fill eased toward FillHover, FillActive while held
+_paint_state_fill :: proc(p: ^PaintArgs, fill: ColorU8) -> ColorU8 {
+	t, pt := p.theme, p.painter
+	if .Active in p.state do return paint_color(t, pt, .FillActive, fill)
+	return color_u8_lerp(paint_color(t, pt, .Fill, fill), paint_color(t, pt, .FillHover, fill), p.hover_t)
+}
+
+paint_label :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	w := draw_measure_text(d, p.text, p.text_size).x
+	x := (p.size.x - w) * align_factor(int(p.text_align))
+	draw_text(d, p.text, {x, 0}, paint_color(p.theme, p.painter, .Text, p.theme.text), p.text_size)
+}
+
+paint_button :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	t, pt := p.theme, p.painter
+	fill := t.raised
+	draw_rect(d, {0, 0, p.size.x, p.size.y}, {
+		fill = _paint_state_fill(p, fill),
+		border = paint_color(t, pt, .Border, fill),
+		border_width = t.stroke,
+	}, t.radius)
+	text_size := draw_measure_text(d, p.text, p.text_size)
+	draw_text(d, p.text, (p.size - text_size) * 0.5, paint_color(t, pt, .Text, fill), p.text_size)
+}
+
+// lo is along the value axis from the zero end, thick is centered across it
+_slider_rect :: proc(p: ^PaintArgs, lo, length, thick: f32) -> RectF32 {
+	if p.vertical do return {(p.size.x - thick) / 2, p.size.y - lo - length, thick, length}
+	return {lo, (p.size.y - thick) / 2, length, thick}
+}
+
+paint_slider :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	RAIL_W :: 4
+	t, pt := p.theme, p.painter
+	thumb := pt.size.x
+	length := p.size.y if p.vertical else p.size.x
+	pos := p.value * (length - thumb)
+	draw_rect(d, _slider_rect(p, thumb / 2, length - thumb, RAIL_W), {
+		fill = paint_color(t, pt, .Track, t.accent),
+		border = paint_color(t, pt, .Border, t.accent),
+		border_width = 0.8,
+	}, RAIL_W / 2)
+	draw_rect(d, _slider_rect(p, thumb / 2, pos, RAIL_W), {fill = paint_color(t, pt, .Fill, t.accent)}, RAIL_W / 2)
+	draw_rect(d, _slider_rect(p, pos, thumb, thumb), {
+		fill = _paint_state_fill(p, t.accent),
+		border = paint_color(t, pt, .FillActive, t.accent),
+		border_width = 0.5,
+	}, thumb / 2)
+}
+
+paint_knob :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	t, pt := p.theme, p.painter
+	arc := pt.params.(KnobArc) or_else KNOB_ARC_DEFAULT
+	color := _paint_state_fill(p, t.accent)
+	center := p.size * 0.5
+	radius := min(p.size.x, p.size.y) * 0.5 - arc.arc_width
+	draw_arc(d, center, radius, arc.start_angle, arc.start_angle + arc.sweep, arc.track_width, {fill = paint_color(t, pt, .Track, t.accent)})
+	angle := arc.start_angle + p.value * arc.sweep
+	if p.value > 0.001 do draw_arc(d, center, radius, arc.start_angle, angle, arc.arc_width, {fill = color})
+	dir := Vec2f{math.cos(angle), math.sin(angle)}
+	draw_line(d, center + dir * 2, center + dir * (radius - arc.arc_width - 4), arc.track_width, {fill = color})
+}
+
 ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 	it := ui_iterate_draw_order(ctx)
 
 	for c in ui_next_draw_order(&it) {
 		if c == ctx.root do continue // Skip root node
 		theme := _comp_theme(ctx, c)
-		switch c.type {
-			case .Panel: {
-				d := c.data.(PanelData) or_continue
-				if !d.background && !d.popup do continue
-				p := &theme.menu if d.popup else &theme.panel
-				fill := theme.overlay if d.popup else theme.surface
-				draw_rect(ctx.plugin.draw, c.calc_bounds, {
-					fill = paint_color(theme, p, .Fill, fill),
-					border = paint_color(theme, p, .Border, fill),
-					border_width = theme.stroke,
-				}, theme.radius)
+		if c.paint != nil {
+			a := &c.paint_args
+			a.size = {c.calc_bounds.w, c.calc_bounds.h}
+			a.theme = theme
+			if r := c.retained; r != nil {
+				a.hover_t = r.hover_t
+				a.active_t = r.active_t
 			}
-			case .Label: {
-				d := c.data.(LabelData) or_continue
-				text_size := draw_measure_text(ctx.plugin.draw, d.text, d.size)
-				text_x := c.calc_bounds.x
-				switch d.text_align {
-				case .Left:
-				case .Center: text_x = c.calc_bounds.x + (c.calc_bounds.w - text_size.x) * 0.5
-				case .Right:  text_x = c.calc_bounds.x + c.calc_bounds.w - text_size.x
-				}
-				draw_text(ctx.plugin.draw, d.text, {text_x, c.calc_bounds.y}, theme.text, d.size)
-			}
-			case .Button: {
-				d := c.data.(ButtonData) or_continue
-				p := &theme.button
-				fill := theme.raised
-				hover_t := c.retained.hot_t
-				bg_color := color_u8_lerp(paint_color(theme, p, .Fill, fill), paint_color(theme, p, .FillHover, fill), hover_t)
-				if c.id == ctx.active_id do bg_color = paint_color(theme, p, .FillActive, fill)
-				draw_rect(ctx.plugin.draw, c.calc_bounds, {
-					fill = bg_color,
-					border = paint_color(theme, p, .Border, fill),
-					border_width = theme.stroke,
-				}, theme.radius)
-				size := theme.text_size[theme.text_role]
-				text_size := draw_measure_text(ctx.plugin.draw, d.label, size)
-				draw_text(ctx.plugin.draw, d.label, {
-					c.calc_bounds.x + (c.calc_bounds.w - text_size.x) * 0.5,
-					c.calc_bounds.y + (c.calc_bounds.h - text_size.y) * 0.5,
-				}, paint_color(theme, p, .Text, fill), size)
-			}
-			case .Slider: {
-				bounds := c.calc_bounds
-				d := c.data.(SliderData) or_continue
-				p := &theme.slider
-				RAIL_W :: 4
-				RAIL_BORDER :: 0.8
-				THUMB_BORDER :: 0.5
-				thumb_w := p.size.x
-				thumb_r := thumb_w / 2
-				fill := paint_color(theme, p, .Fill, theme.accent)
-				active := paint_color(theme, p, .FillActive, theme.accent)
-				rail_style := Style{
-					fill = paint_color(theme, p, .Track, theme.accent),
-					border = paint_color(theme, p, .Border, theme.accent),
-					border_width = RAIL_BORDER,
-				}
-
-				norm := binding_get_norm(ctx, d.binding)
-
-				hover_t := c.retained.hot_t
-				thumb_color := color_u8_lerp(fill, paint_color(theme, p, .FillHover, theme.accent), hover_t)
-				if c.id == ctx.active_id do thumb_color = active
-
-				if d.orientation == .Vertical {
-					track_range := bounds.h - thumb_w
-					slider_y := norm * track_range
-
-					// Rail background
-					draw_rect(ctx.plugin.draw, {
-						bounds.x + (bounds.w / 2) - (RAIL_W / 2),
-						bounds.y + thumb_r,
-						RAIL_W,
-						track_range,
-					}, rail_style, RAIL_W / 2)
-					// Filled portion
-					draw_rect(ctx.plugin.draw, {
-						bounds.x + (bounds.w / 2) - (RAIL_W / 2),
-						bounds.y + thumb_r + (track_range - slider_y),
-						RAIL_W,
-						slider_y,
-					}, {fill = fill}, RAIL_W / 2)
-					// Thumb circle
-					draw_rect(ctx.plugin.draw, {
-						bounds.x + (bounds.w / 2) - (thumb_w / 2),
-						bounds.y + (track_range - slider_y),
-						thumb_w,
-						thumb_w,
-					}, {
-						fill = thumb_color,
-						border = active,
-						border_width = THUMB_BORDER,
-					}, thumb_w / 2)
-				} else {
-					track_range := bounds.w - thumb_w
-					slider_x := norm * track_range
-
-					// Rail background
-					draw_rect(ctx.plugin.draw, {
-						bounds.x + thumb_r,
-						bounds.y + (bounds.h / 2) - (RAIL_W / 2),
-						track_range,
-						RAIL_W,
-					}, rail_style, RAIL_W / 2)
-					// Filled portion
-					draw_rect(ctx.plugin.draw, {
-						bounds.x + thumb_r,
-						bounds.y + (bounds.h / 2) - (RAIL_W / 2),
-						slider_x,
-						RAIL_W,
-					}, {fill = fill}, RAIL_W / 2)
-					// Thumb circle
-					draw_rect(ctx.plugin.draw, {
-						bounds.x + slider_x,
-						bounds.y + (bounds.h / 2) - (thumb_w / 2),
-						thumb_w,
-						thumb_w,
-					}, {
-						fill = thumb_color,
-						border = active,
-						border_width = THUMB_BORDER,
-					}, thumb_w / 2)
-				}
-			}
+			if c.interactive && c.id == ctx.hovered_id do a.state += {.Hover}
+			if c.interactive && c.id == ctx.active_id do a.state += {.Active}
+			draw_push_offset(ctx.plugin.draw, {c.calc_bounds.x, c.calc_bounds.y})
+			c.paint(ctx.plugin.draw, a)
+			draw_pop_transform(ctx.plugin.draw)
+			continue
+		}
+		#partial switch c.type {
 			case .Toggle: {
 				bounds := c.calc_bounds
 				d := c.data.(ToggleData) or_continue
@@ -1623,40 +1585,6 @@ ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 				thumb_y := bounds.y + pill_rad
 				draw_circle(ctx.plugin.draw, {thumb_x, thumb_y}, thumb_r, {fill = theme.on_accent})
 			}
-			case .Knob: {
-				bounds := c.calc_bounds
-				d := c.data.(KnobData) or_continue
-				p := &theme.knob
-				arc := p.params.(KnobArc) or_else KNOB_ARC_DEFAULT
-				INSET :: 2
-
-				norm := binding_get_norm(ctx, d.binding)
-
-				hover_t := c.retained.hot_t
-				arc_color := color_u8_lerp(paint_color(theme, p, .Fill, theme.accent), paint_color(theme, p, .FillHover, theme.accent), hover_t)
-				if c.id == ctx.active_id do arc_color = paint_color(theme, p, .FillActive, theme.accent)
-
-				center := Vec2f{bounds.x + bounds.w * 0.5, bounds.y + bounds.h * 0.5}
-				radius := math.min(bounds.w, bounds.h) * 0.5 - arc.arc_width
-
-				// Track arc (full sweep)
-				draw_arc(ctx.plugin.draw, center, radius,
-					arc.start_angle, arc.start_angle + arc.sweep,
-					arc.track_width, {fill = paint_color(theme, p, .Track, theme.accent)})
-
-				end_fill := arc.start_angle + norm * arc.sweep
-				if norm > 0.001 {
-					draw_arc(ctx.plugin.draw, center, radius,
-						arc.start_angle, end_fill,
-						arc.arc_width, {fill = arc_color})
-				}
-
-				// Indicator line + end-cap dot at the current angle
-				dir := Vec2f{math.cos(end_fill), math.sin(end_fill)}
-				inner := Vec2f{center.x + dir.x * INSET, center.y + dir.y * INSET}
-				outer := Vec2f{center.x + dir.x * (radius - arc.arc_width - 4), center.y + dir.y * (radius - arc.arc_width - 4)}
-				draw_line(ctx.plugin.draw, inner, outer, arc.track_width, {fill = arc_color})
-			}
 			case .Canvas: {
 				d := c.data.(CanvasData) or_continue
 				cb := c.calc_bounds
@@ -1670,7 +1598,7 @@ ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 				p := &theme.drop_down
 				fill := theme.raised
 
-				hover_t := c.retained.hot_t
+				hover_t := c.retained.hover_t
 				bg_color := color_u8_lerp(paint_color(theme, p, .Fill, fill), paint_color(theme, p, .FillHover, fill), hover_t)
 				if ctx.open_popup_id == c.id do bg_color = paint_color(theme, p, .FillActive, fill)
 
@@ -2432,13 +2360,13 @@ test_retained_payload_and_sweep :: proc(t: ^testing.T) {
 
 	// same home slot, so the survivor has to shift back over the swept ones
 	_ui_retained_get(&ctx, 1 + RETAINED_SIZE)
-	_ui_retained_get(&ctx, 1 + 2 * RETAINED_SIZE).hot_t = 0.5
+	_ui_retained_get(&ctx, 1 + 2 * RETAINED_SIZE).hover_t = 0.5
 	ctx.frame_counter = 2
 	_ui_retained_get(&ctx, 1 + 2 * RETAINED_SIZE)
 	_ui_sweep_retained(&ctx)
 	testing.expect_value(t, ctx.retained_count, 1)
 	testing.expect_value(t, ctx.retained[1].key, 1 + 2 * RETAINED_SIZE)
-	testing.expect_value(t, _ui_retained_get(&ctx, 1 + 2 * RETAINED_SIZE).hot_t, 0.5)
+	testing.expect_value(t, _ui_retained_get(&ctx, 1 + 2 * RETAINED_SIZE).hover_t, 0.5)
 }
 
 _test_signal_frame :: proc(ctx: ^UIContext, mouse: MouseState) -> Signal {
