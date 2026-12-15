@@ -331,10 +331,10 @@ process_events :: proc(renderer: ^GLRenderer) {
 			renderer.mouse.pos = get_mouse_pos(renderer, ev.x, ev.y)
 			renderer.mouse.modifiers = x_state_to_modifiers(ev.state)
 			switch i32(ev.button) {
-			case 4: renderer.mouse.scroll_delta.y += 1
-			case 5: renderer.mouse.scroll_delta.y -= 1
-			case 6: renderer.mouse.scroll_delta.x -= 1
-			case 7: renderer.mouse.scroll_delta.x += 1
+			case 4: renderer.mouse.scroll_delta.y += bridge.SCROLL_LINE_PIXELS
+			case 5: renderer.mouse.scroll_delta.y -= bridge.SCROLL_LINE_PIXELS
+			case 6: renderer.mouse.scroll_delta.x += bridge.SCROLL_LINE_PIXELS
+			case 7: renderer.mouse.scroll_delta.x -= bridge.SCROLL_LINE_PIXELS
 			}
 			button, ok := x_button_to_mouse(ev.button)
 			if !ok do continue

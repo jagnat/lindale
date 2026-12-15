@@ -502,12 +502,12 @@ lindale_wndproc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wParam: win.WPA
 
 	case win.WM_MOUSEWHEEL:
 		delta := win.GET_WHEEL_DELTA_WPARAM(wParam)
-		renderer.mouse.scroll_delta.y += f32(delta) / 120.0
+		renderer.mouse.scroll_delta.y += f32(delta) / 120.0 * bridge.SCROLL_LINE_PIXELS
 		if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data)
 
 	case WM_MOUSEHWHEEL:
 		delta := win.GET_WHEEL_DELTA_WPARAM(wParam)
-		renderer.mouse.scroll_delta.x += f32(delta) / 120.0
+		renderer.mouse.scroll_delta.x -= f32(delta) / 120.0 * bridge.SCROLL_LINE_PIXELS
 		if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data)
 
 	// capture lost mid-drag, so no button up will arrive

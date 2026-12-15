@@ -212,8 +212,10 @@ LindaleMetalView_scrollWheel :: proc (self: ^LindaleMetalView, event: ^F.Event) 
 	self.mouse.modifiers = view_get_modifiers(event)
 	dx := intrinsics.objc_send(F.Float, event, "scrollingDeltaX")
 	dy := intrinsics.objc_send(F.Float, event, "scrollingDeltaY")
-	self.mouse.scroll_delta.x += f32(dx)
-	self.mouse.scroll_delta.y += f32(dy)
+	// trackpads report points, mouse wheels report lines
+	scale := f32(1) if intrinsics.objc_send(F.BOOL, event, "hasPreciseScrollingDeltas") else bridge.SCROLL_LINE_PIXELS
+	self.mouse.scroll_delta.x += f32(dx) * scale
+	self.mouse.scroll_delta.y += f32(dy) * scale
 }
 
 @(objc_type=LindaleMetalView, objc_implement, objc_selector="setFrameSize:")

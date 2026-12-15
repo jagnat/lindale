@@ -39,9 +39,11 @@ MouseState :: struct {
 	pressed: bit_set[MouseButton],
 	released: bit_set[MouseButton],
 	double_clicked: bit_set[MouseButton],
-	scroll_delta: Vec2f,
+	scroll_delta: Vec2f, // logical pixels the content moves, +y down, +x right
 	modifiers: KeyModifierSet,
 }
+
+SCROLL_LINE_PIXELS :: 40 // one wheel notch
 
 ShaderMode :: enum u8 {
 	Rect = 0,

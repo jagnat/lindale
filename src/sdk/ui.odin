@@ -211,6 +211,7 @@ ui_next_widget_theme :: proc(ctx: ^UIContext) -> ^Theme {
 }
 
 // zero values are the defaults
+Axis :: enum { X, Y }
 LayoutDirection :: enum { Horizontal, Vertical, Stack, Grid } // stack overlaps children, aligned on both axes
 Distribute :: enum { Packed, SpaceBetween, SpaceEvenly } // main axis, packed uses align
 SliderOrientation :: enum { Vertical, Horizontal }
@@ -239,6 +240,7 @@ Layout :: struct {
 	align_y: AlignY,
 	distribute: Distribute,
 	clip: bool, // scissors itself and its children, for drawing and hit testing
+	scroll: bit_set[Axis], // wheel scrolls the content, clips like clip
 	cols: int, // grid, filled row by row
 	col_sizes: []AxisSizing, // grid, missing columns fit their widest child
 }
@@ -318,6 +320,7 @@ Retained :: struct #align(16) {
 	touched: u32,
 	z: u32, // draw order, zero = not hit tested
 	blocks: bool,
+	scroll: bit_set[Axis],
 }
 
 Signal :: struct {
@@ -372,6 +375,7 @@ Component :: struct {
 	spread: f32, // positioning pass scratch, extra gap from distribute
 	clip_rect: RectF32, // after snapping
 	grow_frozen: bool, // grow pass scratch
+	scroll: Vec2f, // positioning pass scratch, this frame's offset
 
 	parent: ^Component,
 	first_child: ^Component,
@@ -427,6 +431,8 @@ UIContext :: struct {
 	// One popup open at a time
 	open_popup_id: Id,
 	popup_blocks_mouse: bool,
+
+	scroll_target: [Axis]Id, // innermost scroll component under the mouse
 
 	key_stack: [UI_MAX_DEPTH]Id,
 	key_depth: int,
@@ -1130,22 +1136,40 @@ _ui_resolve_clips :: proc(ctx: ^UIContext) {
 	it := ui_iterate_pre_order(ctx)
 	for c in ui_next_pre_order(&it) {
 		c.clip_rect = ctx.root.calc_bounds if c.parent == nil || c.floating else c.parent.clip_rect
-		if c.layout.clip do c.clip_rect = rect_intersect(c.clip_rect, c.calc_bounds)
+		if c.layout.clip || c.layout.scroll != {} do c.clip_rect = rect_intersect(c.clip_rect, c.calc_bounds)
 	}
 }
 
 // Last frame's rects against this frame's mouse, topmost wins
 _ui_hit_test :: proc(ctx: ^UIContext) {
 	ctx.hovered_id = 0
+	ctx.scroll_target = {}
 	ctx.popup_blocks_mouse = false
-	top: u32
+	top, block_z: u32
+	scroll_z: [Axis]u32
 	for &r in ctx.retained {
 		if r.z == 0 || !collide_vec2_rect(ctx.mouse.pos, r.rect) || !collide_vec2_rect(ctx.mouse.pos, r.clip) do continue
-		if r.blocks do ctx.popup_blocks_mouse = true
+		if r.scroll != {} {
+			for a in r.scroll {
+				if r.z > scroll_z[a] {
+					scroll_z[a] = r.z
+					ctx.scroll_target[a] = r.key
+				}
+			}
+			continue
+		}
+		if r.blocks {
+			ctx.popup_blocks_mouse = true
+			block_z = max(block_z, r.z)
+		}
 		if r.z > top {
 			top = r.z
 			ctx.hovered_id = 0 if r.blocks else r.key
 		}
+	}
+	// a popup over the scroll component takes the wheel
+	for a in Axis {
+		if scroll_z[a] < block_z do ctx.scroll_target[a] = 0
 	}
 }
 
@@ -1159,11 +1183,12 @@ _ui_update_retained :: proc(ctx: ^UIContext) {
 	active_seen := false
 	it := ui_iterate_draw_order(ctx)
 	for c in ui_next_draw_order(&it) {
-		if !c.interactive && !c.blocks_input do continue
+		if !c.interactive && !c.blocks_input && c.layout.scroll == {} do continue
 		r := _ui_retained_get(ctx, c.id)
 		z += 1
 		r.z = 0 if _comp_theme(ctx, c).disabled else z
 		r.blocks = c.blocks_input
+		r.scroll = c.layout.scroll
 		r.parent = c.parent.id
 		r.rect = c.calc_bounds
 		r.clip = c.clip_rect
@@ -1383,6 +1408,17 @@ _ui_size_grid_children :: proc(ctx: ^UIContext, comp: ^Component, horiz: bool) {
 	}
 }
 
+// Wheel applied and clamped to the content, kept across frames
+_ui_scroll :: proc(ctx: ^UIContext, c: ^Component) {
+	offset, _ := ui_retained(ctx, c.id, Vec2f)
+	for a in c.layout.scroll {
+		i, horiz := int(a), a == .X
+		if ctx.scroll_target[a] == c.id do offset[i] -= ctx.mouse.scroll_delta[i]
+		offset[i] = clamp(offset[i], 0, math.max(ui_content_size(c, horiz) - axis_size(c, horiz)^, 0))
+	}
+	c.scroll = offset^
+}
+
 // Each child aligned within its cell
 _ui_place_grid_children :: proc(ctx: ^UIContext, comp: ^Component) {
 	col_w := _grid_tracks(ctx, comp, true)
@@ -1590,7 +1626,12 @@ ui_position_components :: proc(ctx: ^UIContext) {
 			c.calc_bounds.x = pb.x + pad.left + (content_w - c.calc_bounds.w) * align_factor(int(align))
 			parent.cursor.y += c.calc_bounds.h + parent.layout.gap + parent.spread
 		}
+		if !c.floating {
+			c.calc_bounds.x -= parent.scroll.x
+			c.calc_bounds.y -= parent.scroll.y
+		}
 
+		if c.layout.scroll != {} do _ui_scroll(ctx, c)
 		ui_start_cursor(c)
 		if c.layout.dir == .Grid do _ui_place_grid_children(ctx, c)
 	}
@@ -2270,6 +2311,46 @@ test_grid_grow_column_and_cell_align :: proc(t: ^testing.T) {
 
 	testing.expect(t, approx(a.calc_bounds.x, 60) && approx(a.calc_bounds.w, 140), "grow column takes the rest")
 	testing.expect(t, approx(a.calc_bounds.y, 5) && approx(b.calc_bounds.y, 25), "centered in its row")
+}
+
+@(test)
+test_scroll_clamps_to_content :: proc(t: ^testing.T) {
+	ctx: UIContext
+	frame :: proc(ctx: ^UIContext, delta: f32) -> (list, first: ^Component) {
+		test_init_ctx(ctx)
+		list = test_open_comp(ctx, ui_fixed(50), ui_fixed(100), .Vertical)
+		list.layout.scroll = {.Y}
+		first = test_leaf(ctx, ui_fixed(50), ui_fixed(60))
+		test_leaf(ctx, ui_fixed(50), ui_fixed(60))
+		test_leaf(ctx, ui_fixed(50), ui_fixed(60))
+		test_close_comp(ctx)
+		ctx.scroll_target[.Y] = list.id
+		ctx.mouse.scroll_delta = {0, delta}
+		ui_layout_components(ctx)
+		return
+	}
+	// 180 of content in 100
+	_, first := frame(&ctx, -200)
+	testing.expect_value(t, first.calc_bounds.y, -80)
+	_, first = frame(&ctx, 30)
+	testing.expect_value(t, first.calc_bounds.y, -50)
+	list, _ := frame(&ctx, 0)
+	_ui_resolve_clips(&ctx)
+	testing.expect_value(t, list.clip_rect, list.calc_bounds)
+}
+
+@(test)
+test_wheel_goes_to_innermost_scroll :: proc(t: ^testing.T) {
+	ctx: UIContext
+	_ui_retained_get(&ctx, 1)^ = {key = 1, rect = {0, 0, 100, 100}, clip = {0, 0, 100, 100}, z = 1, scroll = {.X, .Y}}
+	_ui_retained_get(&ctx, 2)^ = {key = 2, rect = {0, 0, 50, 50}, clip = {0, 0, 100, 100}, z = 2, scroll = {.Y}}
+	_ui_retained_get(&ctx, 3)^ = {key = 3, rect = {60, 60, 40, 40}, clip = {0, 0, 100, 100}, z = 3, blocks = true}
+	ctx.mouse.pos = {10, 10}
+	_ui_hit_test(&ctx)
+	testing.expect(t, ctx.scroll_target == {.X = 1, .Y = 2} && ctx.hovered_id == 0, "inner takes its axis")
+	ctx.mouse.pos = {70, 70}
+	_ui_hit_test(&ctx)
+	testing.expect(t, ctx.scroll_target == {}, "a popup on top takes the wheel")
 }
 
 @(test)
