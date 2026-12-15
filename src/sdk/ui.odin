@@ -66,6 +66,7 @@ Theme :: struct {
 	hover_mix: f32,
 	active_mix: f32,
 	select_mix: f32,
+	disabled_alpha: f32,
 
 	pad: f32,
 	gap: f32,
@@ -74,6 +75,7 @@ Theme :: struct {
 	control_h: f32,
 	text_size: [TextRole]f32,
 	text_role: TextRole,
+	disabled: bool, // widgets ignore input and draw at disabled_alpha
 	drag_pixels: f32,
 
 	panel, popup, label, button, knob, slider, toggle, drop_down, menu_item: Painter,
@@ -109,6 +111,7 @@ DEFAULT_THEME :: Theme{
 	hover_mix = 0.08,
 	active_mix = 0.16,
 	select_mix = 0.22,
+	disabled_alpha = 0.4,
 
 	pad = 10,
 	gap = 4,
@@ -532,7 +535,8 @@ ui_signal :: proc(ctx: ^UIContext, c: ^Component) -> Signal {
 	m := &ctx.mouse
 	s := Signal{key = c.id, mods = m.modifiers}
 	s.local = m.pos - Vec2f{c.retained.rect.x, c.retained.rect.y}
-	s.hovered = ctx.hovered_id == c.id
+	disabled := _comp_theme(ctx, c).disabled
+	s.hovered = ctx.hovered_id == c.id && !disabled
 	if s.hovered {
 		s.pressed = .Left in m.pressed
 		s.double_clicked = .Left in m.double_clicked
@@ -544,7 +548,7 @@ ui_signal :: proc(ctx: ^UIContext, c: ^Component) -> Signal {
 	}
 	if ctx.active_id == c.id {
 		s.drag_delta = m.pos - ctx.drag_start
-		s.dragging = .Left in m.down
+		s.dragging = .Left in m.down && !disabled // disabling mid drag releases
 		if !s.dragging {
 			s.released = true
 			s.clicked = s.hovered
@@ -1127,7 +1131,7 @@ _ui_update_retained :: proc(ctx: ^UIContext) {
 		if !c.interactive && !c.blocks_input do continue
 		r := _ui_retained_get(ctx, c.id)
 		z += 1
-		r.z = z
+		r.z = 0 if _comp_theme(ctx, c).disabled else z
 		r.blocks = c.blocks_input
 		r.parent = c.parent.id
 		r.rect = c.calc_bounds
@@ -1557,9 +1561,11 @@ ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 		if c.interactive && c.id == ctx.hovered_id do a.state += {.Hover}
 		if c.interactive && c.id == ctx.active_id do a.state += {.Active}
 		draw_push_offset(d, {bounds.x, bounds.y})
+		if a.theme.disabled do draw_push_alpha(d, a.theme.disabled_alpha)
 		if c.clip do draw_push_scissor(d, {0, 0, bounds.w, bounds.h})
 		c.paint(d, a)
 		if c.clip do draw_pop_scissor(d)
+		if a.theme.disabled do draw_pop_transform(d)
 		draw_pop_transform(d)
 	}
 }
@@ -2307,4 +2313,19 @@ test_signal_click_lands_on_its_frame :: proc(t: ^testing.T) {
 	blocker^ = {key = 99, rect = {0, 0, 50, 50}, z = 2, blocks = true}
 	s = _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}, pressed = {.Left}})
 	testing.expect(t, !s.hovered && ctx.popup_blocks_mouse, "a popup on top blocks it")
+}
+
+@(test)
+test_disabled_ignores_input_and_releases :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	ctx: UIContext
+	_test_signal_frame(&ctx, {pos = {15, 15}})
+	s := _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}, pressed = {.Left}})
+	testing.expect(t, s.dragging, "press")
+	ctx.theme.disabled = true
+	s = _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}})
+	testing.expect(t, s.released && !s.clicked && !s.hovered, "disabling mid drag releases without a click")
+	testing.expect_value(t, ctx.active_id, 0)
+	s = _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}, pressed = {.Left}})
+	testing.expect(t, !s.pressed && !s.dragging, "presses are ignored")
 }
