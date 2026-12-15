@@ -211,7 +211,7 @@ ui_next_widget_theme :: proc(ctx: ^UIContext) -> ^Theme {
 }
 
 // zero values are the defaults
-LayoutDirection :: enum { Horizontal, Vertical, Stack } // stack overlaps children, aligned on both axes
+LayoutDirection :: enum { Horizontal, Vertical, Stack, Grid } // stack overlaps children, aligned on both axes
 Distribute :: enum { Packed, SpaceBetween, SpaceEvenly } // main axis, packed uses align
 SliderOrientation :: enum { Vertical, Horizontal }
 
@@ -239,6 +239,8 @@ Layout :: struct {
 	align_y: AlignY,
 	distribute: Distribute,
 	clip: bool, // scissors itself and its children, for drawing and hit testing
+	cols: int, // grid, filled row by row
+	col_sizes: []AxisSizing, // grid, missing columns fit their widest child
 }
 
 // inside aligns it within the parent's padding, like an overlay
@@ -614,11 +616,20 @@ ui_frame_scoped :: proc(ctx: ^UIContext) -> bool {
 	return true
 }
 
+// Copies col_sizes, since a literal there may not live until layout at frame end
+_ui_set_layout :: proc(ctx: ^UIContext, c: ^Component, layout: Layout) {
+	c.layout = layout
+	if len(layout.col_sizes) > 0 {
+		c.layout.col_sizes = make([]AxisSizing, len(layout.col_sizes), _ui_frame_alloc(ctx))
+		copy(c.layout.col_sizes, layout.col_sizes)
+	}
+}
+
 // invisible
 @(deferred_in = _ui_panel_close)
 ui_panel :: proc(ctx: ^UIContext, layout: Layout, loc := #caller_location) -> bool {
 	comp := ui_open_component(ctx, loc)
-	comp.layout = layout
+	_ui_set_layout(ctx, comp, layout)
 	return true
 }
 _ui_panel_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Source_Code_Location) {
@@ -629,7 +640,7 @@ _ui_panel_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Source_Cod
 @(deferred_in = _ui_box_close)
 ui_box :: proc(ctx: ^UIContext, layout: Layout, loc := #caller_location) -> bool {
 	comp := ui_open_component(ctx, loc)
-	comp.layout = layout
+	_ui_set_layout(ctx, comp, layout)
 	_ui_set_painter(comp, &ui_theme(ctx).panel, paint_panel)
 	return true
 }
@@ -1240,10 +1251,67 @@ _flow_count :: proc(c: ^Component) -> (n: int) {
 	return
 }
 
+_grid_track_count :: proc(c: ^Component, horiz: bool) -> int {
+	cols := max(c.layout.cols, 1)
+	return cols if horiz else (_flow_count(c) + cols - 1) / cols
+}
+
+_grid_col_sizing :: proc(c: ^Component, horiz: bool, t: int) -> AxisSizing {
+	return c.layout.col_sizes[t] if horiz && t < len(c.layout.col_sizes) else {}
+}
+
+// Largest child in column or row t, or the column's fixed size
+_grid_fit_track :: proc(c: ^Component, horiz: bool, t: int) -> (size: f32) {
+	s := _grid_col_sizing(c, horiz, t)
+	if s.type == .Fixed do return s.value
+	if s.type == .Percent do return s.min
+	cols := max(c.layout.cols, 1)
+	i := 0
+	it := ui_iterate_children(c)
+	for child in ui_next_child(&it) {
+		if child.floating do continue
+		if (i % cols if horiz else i / cols) == t do size = math.max(size, axis_size(child, horiz)^)
+		i += 1
+	}
+	return clamp_sizing(size, s)
+}
+
+// Columns or rows at the grid's current size. Grow columns share what fixed and fit ones leave
+_grid_tracks :: proc(ctx: ^UIContext, c: ^Component, horiz: bool) -> []f32 {
+	tracks := make([]f32, _grid_track_count(c, horiz), _ui_frame_alloc(ctx))
+	lo, hi := axis_padding(c, horiz)
+	content := axis_size(c, horiz)^ - lo - hi
+	free := content - c.layout.gap * f32(max(len(tracks) - 1, 0))
+	weights: f32
+	for &size, t in tracks {
+		s := _grid_col_sizing(c, horiz, t)
+		size = _grid_fit_track(c, horiz, t)
+		if s.type == .Percent do size = clamp_sizing(s.value * content, s)
+		if s.type == .Grow {
+			weights += grow_weight(s)
+		} else {
+			free -= size
+		}
+	}
+	if weights == 0 do return tracks
+	for &size, t in tracks {
+		s := _grid_col_sizing(c, horiz, t)
+		if s.type == .Grow do size = math.max(size, clamp_sizing(free * grow_weight(s) / weights, s))
+	}
+	return tracks
+}
+
 @(private="file")
 ui_content_size :: proc(c: ^Component, horiz: bool) -> f32 {
-	along := _along(c, horiz)
 	size: f32
+	lo, hi := axis_padding(c, horiz)
+	if c.layout.dir == .Grid {
+		n := _grid_track_count(c, horiz)
+		for t in 0 ..< n do size += _grid_fit_track(c, horiz, t)
+		if n > 1 do size += c.layout.gap * f32(n - 1)
+		return size + lo + hi
+	}
+	along := _along(c, horiz)
 	count: int
 	it := ui_iterate_children(c)
 	for child in ui_next_child(&it) {
@@ -1257,7 +1325,6 @@ ui_content_size :: proc(c: ^Component, horiz: bool) -> f32 {
 		}
 	}
 	if along && count > 1 do size += c.layout.gap * f32(count - 1)
-	lo, hi := axis_padding(c, horiz)
 	return size + lo + hi
 }
 
@@ -1285,7 +1352,56 @@ ui_size_fit_pass :: proc(ctx: ^UIContext, horiz: bool) {
 ui_size_grow_pass :: proc(ctx: ^UIContext, horiz: bool) {
 	it := ui_iterate_pre_order(ctx)
 	for comp in ui_next_pre_order(&it) {
-		ui_size_children_on_axis(comp, horiz)
+		if comp.layout.dir == .Grid {
+			_ui_size_grid_children(ctx, comp, horiz)
+		} else {
+			ui_size_children_on_axis(comp, horiz)
+		}
+	}
+}
+
+// Growing children fill their cell, floating ones the whole grid
+_ui_size_grid_children :: proc(ctx: ^UIContext, comp: ^Component, horiz: bool) {
+	tracks := _grid_tracks(ctx, comp, horiz)
+	lo, hi := axis_padding(comp, horiz)
+	content := axis_size(comp, horiz)^ - lo - hi
+	cols := max(comp.layout.cols, 1)
+	i := 0
+	it := ui_iterate_children(comp)
+	for c in ui_next_child(&it) {
+		space := content
+		if !c.floating {
+			space = tracks[i % cols if horiz else i / cols]
+			i += 1
+		}
+		s := axis_sizing(c, horiz)
+		if s.type == .Percent {
+			axis_size(c, horiz)^ = clamp_sizing(s.value * space, s)
+		} else if s.type == .Grow {
+			axis_size(c, horiz)^ = math.max(axis_size(c, horiz)^, clamp_sizing(space, s))
+		}
+	}
+}
+
+// Each child aligned within its cell
+_ui_place_grid_children :: proc(ctx: ^UIContext, comp: ^Component) {
+	col_w := _grid_tracks(ctx, comp, true)
+	row_h := _grid_tracks(ctx, comp, false)
+	gap := comp.layout.gap
+	i := 0
+	it := ui_iterate_children(comp)
+	for c in ui_next_child(&it) {
+		if c.floating do continue
+		col, row := i % len(col_w), i / len(col_w)
+		i += 1
+		x := comp.calc_bounds.x + comp.layout.padding.left
+		y := comp.calc_bounds.y + comp.layout.padding.top
+		for w in col_w[:col] do x += w + gap
+		for h in row_h[:row] do y += h + gap
+		align_x := c.align_self_x.? or_else comp.layout.align_x
+		align_y := c.align_self_y.? or_else comp.layout.align_y
+		c.calc_bounds.x = x + (col_w[col] - c.calc_bounds.w) * align_factor(int(align_x))
+		c.calc_bounds.y = y + (row_h[row] - c.calc_bounds.h) * align_factor(int(align_y))
 	}
 }
 
@@ -1371,7 +1487,7 @@ align_factor :: proc(align: int) -> f32 {
 ui_start_cursor :: proc(c: ^Component) {
 	c.cursor = {c.calc_bounds.x + c.layout.padding.left, c.calc_bounds.y + c.layout.padding.top}
 	c.spread = 0
-	if c.layout.dir == .Stack do return
+	if c.layout.dir == .Stack || c.layout.dir == .Grid do return
 	horiz := c.layout.dir == .Horizontal
 	free := axis_size(c, horiz)^ - ui_content_size(c, horiz)
 	if free <= 0 do return
@@ -1456,6 +1572,8 @@ ui_position_components :: proc(ctx: ^UIContext) {
 			root := ctx.root.calc_bounds
 			c.calc_bounds.x = clamp(c.calc_bounds.x, root.x, math.max(root.x, root.x + root.w - c.calc_bounds.w))
 			c.calc_bounds.y = clamp(c.calc_bounds.y, root.y, math.max(root.y, root.y + root.h - c.calc_bounds.h))
+		} else if parent.layout.dir == .Grid {
+			// placed with its siblings by _ui_place_grid_children
 		} else if parent.layout.dir == .Stack {
 			align_x := c.align_self_x.? or_else parent.layout.align_x
 			align_y := c.align_self_y.? or_else parent.layout.align_y
@@ -1474,6 +1592,7 @@ ui_position_components :: proc(ctx: ^UIContext) {
 		}
 
 		ui_start_cursor(c)
+		if c.layout.dir == .Grid do _ui_place_grid_children(ctx, c)
 	}
 }
 
@@ -2112,6 +2231,45 @@ test_clip_limits_children_and_hit_test :: proc(t: ^testing.T) {
 	ctx.mouse.pos = {30, 30}
 	_ui_hit_test(&ctx)
 	testing.expect_value(t, ctx.hovered_id, 5)
+}
+
+@(test)
+test_grid_tracks_fit_largest_child :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	ctx: UIContext
+	test_init_ctx(&ctx)
+	grid := test_open_comp(&ctx, ui_fit(), ui_fit(), .Grid, child_gaps = 10)
+	grid.layout.cols = 2
+	test_leaf(&ctx, ui_fixed(30), ui_fixed(10))
+	test_leaf(&ctx, ui_fixed(50), ui_fixed(20))
+	test_leaf(&ctx, ui_fixed(40), ui_fixed(15))
+	d := test_leaf(&ctx, ui_fixed(20), ui_fixed(30))
+	test_close_comp(&ctx)
+
+	ui_layout_components(&ctx)
+
+	// columns 40 and 50, rows 20 and 30
+	testing.expect(t, approx(grid.calc_bounds.w, 100) && approx(grid.calc_bounds.h, 60), "fits its tracks")
+	testing.expect(t, approx(d.calc_bounds.x, 50) && approx(d.calc_bounds.y, 30), "last cell")
+}
+
+@(test)
+test_grid_grow_column_and_cell_align :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	ctx: UIContext
+	test_init_ctx(&ctx)
+	grid := test_open_comp(&ctx, ui_fixed(200), ui_fit(), .Grid)
+	_ui_set_layout(&ctx, grid, {dir = .Grid, w = ui_fixed(200), cols = 2, col_sizes = {ui_fit(), ui_grow()}, align_y = .Center})
+	test_leaf(&ctx, ui_fixed(40), ui_fixed(20))
+	a := test_leaf(&ctx, ui_grow(), ui_fixed(10))
+	test_leaf(&ctx, ui_fixed(60), ui_fixed(20))
+	b := test_leaf(&ctx, ui_grow(), ui_fixed(10))
+	test_close_comp(&ctx)
+
+	ui_layout_components(&ctx)
+
+	testing.expect(t, approx(a.calc_bounds.x, 60) && approx(a.calc_bounds.w, 140), "grow column takes the rest")
+	testing.expect(t, approx(a.calc_bounds.y, 5) && approx(b.calc_bounds.y, 25), "centered in its row")
 }
 
 @(test)
