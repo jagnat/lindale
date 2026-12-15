@@ -87,6 +87,12 @@ collide_vec2_rect :: proc(v: Vec2f, r: RectF32) -> bool {
 		v.y >= r.y && v.y <= r.y + r.h
 }
 
+rect_intersect :: proc(a, b: RectF32) -> RectF32 {
+	x0, y0 := max(a.x, b.x), max(a.y, b.y)
+	x1, y1 := min(a.x + a.w, b.x + b.w), min(a.y + a.h, b.y + b.h)
+	return {x0, y0, max(x1 - x0, 0), max(y1 - y0, 0)}
+}
+
 // Exponential approach toward target, frame rate independent
 _approach :: proc(v: ^f32, target, rate, dt: f32) {
 	v^ += (target - v^) * (1 - math.exp(-rate * dt))

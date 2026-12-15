@@ -211,15 +211,16 @@ ui_next_widget_theme :: proc(ctx: ^UIContext) -> ^Theme {
 }
 
 // zero values are the defaults
-LayoutDirection :: enum { Horizontal, Vertical }
+LayoutDirection :: enum { Horizontal, Vertical, Stack } // stack overlaps children, aligned on both axes
+Distribute :: enum { Packed, SpaceBetween, SpaceEvenly } // main axis, packed uses align
 SliderOrientation :: enum { Vertical, Horizontal }
 
 // grow is content size plus a weighted share of leftover space
-SizingType :: enum { Fit, Fixed, Grow, Percent }
+SizingType :: enum { Fit, Fixed, Grow, Percent, Aspect }
 
 AxisSizing :: struct {
 	type: SizingType,
-	value: f32, // fixed: pixels, percent: 0..1
+	value: f32, // fixed: pixels, percent: 0..1, aspect: width / height
 	min, max: f32, // 0 is unbounded
 	weight: f32, // grow share relative to sibling grow children, 0 means 1
 }
@@ -236,6 +237,8 @@ Layout :: struct {
 	gap: f32,
 	align_x: AlignX,
 	align_y: AlignY,
+	distribute: Distribute,
+	clip: bool, // scissors itself and its children, for drawing and hit testing
 }
 
 // inside aligns it within the parent's padding, like an overlay
@@ -278,6 +281,11 @@ ui_grow :: proc(weight: f32 = 1, min: f32 = 0, max: f32 = 0) -> AxisSizing {
 	return {type = .Grow, weight = weight, min = min, max = max}
 }
 
+// height only, from the solved width
+ui_aspect :: proc(ratio: f32, min: f32 = 0, max: f32 = 0) -> AxisSizing {
+	return {type = .Aspect, value = ratio, min = min, max = max}
+}
+
 ui_percent :: proc(fraction: f32, min: f32 = 0, max: f32 = 0) -> AxisSizing {
 	return {type = .Percent, value = fraction, min = min, max = max}
 }
@@ -303,6 +311,7 @@ Retained :: struct #align(16) {
 	key: Id, // zero = empty slot
 	parent: Id,
 	rect: RectF32, // last frame
+	clip: RectF32,
 	hover_t, active_t: f32,
 	touched: u32,
 	z: u32, // draw order, zero = not hit tested
@@ -354,11 +363,12 @@ Component :: struct {
 	in_floating: bool, // cached during layout for O(1) draw-order checks
 	float: FloatPlacement,
 	blocks_input: bool, // swallows hover for anything underneath
-	clip: bool, // scissors its painter to its bounds
 
 	// sized at frame end, widths before heights
 	calc_bounds: RectF32,
 	cursor: Vec2f, // positioning pass scratch
+	spread: f32, // positioning pass scratch, extra gap from distribute
+	clip_rect: RectF32, // after snapping
 	grow_frozen: bool, // grow pass scratch
 
 	parent: ^Component,
@@ -655,7 +665,7 @@ ui_canvas :: proc(ctx: ^UIContext, paint: PaintProc, user: rawptr, loc := #calle
 	sig := ui_signal(ctx, comp)
 	comp.paint = paint
 	comp.paint_args.user = user
-	comp.clip = true
+	comp.layout.clip = true
 	comp.layout.w = ui_grow()
 	comp.layout.h = ui_grow()
 	ui_close_component(ctx)
@@ -1085,6 +1095,7 @@ ui_frame_end :: proc(ctx: ^UIContext) {
 	assert(ctx.override_count == 0, "component left open at frame end")
 	ui_layout_components(ctx)
 	ui_snap_components_to_pixels(ctx)
+	_ui_resolve_clips(ctx)
 	_ui_update_retained(ctx)
 	ui_generate_draw_calls(ctx)
 	_ui_sweep_retained(ctx)
@@ -1103,13 +1114,22 @@ ui_snap_components_to_pixels :: proc(ctx: ^UIContext) {
 	}
 }
 
+// Floating components escape their ancestors' clip
+_ui_resolve_clips :: proc(ctx: ^UIContext) {
+	it := ui_iterate_pre_order(ctx)
+	for c in ui_next_pre_order(&it) {
+		c.clip_rect = ctx.root.calc_bounds if c.parent == nil || c.floating else c.parent.clip_rect
+		if c.layout.clip do c.clip_rect = rect_intersect(c.clip_rect, c.calc_bounds)
+	}
+}
+
 // Last frame's rects against this frame's mouse, topmost wins
 _ui_hit_test :: proc(ctx: ^UIContext) {
 	ctx.hovered_id = 0
 	ctx.popup_blocks_mouse = false
 	top: u32
 	for &r in ctx.retained {
-		if r.z == 0 || !collide_vec2_rect(ctx.mouse.pos, r.rect) do continue
+		if r.z == 0 || !collide_vec2_rect(ctx.mouse.pos, r.rect) || !collide_vec2_rect(ctx.mouse.pos, r.clip) do continue
 		if r.blocks do ctx.popup_blocks_mouse = true
 		if r.z > top {
 			top = r.z
@@ -1135,6 +1155,7 @@ _ui_update_retained :: proc(ctx: ^UIContext) {
 		r.blocks = c.blocks_input
 		r.parent = c.parent.id
 		r.rect = c.calc_bounds
+		r.clip = c.clip_rect
 		_approach(&r.hover_t, f32(1) if c.id == ctx.hovered_id else 0, 14, ctx.plugin.frame_dt)
 		_approach(&r.active_t, f32(1) if c.id == ctx.active_id else 0, 14, ctx.plugin.frame_dt)
 		c.retained = r
@@ -1207,9 +1228,21 @@ grow_weight :: proc(s: AxisSizing) -> f32 {
 	return s.weight if s.weight > 0 else 1
 }
 
+_along :: proc(c: ^Component, horiz: bool) -> bool {
+	return c.layout.dir != .Stack && (c.layout.dir == .Horizontal) == horiz
+}
+
+_flow_count :: proc(c: ^Component) -> (n: int) {
+	it := ui_iterate_children(c)
+	for child in ui_next_child(&it) {
+		if !child.floating do n += 1
+	}
+	return
+}
+
 @(private="file")
 ui_content_size :: proc(c: ^Component, horiz: bool) -> f32 {
-	along := (c.layout.dir == .Horizontal) == horiz
+	along := _along(c, horiz)
 	size: f32
 	count: int
 	it := ui_iterate_children(c)
@@ -1240,6 +1273,9 @@ ui_size_fit_pass :: proc(ctx: ^UIContext, horiz: bool) {
 		case .Fixed: size = s.value
 		case .Fit, .Grow: size = clamp_sizing(ui_content_size(c, horiz), s)
 		case .Percent: size = s.min
+		case .Aspect:
+			assert(!horiz, "aspect sizing is height only")
+			size = clamp_sizing(c.calc_bounds.w / s.value, s)
 		}
 		axis_size(c, horiz)^ = size
 	}
@@ -1255,7 +1291,7 @@ ui_size_grow_pass :: proc(ctx: ^UIContext, horiz: bool) {
 
 @(private="file")
 ui_size_children_on_axis :: proc(comp: ^Component, horiz: bool) {
-	along := (comp.layout.dir == .Horizontal) == horiz
+	along := _along(comp, horiz)
 	lo, hi := axis_padding(comp, horiz)
 	content := axis_size(comp, horiz)^ - lo - hi
 
@@ -1334,13 +1370,25 @@ align_factor :: proc(align: int) -> f32 {
 @(private="file")
 ui_start_cursor :: proc(c: ^Component) {
 	c.cursor = {c.calc_bounds.x + c.layout.padding.left, c.calc_bounds.y + c.layout.padding.top}
+	c.spread = 0
+	if c.layout.dir == .Stack do return
 	horiz := c.layout.dir == .Horizontal
 	free := axis_size(c, horiz)^ - ui_content_size(c, horiz)
 	if free <= 0 do return
+	offset: f32
+	switch c.layout.distribute {
+	case .Packed:
+		offset = free * align_factor(int(c.layout.align_x) if horiz else int(c.layout.align_y))
+	case .SpaceBetween:
+		if n := _flow_count(c); n > 1 do c.spread = free / f32(n - 1)
+	case .SpaceEvenly:
+		c.spread = free / f32(_flow_count(c) + 1)
+		offset = c.spread
+	}
 	if horiz {
-		c.cursor.x += free * align_factor(int(c.layout.align_x))
+		c.cursor.x += offset
 	} else {
-		c.cursor.y += free * align_factor(int(c.layout.align_y))
+		c.cursor.y += offset
 	}
 }
 
@@ -1408,16 +1456,21 @@ ui_position_components :: proc(ctx: ^UIContext) {
 			root := ctx.root.calc_bounds
 			c.calc_bounds.x = clamp(c.calc_bounds.x, root.x, math.max(root.x, root.x + root.w - c.calc_bounds.w))
 			c.calc_bounds.y = clamp(c.calc_bounds.y, root.y, math.max(root.y, root.y + root.h - c.calc_bounds.h))
+		} else if parent.layout.dir == .Stack {
+			align_x := c.align_self_x.? or_else parent.layout.align_x
+			align_y := c.align_self_y.? or_else parent.layout.align_y
+			c.calc_bounds.x = pb.x + pad.left + (content_w - c.calc_bounds.w) * align_factor(int(align_x))
+			c.calc_bounds.y = pb.y + pad.top + (content_h - c.calc_bounds.h) * align_factor(int(align_y))
 		} else if parent.layout.dir == .Horizontal {
 			align := c.align_self_y.? or_else parent.layout.align_y
 			c.calc_bounds.x = parent.cursor.x
 			c.calc_bounds.y = pb.y + pad.top + (content_h - c.calc_bounds.h) * align_factor(int(align))
-			parent.cursor.x += c.calc_bounds.w + parent.layout.gap
+			parent.cursor.x += c.calc_bounds.w + parent.layout.gap + parent.spread
 		} else {
 			align := c.align_self_x.? or_else parent.layout.align_x
 			c.calc_bounds.y = parent.cursor.y
 			c.calc_bounds.x = pb.x + pad.left + (content_w - c.calc_bounds.w) * align_factor(int(align))
-			parent.cursor.y += c.calc_bounds.h + parent.layout.gap
+			parent.cursor.y += c.calc_bounds.h + parent.layout.gap + parent.spread
 		}
 
 		ui_start_cursor(c)
@@ -1546,9 +1599,17 @@ paint_menu_item :: proc(d: ^DrawContext, p: ^PaintArgs) {
 
 ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 	d := ctx.plugin.draw
+	clip := ctx.root.calc_bounds
+	draw_push_scissor(d, clip)
 	it := ui_iterate_draw_order(ctx)
 	for c in ui_next_draw_order(&it) {
-		if c.paint == nil do continue
+		// an empty scissor means none to the renderers
+		if c.paint == nil || c.clip_rect.w <= 0 || c.clip_rect.h <= 0 do continue
+		if c.clip_rect != clip {
+			clip = c.clip_rect
+			draw_pop_scissor(d)
+			draw_push_scissor(d, clip)
+		}
 		bounds := c.calc_bounds
 		a := &c.paint_args
 		a.size = {bounds.w, bounds.h}
@@ -1562,12 +1623,11 @@ ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 		if c.interactive && c.id == ctx.active_id do a.state += {.Active}
 		draw_push_offset(d, {bounds.x, bounds.y})
 		if a.theme.disabled do draw_push_alpha(d, a.theme.disabled_alpha)
-		if c.clip do draw_push_scissor(d, {0, 0, bounds.w, bounds.h})
 		c.paint(d, a)
-		if c.clip do draw_pop_scissor(d)
 		if a.theme.disabled do draw_pop_transform(d)
 		draw_pop_transform(d)
 	}
+	draw_pop_scissor(d)
 }
 
 ui_component_lastchild :: proc(node: ^Component) -> ^Component {
@@ -1971,6 +2031,90 @@ test_parent_aligns_children_on_both_axes :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_distribute_spreads_free_space :: proc(t: ^testing.T) {
+	ctx: UIContext
+	test_init_ctx(&ctx)
+	between := test_open_comp(&ctx, ui_fixed(200), ui_fixed(20), child_gaps = 10)
+	between.layout.distribute = .SpaceBetween
+	a := test_leaf(&ctx, ui_fixed(20), ui_fixed(20))
+	test_leaf(&ctx, ui_fixed(20), ui_fixed(20))
+	c := test_leaf(&ctx, ui_fixed(20), ui_fixed(20))
+	test_close_comp(&ctx)
+	evenly := test_open_comp(&ctx, ui_fixed(200), ui_fixed(20))
+	evenly.layout.distribute = .SpaceEvenly
+	d := test_leaf(&ctx, ui_fixed(40), ui_fixed(20))
+	e := test_leaf(&ctx, ui_fixed(40), ui_fixed(20))
+	test_close_comp(&ctx)
+
+	ui_layout_components(&ctx)
+
+	testing.expect(t, approx(a.calc_bounds.x, 0) && approx(c.calc_bounds.x, 180), "between: ends touch the edges")
+	// 120 free over 3 slots
+	x := evenly.calc_bounds.x
+	testing.expect(t, approx(d.calc_bounds.x - x, 40) && approx(e.calc_bounds.x - x, 120), "evenly: equal space around")
+}
+
+@(test)
+test_stack_overlaps_and_aligns :: proc(t: ^testing.T) {
+	ctx: UIContext
+	test_init_ctx(&ctx)
+	stack := test_open_comp(&ctx, ui_fit(), ui_fit(), .Stack)
+	stack.layout.align_x = .Center
+	stack.layout.align_y = .Bottom
+	big := test_leaf(&ctx, ui_fixed(100), ui_fixed(60))
+	small := test_leaf(&ctx, ui_fixed(20), ui_fixed(10))
+	fill := test_leaf(&ctx, ui_grow(), ui_grow())
+	test_close_comp(&ctx)
+
+	ui_layout_components(&ctx)
+
+	testing.expect(t, approx(stack.calc_bounds.w, 100) && approx(stack.calc_bounds.h, 60), "fits the largest child")
+	testing.expect(t, approx(big.calc_bounds.x, 0) && approx(big.calc_bounds.y, 0), "big at origin")
+	testing.expect(t, approx(small.calc_bounds.x, 40) && approx(small.calc_bounds.y, 50), "small aligned")
+	testing.expect(t, approx(fill.calc_bounds.w, 100) && approx(fill.calc_bounds.h, 60), "grow fills both axes")
+}
+
+@(test)
+test_aspect_height_follows_width :: proc(t: ^testing.T) {
+	ctx: UIContext
+	test_init_ctx(&ctx)
+	row := test_open_comp(&ctx, ui_fixed(300), ui_fit())
+	a := test_leaf(&ctx, ui_grow(), ui_aspect(2))
+	test_close_comp(&ctx)
+
+	ui_layout_components(&ctx)
+
+	testing.expect(t, approx(a.calc_bounds.h, 150), "300 wide at 2:1")
+	testing.expect(t, approx(row.calc_bounds.h, 150), "parent fits it")
+}
+
+@(test)
+test_clip_limits_children_and_hit_test :: proc(t: ^testing.T) {
+	ctx: UIContext
+	test_init_ctx(&ctx)
+	clipper := test_open_comp(&ctx, ui_fixed(50), ui_fixed(50))
+	clipper.layout.clip = true
+	inner := test_leaf(&ctx, ui_fixed(80), ui_fixed(80))
+	ui_next_float(&ctx, {})
+	popup := test_leaf(&ctx, ui_fixed(80), ui_fixed(80))
+	test_close_comp(&ctx)
+
+	ui_layout_components(&ctx)
+	_ui_resolve_clips(&ctx)
+
+	testing.expect_value(t, inner.clip_rect, RectF32{0, 0, 50, 50})
+	testing.expect_value(t, popup.clip_rect, ctx.root.calc_bounds)
+
+	_ui_retained_get(&ctx, 5)^ = {key = 5, rect = inner.calc_bounds, clip = inner.clip_rect, z = 1}
+	ctx.mouse.pos = {70, 70}
+	_ui_hit_test(&ctx)
+	testing.expect_value(t, ctx.hovered_id, 0)
+	ctx.mouse.pos = {30, 30}
+	_ui_hit_test(&ctx)
+	testing.expect_value(t, ctx.hovered_id, 5)
+}
+
+@(test)
 test_main_axis_center_in_column :: proc(t: ^testing.T) {
 	ctx: UIContext
 	test_init_ctx(&ctx)
@@ -2293,6 +2437,7 @@ _test_signal_frame :: proc(ctx: ^UIContext, mouse: MouseState) -> Signal {
 	s := ui_signal(ctx, c)
 	ui_close_component(ctx)
 	c.retained.rect = {10, 10, 20, 20}
+	c.retained.clip = ctx.root.calc_bounds
 	c.retained.z = 1
 	return s
 }
@@ -2310,7 +2455,7 @@ test_signal_click_lands_on_its_frame :: proc(t: ^testing.T) {
 	testing.expect_value(t, ctx.active_id, 0)
 
 	blocker := _ui_retained_get(&ctx, 99)
-	blocker^ = {key = 99, rect = {0, 0, 50, 50}, z = 2, blocks = true}
+	blocker^ = {key = 99, rect = {0, 0, 50, 50}, clip = {0, 0, 50, 50}, z = 2, blocks = true}
 	s = _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}, pressed = {.Left}})
 	testing.expect(t, !s.hovered && ctx.popup_blocks_mouse, "a popup on top blocks it")
 }
