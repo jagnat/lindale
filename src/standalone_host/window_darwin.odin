@@ -73,6 +73,6 @@ window_set_size :: proc(w: ^PlatformWindow, width, height: i32) {
 	w.window->setContentSize({F.Float(width), F.Float(height)})
 }
 
-window_run_event_loop :: proc() {
+window_run_event_loop :: proc(host: ^StandaloneHost) {
 	F.Application.sharedApplication()->run()
 }

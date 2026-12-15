@@ -303,6 +303,13 @@ renderer_set_keyboard_focus :: proc(r: bridge.Renderer, focus: bool) {
 	xlib.Flush(renderer.display)
 }
 
+// Readable on input, hosts draw a frame then
+renderer_connection_fd :: proc(r: bridge.Renderer) -> i32 {
+	renderer := cast(^GLRenderer)r
+	if renderer == nil || renderer.display == nil do return -1
+	return xlib.ConnectionNumber(renderer.display)
+}
+
 // Stored but not called yet, input is drained in renderer_poll
 renderer_set_repaint_callback :: proc(r: bridge.Renderer, callback: proc "c" (rawptr), data: rawptr) {
 	renderer := cast(^GLRenderer)r

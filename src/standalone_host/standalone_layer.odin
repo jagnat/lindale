@@ -77,7 +77,7 @@ run :: proc() {
 		thread.start(host.audio_thread)
 	}
 
-	window_run_event_loop()
+	window_run_event_loop(&host)
 
 	log.info("Standalone host shutting down")
 	if host.audio_thread != nil {

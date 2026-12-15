@@ -70,17 +70,21 @@ _set_fixed_size :: proc(display: ^xlib.Display, window: xlib.Window, width, heig
 	xlib.Free(hints)
 }
 
-window_run_event_loop :: proc() {
+window_run_event_loop :: proc(host: ^StandaloneHost) {
 	display := main_window.display
 	if display == nil do return
 
-	fds := [1]posix.pollfd{{fd = posix.FD(xlib.ConnectionNumber(display)), events = {.IN}}}
+	fds := [2]posix.pollfd{
+		{fd = posix.FD(xlib.ConnectionNumber(display)), events = {.IN}},
+		{fd = posix.FD(plat.renderer_connection_fd(host.ctrl_rt.renderer)), events = {.IN}},
+	}
 	for {
 		for xlib.Pending(display) > 0 {
 			event: xlib.XEvent
 			xlib.NextEvent(display, &event)
 			if event.type == .ClientMessage && xlib.Atom(event.xclient.data.l[0]) == wm_delete_window do return
 		}
-		posix.poll(&fds[0], 1, plat.timer_poll())
+		posix.poll(&fds[0], len(fds), plat.timer_poll())
+		if .IN in fds[1].revents do sa_repaint_callback(host)
 	}
 }

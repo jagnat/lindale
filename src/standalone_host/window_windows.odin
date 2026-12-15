@@ -64,7 +64,7 @@ window_set_size :: proc(w: ^PlatformWindow, width, height: i32) {
 	win.SetWindowPos(w.hwnd, nil, 0, 0, rect.right - rect.left, rect.bottom - rect.top, win.SWP_NOMOVE | win.SWP_NOZORDER)
 }
 
-window_run_event_loop :: proc() {
+window_run_event_loop :: proc(host: ^StandaloneHost) {
 	msg: win.MSG
 	for win.GetMessageW(&msg, nil, 0, 0) > 0 {
 		win.TranslateMessage(&msg)

@@ -328,7 +328,6 @@ Signal :: struct {
 	key: Id,
 	hovered, pressed, released, clicked, double_clicked, right_clicked: bool,
 	dragging: bool,
-	cancelled: bool, // Escape during a drag, released is set too
 	drag_delta: Vec2f, // since press
 	local: Vec2f, // mouse relative to last frame's top left
 	mods: b.KeyModifierSet,
@@ -573,13 +572,9 @@ ui_signal :: proc(ctx: ^UIContext, c: ^Component) -> Signal {
 	if ctx.active_id == c.id {
 		s.drag_delta = m.pos - ctx.drag_start
 		s.dragging = .Left in m.down && !disabled // disabling mid drag releases
-		if .Escape in ctx.keys.pressed && ctx.edit_key == 0 {
-			s.cancelled = true
-			s.dragging = false
-		}
 		if !s.dragging {
 			s.released = true
-			s.clicked = s.hovered && !s.cancelled
+			s.clicked = s.hovered
 			ctx.active_id = 0
 		}
 	}
@@ -1080,7 +1075,6 @@ _ui_value_drag :: proc(ctx: ^UIContext, sig: Signal, binding: ValueBinding) -> b
 		binding_begin_edit(ctx, binding)
 		ctx.drag_anchor_norm = binding_get_norm(ctx, binding)
 	}
-	if sig.cancelled do binding_set_norm(ctx, binding, ctx.drag_anchor_norm)
 	if sig.released do binding_end_edit(ctx, binding)
 	return sig.dragging
 }
@@ -1443,7 +1437,11 @@ ui_size_fit_pass :: proc(ctx: ^UIContext, horiz: bool) {
 		size: f32
 		switch s.type {
 		case .Fixed: size = s.value
-		case .Fit, .Grow: size = clamp_sizing(ui_content_size(c, horiz), s)
+		case .Fit: size = clamp_sizing(ui_content_size(c, horiz), s)
+		case .Grow:
+			// a scrolled axis grows to the space, not the content
+			scrolled := (Axis.X if horiz else .Y) in c.layout.scroll
+			size = clamp_sizing(0 if scrolled else ui_content_size(c, horiz), s)
 		case .Percent: size = s.min
 		case .Aspect:
 			assert(!horiz, "aspect sizing is height only")
@@ -2394,6 +2392,20 @@ test_grid_grow_column_and_cell_align :: proc(t: ^testing.T) {
 }
 
 @(test)
+test_grow_scroll_takes_the_space_not_the_content :: proc(t: ^testing.T) {
+	ctx: UIContext
+	test_init_ctx(&ctx)
+	test_open_comp(&ctx, ui_fixed(100), ui_fixed(100), .Horizontal)
+	col := test_open_comp(&ctx, ui_fixed(50), ui_grow(), .Vertical)
+	col.layout.scroll = {.Y}
+	test_leaf(&ctx, ui_fixed(50), ui_fixed(300))
+	test_close_comp(&ctx)
+	test_close_comp(&ctx)
+	ui_layout_components(&ctx)
+	testing.expect_value(t, col.calc_bounds.h, 100)
+}
+
+@(test)
 test_scroll_clamps_to_content :: proc(t: ^testing.T) {
 	ctx: UIContext
 	frame :: proc(ctx: ^UIContext, delta: f32) -> (list, first: ^Component) {
@@ -2777,20 +2789,6 @@ test_signal_click_lands_on_its_frame :: proc(t: ^testing.T) {
 	blocker^ = {key = 99, rect = {0, 0, 50, 50}, clip = {0, 0, 50, 50}, z = 2, blocks = true}
 	s = _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}, pressed = {.Left}})
 	testing.expect(t, !s.hovered && ctx.popup_blocks_mouse, "a popup on top blocks it")
-}
-
-@(test)
-test_escape_cancels_drag :: proc(t: ^testing.T) {
-	defer free_all(context.temp_allocator)
-	ctx: UIContext
-	_test_signal_frame(&ctx, {pos = {15, 15}})
-	_test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}, pressed = {.Left}})
-	ctx.keys.pressed = {.Escape}
-	s := _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}})
-	testing.expect(t, s.cancelled && s.released && !s.clicked, "escape releases without a click")
-	ctx.keys = {}
-	s = _test_signal_frame(&ctx, {pos = {15, 15}, released = {.Left}})
-	testing.expect(t, !s.released && !s.clicked, "the later release does nothing")
 }
 
 @(test)

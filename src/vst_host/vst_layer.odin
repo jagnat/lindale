@@ -1429,6 +1429,8 @@ LindaleView :: struct {
 	run_loop: ^vst3.Linux_IRunLoop,
 	timer_handler: vst3.Linux_ITimerHandler,
 	timer_handler_vtable: vst3.Linux_ITimerHandlerVtbl,
+	event_handler: vst3.Linux_IEventHandler,
+	event_handler_vtable: vst3.Linux_IEventHandlerVtbl,
 }
 
 timer_proc :: proc (timer: ^plat.Timer) {
@@ -1476,6 +1478,13 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 		onTimer = th_onTimer,
 	}
 	view.timer_handler.lpVtbl = &view.timer_handler_vtable
+	view.event_handler_vtable = {
+		queryInterface = eh_queryInterface,
+		addRef = th_addRef,
+		release = th_release,
+		onFDIsSet = eh_onFDIsSet,
+	}
+	view.event_handler.lpVtbl = &view.event_handler_vtable
 	view.ctx = context
 	view.plugin = plug
 	if view.timer == nil {
@@ -1568,8 +1577,10 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 		when ODIN_OS == .Linux {
 			if view.run_loop == nil {
 				log.error("lv_attached: host provided no IRunLoop, view will not update")
-			} else if view.run_loop->registerTimer(&view.timer_handler, hs.MS_PER_FRAME) != vst3.kResultOk {
-				log.error("lv_attached: registerTimer failed")
+			} else {
+				if view.run_loop->registerTimer(&view.timer_handler, hs.MS_PER_FRAME) != vst3.kResultOk do log.error("lv_attached: registerTimer failed")
+				fd := plat.renderer_connection_fd(controller.rt.renderer)
+				if view.run_loop->registerEventHandler(&view.event_handler, fd) != vst3.kResultOk do log.error("lv_attached: registerEventHandler failed")
 			}
 		}
 
@@ -1582,7 +1593,10 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 		log.info("lv_removed")
 
 		when ODIN_OS == .Linux {
-			if view.run_loop != nil do view.run_loop->unregisterTimer(&view.timer_handler)
+			if view.run_loop != nil {
+				view.run_loop->unregisterTimer(&view.timer_handler)
+				view.run_loop->unregisterEventHandler(&view.event_handler)
+			}
 		}
 
 		if view.timer != nil && plat.timer_running(view.timer) {
@@ -1683,6 +1697,18 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 	}
 	th_release :: proc "system" (this: rawptr) -> u32 {
 		return 1
+	}
+	eh_queryInterface :: proc "system" (this: rawptr, iid: ^vst3.TUID, obj: ^rawptr) -> vst3.TResult {
+		if iid^ == vst3.iid_FUnknown || iid^ == vst3.iid_Linux_IEventHandler {
+			obj^ = this
+			return vst3.kResultOk
+		}
+		obj^ = nil
+		return vst3.kNoInterface
+	}
+	eh_onFDIsSet :: proc "system" (this: rawptr, fd: c.int) {
+		view := container_of(cast(^vst3.Linux_IEventHandler)this, LindaleView, "event_handler")
+		repaint_callback(view)
 	}
 	th_onTimer :: proc "system" (this: rawptr) {
 		view := container_of(cast(^vst3.Linux_ITimerHandler)this, LindaleView, "timer_handler")
