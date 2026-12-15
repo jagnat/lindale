@@ -344,7 +344,18 @@ Signal :: struct {
 	dragging: bool,
 	drag_delta: Vec2f, // since press
 	local: Vec2f, // mouse relative to last frame's top left
+	size: Vec2f, // last frame
 	mods: b.KeyModifierSet,
+}
+
+PointSignal :: struct {
+	hovered, active, changed: bool,
+}
+
+_HitRegion :: struct {
+	next: ^_HitRegion,
+	key: Id,
+	rect: RectF32, // parent local
 }
 
 FloatBinding :: struct {
@@ -398,6 +409,7 @@ Component :: struct {
 	next_sibling: ^Component,
 	theme: ^Theme, // nil = use ctx.theme
 	retained: ^Retained, // interactive components only, valid until the sweep at frame end
+	regions, regions_tail: ^_HitRegion,
 	paint: PaintProc, // nil = nothing drawn
 	paint_args: PaintArgs,
 }
@@ -436,7 +448,9 @@ UIContext :: struct {
 	active_id: Id,
 	drag_start: Vec2f,
 	drag_anchor_norm: f32,
+	drag_anchor_pos: Vec2f,
 	last_signal: Signal,
+	last_comp: ^Component, // of last_signal, hit regions attach to it
 	mouse: MouseState,
 	theme: Theme,
 	active_theme: ^Theme, // nil = theme
@@ -569,21 +583,28 @@ ui_animate :: proc(ctx: ^UIContext, key: Id, target: f32, rate: f32 = 14) -> f32
 ui_signal :: proc(ctx: ^UIContext, c: ^Component) -> Signal {
 	c.interactive = true
 	c.retained = _ui_retained_get(ctx, c.id)
+	s := _ui_signal_rect(ctx, c.id, c.retained.rect, _comp_theme(ctx, c).disabled)
+	ctx.last_signal = s
+	ctx.last_comp = c
+	return s
+}
+
+_ui_signal_rect :: proc(ctx: ^UIContext, key: Id, rect: RectF32, disabled: bool) -> Signal {
 	m := &ctx.mouse
-	s := Signal{key = c.id, mods = m.modifiers}
-	s.local = m.pos - Vec2f{c.retained.rect.x, c.retained.rect.y}
-	disabled := _comp_theme(ctx, c).disabled
-	s.hovered = ctx.hovered_id == c.id && !disabled
+	s := Signal{key = key, mods = m.modifiers}
+	s.local = m.pos - Vec2f{rect.x, rect.y}
+	s.size = {rect.w, rect.h}
+	s.hovered = ctx.hovered_id == key && !disabled
 	if s.hovered {
 		s.pressed = .Left in m.pressed
 		s.double_clicked = .Left in m.double_clicked
 		s.right_clicked = .Right in m.pressed
 	}
 	if s.pressed {
-		ctx.active_id = c.id
+		ctx.active_id = key
 		ctx.drag_start = m.pos
 	}
-	if ctx.active_id == c.id {
+	if ctx.active_id == key {
 		s.drag_delta = m.pos - ctx.drag_start
 		s.dragging = .Left in m.down && !disabled // disabling mid drag releases
 		if !s.dragging {
@@ -592,8 +613,42 @@ ui_signal :: proc(ctx: ^UIContext, c: ^Component) -> Signal {
 			ctx.active_id = 0
 		}
 	}
-	ctx.last_signal = s
 	return s
+}
+
+// rect is local to the ui_last component, hit tested above it
+ui_hit_region :: proc(ctx: ^UIContext, key: Id, rect: RectF32) -> Signal {
+	c := ctx.last_comp
+	assert(c != nil, "hit region needs a widget or ui_signal before it")
+	k := _key_mix(c.id, key)
+	k = k if k != 0 else 1
+	h := new(_HitRegion, _ui_frame_alloc(ctx))
+	h^ = {key = k, rect = rect}
+	if c.regions_tail != nil {
+		c.regions_tail.next = h
+	} else {
+		c.regions = h
+	}
+	c.regions_tail = h
+	return _ui_signal_rect(ctx, k, _ui_retained_get(ctx, k).rect, _comp_theme(ctx, c).disabled)
+}
+
+// pos is 0..1 across the ui_last component and stays inside it
+ui_drag_point :: proc(ctx: ^UIContext, pos: ^Vec2f, index: int, radius: f32 = 8) -> PointSignal {
+	c := ctx.last_comp
+	assert(c != nil, "drag point needs a widget or ui_signal before it")
+	size := Vec2f{c.retained.rect.w, c.retained.rect.h}
+	center := pos^ * size
+	sig := ui_hit_region(ctx, Id(index), {center.x - radius, center.y - radius, radius * 2, radius * 2})
+	if sig.pressed do ctx.drag_anchor_pos = pos^
+	ps := PointSignal{hovered = sig.hovered, active = sig.dragging}
+	if sig.dragging && size.x > 0 && size.y > 0 {
+		p := ctx.drag_anchor_pos + sig.drag_delta / size
+		p = {clamp(p.x, 0, 1), clamp(p.y, 0, 1)}
+		ps.changed = p != pos^
+		pos^ = p
+	}
+	return ps
 }
 
 // Signal of the last widget, for widgets that return something else
@@ -1213,6 +1268,7 @@ ui_frame_begin :: proc(ctx: ^UIContext) {
 	ctx.active_theme = nil
 	ctx.next = {}
 	ctx.next_pending = false
+	ctx.last_comp = nil
 	ctx.frame_counter += 1
 	ctx.root = ui_alloc_component(ctx)
 	size := ctx.plugin.host.platform.get_size(ctx.plugin.host.renderer)
@@ -1315,6 +1371,15 @@ _ui_update_retained :: proc(ctx: ^UIContext) {
 		_approach(&r.active_t, f32(1) if c.id == ctx.active_id else 0, 14, ctx.plugin.frame_dt)
 		c.retained = r
 		if c.id == ctx.active_id do active_seen = true
+		for h := c.regions; h != nil; h = h.next {
+			hr := _ui_retained_get(ctx, h.key)
+			z += 1
+			hr.z = 0 if r.z == 0 else z
+			hr.parent = c.id
+			hr.rect = {c.calc_bounds.x + h.rect.x, c.calc_bounds.y + h.rect.y, h.rect.w, h.rect.h}
+			hr.clip = rect_intersect(c.clip_rect, c.calc_bounds)
+			if h.key == ctx.active_id do active_seen = true
+		}
 	}
 	if !active_seen do ctx.active_id = 0
 }
@@ -2873,6 +2938,44 @@ test_signal_click_lands_on_its_frame :: proc(t: ^testing.T) {
 	blocker^ = {key = 99, rect = {0, 0, 50, 50}, clip = {0, 0, 50, 50}, z = 2, blocks = true}
 	s = _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}, pressed = {.Left}})
 	testing.expect(t, !s.hovered && ctx.popup_blocks_mouse, "a popup on top blocks it")
+}
+
+_test_region_frame :: proc(ctx: ^UIContext, mouse: MouseState, pos: ^Vec2f) -> (canvas: Signal, point: PointSignal) {
+	ctx.mouse = mouse
+	_ui_hit_test(ctx)
+	test_init_ctx(ctx)
+	c := test_open_comp(ctx, ui_fixed(100), ui_fixed(100))
+	canvas = ui_signal(ctx, c)
+	test_close_comp(ctx)
+	point = ui_drag_point(ctx, pos, 0, 10)
+	ui_layout_components(ctx)
+	_ui_resolve_clips(ctx)
+	_ui_update_retained(ctx)
+	return
+}
+
+@(test)
+test_drag_point_sits_above_its_canvas :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	plug: PluginController
+	ctx := UIContext{plugin = &plug}
+	pos := Vec2f{0.5, 0.5}
+	_test_region_frame(&ctx, {}, &pos)
+	_test_region_frame(&ctx, {}, &pos) // the point needs the canvas size from a frame before
+	c, p := _test_region_frame(&ctx, {pos = {50, 50}}, &pos)
+	testing.expect(t, p.hovered && !c.hovered, "point takes the hover")
+	c, p = _test_region_frame(&ctx, {pos = {10, 10}}, &pos)
+	testing.expect(t, !p.hovered && c.hovered, "canvas elsewhere")
+
+	_test_region_frame(&ctx, {pos = {52, 50}}, &pos)
+	_, p = _test_region_frame(&ctx, {pos = {52, 50}, down = {.Left}, pressed = {.Left}}, &pos)
+	testing.expect(t, p.active && !p.changed, "press grabs without a jump")
+	_, p = _test_region_frame(&ctx, {pos = {72, 30}, down = {.Left}}, &pos)
+	testing.expect(t, p.changed && approx(pos.x, 0.7) && approx(pos.y, 0.3), "moves by the delta")
+	_test_region_frame(&ctx, {pos = {300, -100}, down = {.Left}}, &pos)
+	testing.expect_value(t, pos, Vec2f{1, 0})
+	_, p = _test_region_frame(&ctx, {pos = {300, -100}, released = {.Left}}, &pos)
+	testing.expect(t, !p.active && ctx.active_id == 0, "release")
 }
 
 @(test)
