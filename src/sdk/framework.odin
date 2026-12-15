@@ -111,6 +111,7 @@ PluginController :: struct {
 	draw: ^DrawContext,
 	ui: ^UIContext,
 	mouse: b.MouseState,
+	keys: b.KeyState,
 	view_bounds: RectI32,
 	in_draw: bool,
 	last_draw_time: time.Tick,
@@ -165,6 +166,7 @@ framework_draw :: proc(plug: ^PluginController) {
 	draw_clear(plug.draw)
 	if plugin_api().draw != nil do plugin_api().draw(plug)
 	plug.mouse = {pos = plug.mouse.pos, down = plug.mouse.down, modifiers = plug.mouse.modifiers}
+	plug.keys = {down = plug.keys.down, editing = plug.keys.editing}
 
 	draw_submit(plug.draw)
 }
@@ -181,6 +183,7 @@ framework_setup_controller :: proc(plug: ^PluginController) -> rawptr {
 
 	plug.ui = new(UIContext, plug.host.session_allocator)
 	plug.ui.plugin = plug
+	plug.keys.editing = false // reload drops the edit
 	plug.ui.theme = DEFAULT_THEME
 
 	plug.state = nil

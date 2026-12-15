@@ -327,6 +327,7 @@ Signal :: struct {
 	key: Id,
 	hovered, pressed, released, clicked, double_clicked, right_clicked: bool,
 	dragging: bool,
+	cancelled: bool, // Escape during a drag, released is set too
 	drag_delta: Vec2f, // since press
 	local: Vec2f, // mouse relative to last frame's top left
 	mods: b.KeyModifierSet,
@@ -433,6 +434,10 @@ UIContext :: struct {
 	popup_blocks_mouse: bool,
 
 	scroll_target: [Axis]Id, // innermost scroll component under the mouse
+
+	keys: KeyState,
+	edit_key: Id,
+	edit_seen: bool,
 
 	key_stack: [UI_MAX_DEPTH]Id,
 	key_depth: int,
@@ -567,9 +572,13 @@ ui_signal :: proc(ctx: ^UIContext, c: ^Component) -> Signal {
 	if ctx.active_id == c.id {
 		s.drag_delta = m.pos - ctx.drag_start
 		s.dragging = .Left in m.down && !disabled // disabling mid drag releases
+		if .Escape in ctx.keys.pressed && ctx.edit_key == 0 {
+			s.cancelled = true
+			s.dragging = false
+		}
 		if !s.dragging {
 			s.released = true
-			s.clicked = s.hovered
+			s.clicked = s.hovered && !s.cancelled
 			ctx.active_id = 0
 		}
 	}
@@ -580,6 +589,49 @@ ui_signal :: proc(ctx: ^UIContext, c: ^Component) -> Signal {
 // Signal of the last widget, for widgets that return something else
 ui_last :: proc(ctx: ^UIContext) -> Signal {
 	return ctx.last_signal
+}
+
+// before focus, macOS checks it
+_ui_set_editing :: proc(ctx: ^UIContext, on: bool) {
+	if ctx.plugin == nil do return
+	ctx.plugin.keys.editing = on
+	host := ctx.plugin.host
+	if host != nil && host.platform != nil && host.platform.set_keyboard_focus != nil do host.platform.set_keyboard_focus(host.renderer, on)
+}
+
+// the widget handles Enter and Escape
+ui_edit_begin :: proc(ctx: ^UIContext, key: Id) {
+	if ctx.edit_key == 0 do _ui_set_editing(ctx, true)
+	ctx.edit_key = key
+	ctx.edit_seen = true
+}
+
+ui_edit_end :: proc(ctx: ^UIContext) {
+	if ctx.edit_key != 0 do _ui_set_editing(ctx, false)
+	ctx.edit_key = 0
+}
+
+// call every frame or the edit ends
+ui_editing :: proc(ctx: ^UIContext, key: Id) -> bool {
+	if key == 0 || ctx.edit_key != key do return false
+	ctx.edit_seen = true
+	return true
+}
+
+// false unless editing
+ui_key_pressed :: proc(ctx: ^UIContext, k: Key) -> bool {
+	return ctx.edit_key != 0 && k in ctx.keys.pressed
+}
+
+ui_text_input :: proc(ctx: ^UIContext) -> string {
+	if ctx.edit_key == 0 do return ""
+	return string(ctx.keys.text[:ctx.keys.text_len])
+}
+
+_ui_update_edit :: proc(ctx: ^UIContext) {
+	clicked_away := .Left in ctx.mouse.pressed && ctx.hovered_id != ctx.edit_key
+	if ctx.edit_key != 0 && (clicked_away || ctx.keys.focus_lost || !ctx.edit_seen) do ui_edit_end(ctx)
+	ctx.edit_seen = false
 }
 
 // p points into the component's theme
@@ -624,11 +676,13 @@ ui_frame_scoped :: proc(ctx: ^UIContext) -> bool {
 
 // Copies col_sizes, since a literal there may not live until layout at frame end
 _ui_set_layout :: proc(ctx: ^UIContext, c: ^Component, layout: Layout) {
-	c.layout = layout
+	l := layout
+	l.col_sizes = nil
 	if len(layout.col_sizes) > 0 {
-		c.layout.col_sizes = make([]AxisSizing, len(layout.col_sizes), _ui_frame_alloc(ctx))
-		copy(c.layout.col_sizes, layout.col_sizes)
+		l.col_sizes = make([]AxisSizing, len(layout.col_sizes), _ui_frame_alloc(ctx))
+		copy(l.col_sizes, layout.col_sizes)
 	}
+	c.layout = l
 }
 
 // invisible
@@ -1007,6 +1061,7 @@ _ui_value_drag :: proc(ctx: ^UIContext, sig: Signal, binding: ValueBinding) -> b
 		binding_begin_edit(ctx, binding)
 		ctx.drag_anchor_norm = binding_get_norm(ctx, binding)
 	}
+	if sig.cancelled do binding_set_norm(ctx, binding, ctx.drag_anchor_norm)
 	if sig.released do binding_end_edit(ctx, binding)
 	return sig.dragging
 }
@@ -1078,10 +1133,13 @@ ui_close_component :: proc(ctx: ^UIContext) {
 
 ui_frame_begin :: proc(ctx: ^UIContext) {
 	ctx.mouse = ctx.plugin.mouse
+	ctx.keys = ctx.plugin.keys
 	_ui_hit_test(ctx)
+	_ui_update_edit(ctx)
 	if ctx.open_popup_id != 0 && .Left in ctx.mouse.pressed && !ctx.popup_blocks_mouse && ctx.hovered_id != ctx.open_popup_id {
 		ctx.open_popup_id = 0
 	}
+	if .Escape in ctx.keys.pressed && ctx.edit_key == 0 do ctx.open_popup_id = 0
 	ctx.first_chunk.count = 0
 	ctx.first_chunk.next = nil
 	ctx.current_chunk = &ctx.first_chunk
@@ -2697,6 +2755,53 @@ test_signal_click_lands_on_its_frame :: proc(t: ^testing.T) {
 	blocker^ = {key = 99, rect = {0, 0, 50, 50}, clip = {0, 0, 50, 50}, z = 2, blocks = true}
 	s = _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}, pressed = {.Left}})
 	testing.expect(t, !s.hovered && ctx.popup_blocks_mouse, "a popup on top blocks it")
+}
+
+@(test)
+test_escape_cancels_drag :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	ctx: UIContext
+	_test_signal_frame(&ctx, {pos = {15, 15}})
+	_test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}, pressed = {.Left}})
+	ctx.keys.pressed = {.Escape}
+	s := _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}})
+	testing.expect(t, s.cancelled && s.released && !s.clicked, "escape releases without a click")
+	ctx.keys = {}
+	s = _test_signal_frame(&ctx, {pos = {15, 15}, released = {.Left}})
+	testing.expect(t, !s.released && !s.clicked, "the later release does nothing")
+}
+
+@(test)
+test_edit_reads_keys_until_it_ends :: proc(t: ^testing.T) {
+	ctx: UIContext
+	ctx.keys.pressed = {.Enter}
+	ctx.keys.text_len = copy(ctx.keys.text[:], "ab")
+	testing.expect(t, !ui_key_pressed(&ctx, .Enter) && ui_text_input(&ctx) == "", "nothing editing")
+	ui_edit_begin(&ctx, 7)
+	testing.expect(t, ui_key_pressed(&ctx, .Enter) && ui_text_input(&ctx) == "ab", "editing")
+
+	_ui_update_edit(&ctx)
+	testing.expect(t, ui_editing(&ctx, 7) && !ui_editing(&ctx, 8), "kept while its widget asks")
+	ctx.hovered_id = 7
+	ctx.mouse.pressed = {.Left}
+	_ui_update_edit(&ctx)
+	testing.expect(t, ui_editing(&ctx, 7), "a click on it keeps it")
+	ctx.hovered_id = 0
+	_ui_update_edit(&ctx)
+	testing.expect_value(t, ctx.edit_key, 0)
+
+	ui_edit_begin(&ctx, 7)
+	ctx.mouse = {}
+	ctx.keys.focus_lost = true
+	_ui_update_edit(&ctx)
+	testing.expect_value(t, ctx.edit_key, 0)
+	ctx.keys = {}
+
+	ui_edit_begin(&ctx, 7)
+	ctx.mouse = {}
+	_ui_update_edit(&ctx)
+	_ui_update_edit(&ctx)
+	testing.expect_value(t, ctx.edit_key, 0)
 }
 
 @(test)

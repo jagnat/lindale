@@ -19,6 +19,8 @@ DrawFlags :: b.DrawFlags
 TextureHandle :: b.TextureHandle
 DrawCommand :: b.DrawCommand
 MouseState :: b.MouseState
+KeyState :: b.KeyState
+Key :: b.Key
 MouseButton :: b.MouseButton
 
 color_f32_from_hex :: proc(hex: u32) -> ColorF32 {

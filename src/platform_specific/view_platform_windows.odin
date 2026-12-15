@@ -77,6 +77,9 @@ DX11Renderer :: struct {
 	white_texture: bridge.TextureHandle,
 
 	mouse: ^bridge.MouseState,
+	keys: ^bridge.KeyState,
+	prev_focus: win.HWND,
+	high_surrogate: u16,
 	on_repaint: proc "c" (rawptr),
 	on_repaint_data: rawptr,
 	parent_old_wnd_proc: win.WNDPROC,
@@ -407,6 +410,24 @@ renderer_set_mouse_state :: proc(r: bridge.Renderer, mouse: ^bridge.MouseState) 
 	log.infof("renderer_set_mouse_state: renderer=%p, hwnd=%p, mouse=%p", renderer, renderer.hwnd, mouse)
 }
 
+renderer_set_key_state :: proc(r: bridge.Renderer, keys: ^bridge.KeyState) {
+	renderer := cast(^DX11Renderer)r
+	if renderer == nil do return
+	renderer.keys = keys
+}
+
+renderer_set_keyboard_focus :: proc(r: bridge.Renderer, focus: bool) {
+	renderer := cast(^DX11Renderer)r
+	if renderer == nil do return
+	if focus {
+		prev := win.SetFocus(renderer.hwnd)
+		if prev != renderer.hwnd do renderer.prev_focus = prev
+	} else if win.GetFocus() == renderer.hwnd {
+		win.SetFocus(renderer.prev_focus if win.IsWindow(renderer.prev_focus) else renderer.parent_hwnd)
+		renderer.prev_focus = nil
+	}
+}
+
 renderer_set_repaint_callback :: proc(r: bridge.Renderer, callback: proc "c" (rawptr), data: rawptr) {
 	renderer := cast(^DX11Renderer)r
 	if renderer == nil do return
@@ -428,8 +449,28 @@ get_modifiers :: proc "contextless" () -> bridge.KeyModifierSet {
 	if win.GetKeyState(win.VK_SHIFT) < 0 do mods += {.Shift}
 	if win.GetKeyState(win.VK_CONTROL) < 0 do mods += {.Ctrl}
 	if win.GetKeyState(win.VK_MENU) < 0 do mods += {.Alt}
+	if win.GetKeyState(win.VK_LWIN) < 0 || win.GetKeyState(win.VK_RWIN) < 0 do mods += {.Super}
 	return mods
 }
+
+_vk_to_key :: proc "contextless" (vk: win.WPARAM) -> (bridge.Key, bool) {
+	switch vk {
+	case win.VK_ESCAPE: return .Escape, true
+	case win.VK_RETURN: return .Enter, true
+	case win.VK_TAB: return .Tab, true
+	case win.VK_BACK: return .Backspace, true
+	case win.VK_DELETE: return .Delete, true
+	case win.VK_LEFT: return .Left, true
+	case win.VK_RIGHT: return .Right, true
+	case win.VK_UP: return .Up, true
+	case win.VK_DOWN: return .Down, true
+	case win.VK_HOME: return .Home, true
+	case win.VK_END: return .End, true
+	}
+	return {}, false
+}
+
+DLGC_WANTALLKEYS :: 0x0004
 
 @(private)
 WM_MOUSEHWHEEL :: 0x020E
@@ -516,6 +557,41 @@ lindale_wndproc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wParam: win.WPA
 			renderer.mouse.down = {}
 			if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data)
 		}
+
+	// hosts that use dialog navigation would take arrows and tab
+	case win.WM_GETDLGCODE:
+		return DLGC_WANTALLKEYS
+
+	case win.WM_KEYDOWN, win.WM_SYSKEYDOWN, win.WM_KEYUP, win.WM_SYSKEYUP:
+		if renderer.keys == nil do break
+		if key, ok := _vk_to_key(wParam); ok {
+			if msg == win.WM_KEYDOWN || msg == win.WM_SYSKEYDOWN {
+				renderer.keys.down += {key}
+				renderer.keys.pressed += {key}
+			} else {
+				renderer.keys.down -= {key}
+			}
+			if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data)
+		}
+
+	// surrogate pairs arrive as two messages
+	case win.WM_CHAR:
+		if renderer.keys == nil do break
+		c := u16(wParam)
+		if c >= 0xD800 && c < 0xDC00 {
+			renderer.high_surrogate = c
+			break
+		}
+		r := rune(c)
+		if c >= 0xDC00 && c < 0xE000 do r = 0x10000 + (rune(renderer.high_surrogate) - 0xD800) << 10 + (r - 0xDC00)
+		context = renderer.ctx
+		bridge.key_state_add_text(renderer.keys, r)
+		if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data)
+
+	case win.WM_KILLFOCUS:
+		if renderer.keys == nil do break
+		renderer.keys.down = {}
+		renderer.keys.focus_lost = true
 
 	case win.WM_SETCURSOR:
 		if win.LOWORD(u32(lParam)) == win.HTCLIENT {

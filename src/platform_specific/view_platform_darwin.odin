@@ -49,6 +49,7 @@ FrameSlot :: struct {
 // Metal renderer state - coupled with the view
 MetalRenderer :: struct {
 	view: ^LindaleMetalView,
+	prev_responder: ^F.Responder,
 	layer: ^CA.MetalLayer,
 	device: ^MTL.Device,
 	command_queue: ^MTL.CommandQueue,
@@ -97,6 +98,7 @@ LindaleMetalView :: struct {
 LindaleMetalViewVar :: struct {
 	ctx: runtime.Context,
 	mouse: ^bridge.MouseState,
+	keys: ^bridge.KeyState,
 	on_repaint: proc "c" (rawptr),
 	on_repaint_data: rawptr,
 }
@@ -110,6 +112,7 @@ lindale_metal_view_init_with_frame_and_context :: proc "c" (self: ^LindaleMetalV
 	intrinsics.objc_send(nil, self, "initWithFrame:", frame)
 	self.ctx = ctx
 	self.mouse = nil
+	self.keys = nil
 	self.on_repaint = nil
 	self.on_repaint_data = nil
 	return self
@@ -117,7 +120,67 @@ lindale_metal_view_init_with_frame_and_context :: proc "c" (self: ^LindaleMetalV
 
 @(objc_type=LindaleMetalView, objc_implement)
 LindaleMetalView_acceptsFirstResponder :: proc (self: ^LindaleMetalView) -> F.BOOL {
-	return false
+	return self.keys != nil && self.keys.editing
+}
+
+@(objc_type=LindaleMetalView, objc_implement)
+LindaleMetalView_resignFirstResponder :: proc (self: ^LindaleMetalView) -> F.BOOL {
+	if self.keys != nil {
+		self.keys.down = {}
+		self.keys.focus_lost = true
+	}
+	return true
+}
+
+_view_super_event :: proc (self: ^LindaleMetalView, sel: ^intrinsics.objc_selector, event: ^F.Event) {
+	cls := intrinsics.objc_send(^intrinsics.objc_class, self, "class")
+	sup := ObjCSuper{auto_cast self, cls}
+	objc_msgSendSuper2(&sup, sel, event)
+}
+
+_mac_key :: proc (code: u16) -> (bridge.Key, bool) {
+	#partial switch F.kVK(code) {
+	case .Escape: return .Escape, true
+	case .Return, .ANSI_KeypadEnter: return .Enter, true
+	case .Tab: return .Tab, true
+	case .Delete: return .Backspace, true
+	case .ForwardDelete: return .Delete, true
+	case .LeftArrow: return .Left, true
+	case .RightArrow: return .Right, true
+	case .UpArrow: return .Up, true
+	case .DownArrow: return .Down, true
+	case .Home: return .Home, true
+	case .End: return .End, true
+	}
+	return {}, false
+}
+
+// to the host unless editing
+@(objc_type=LindaleMetalView, objc_implement, objc_selector="keyDown:")
+LindaleMetalView_keyDown :: proc (self: ^LindaleMetalView, event: ^F.Event) {
+	if self.keys == nil || !self.keys.editing {
+		_view_super_event(self, intrinsics.objc_find_selector("keyDown:"), event)
+		return
+	}
+	if self.mouse != nil do self.mouse.modifiers = view_get_modifiers(event)
+	if key, ok := _mac_key(u16(event->keyCode())); ok {
+		self.keys.down += {key}
+		self.keys.pressed += {key}
+	}
+	// function keys arrive as private use characters
+	for r in event->characters()->odinString() {
+		if r < 0xF700 || r > 0xF8FF do bridge.key_state_add_text(self.keys, r)
+	}
+	if self.on_repaint != nil do self.on_repaint(self.on_repaint_data)
+}
+
+// always clear down or keys stick
+@(objc_type=LindaleMetalView, objc_implement, objc_selector="keyUp:")
+LindaleMetalView_keyUp :: proc (self: ^LindaleMetalView, event: ^F.Event) {
+	if self.keys != nil {
+		if key, ok := _mac_key(u16(event->keyCode())); ok do self.keys.down -= {key}
+	}
+	if self.keys == nil || !self.keys.editing do _view_super_event(self, intrinsics.objc_find_selector("keyUp:"), event)
 }
 
 @(objc_type=LindaleMetalView, objc_implement)
@@ -145,6 +208,7 @@ view_get_modifiers :: proc(event: ^F.Event) -> bridge.KeyModifierSet {
 	if .Shift in flags do mods += {.Shift}
 	if .Control in flags do mods += {.Ctrl}
 	if .Option in flags do mods += {.Alt}
+	if .Command in flags do mods += {.Super}
 	return mods
 }
 
@@ -382,6 +446,28 @@ renderer_set_mouse_state :: proc(r: bridge.Renderer, mouse: ^bridge.MouseState) 
 	renderer := cast(^MetalRenderer)r
 	if renderer == nil do return
 	renderer.view.mouse = mouse
+}
+
+renderer_set_key_state :: proc(r: bridge.Renderer, keys: ^bridge.KeyState) {
+	renderer := cast(^MetalRenderer)r
+	if renderer == nil do return
+	renderer.view.keys = keys
+}
+
+renderer_set_keyboard_focus :: proc(r: bridge.Renderer, focus: bool) {
+	renderer := cast(^MetalRenderer)r
+	if renderer == nil do return
+	window := intrinsics.objc_send(^F.Window, renderer.view, "window")
+	if window == nil do return
+	view := cast(^F.Responder)renderer.view
+	if focus {
+		prev := window->firstResponder()
+		if prev != view && window->makeFirstResponder(view) do renderer.prev_responder = prev
+	} else if window->firstResponder() == view {
+		// nil makes the window itself first responder
+		window->makeFirstResponder(renderer.prev_responder)
+		renderer.prev_responder = nil
+	}
 }
 
 renderer_set_repaint_callback :: proc(r: bridge.Renderer, callback: proc "c" (rawptr), data: rawptr) {

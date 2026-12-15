@@ -1384,6 +1384,23 @@ make_message :: proc(host_app: ^vst3.IHostApplication) -> ^vst3.IMessage {
 	return msg
 }
 
+_vst_key :: proc "contextless" (code: i16) -> (bridge.Key, bool) {
+	#partial switch vst3.VirtualKeyCodes(code) {
+	case .Back: return .Backspace, true
+	case .Tab: return .Tab, true
+	case .Return, .Enter: return .Enter, true
+	case .Escape: return .Escape, true
+	case .End: return .End, true
+	case .Home: return .Home, true
+	case .Left: return .Left, true
+	case .Up: return .Up, true
+	case .Right: return .Right, true
+	case .Down: return .Down, true
+	case .Delete: return .Delete, true
+	}
+	return {}, false
+}
+
 LindaleView :: struct {
 	plugin_view: vst3.IPlugView,
 	plugin_view_vtable: vst3.IPlugViewVtbl,
@@ -1575,15 +1592,21 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 	lv_onKeyDown :: proc "system" (this: rawptr, key: u16, keyCode: i16, modifiers: i16) -> vst3.TResult {
 		view := container_of(cast(^vst3.IPlugView)this, LindaleView, "plugin_view")
 		context = view.ctx
-		log.info("lv_onKeyDown")
-		// plugin_draw(view.plugin)
-		return vst3.kResultFalse
+		keys := &view.plugin.keys
+		if !keys.editing do return vst3.kResultFalse
+		if k, ok := _vst_key(keyCode); ok {
+			keys.down += {k}
+			keys.pressed += {k}
+		}
+		bridge.key_state_add_text(keys, rune(key))
+		return vst3.kResultTrue
 	}
 	lv_onKeyUp :: proc "system" (this: rawptr, key: u16, keyCode: i16, modifiers: i16) -> vst3.TResult {
 		view := container_of(cast(^vst3.IPlugView)this, LindaleView, "plugin_view")
 		context = view.ctx
-		log.info("lv_onKeyUp")
-		return vst3.kResultFalse
+		keys := &view.plugin.keys
+		if k, ok := _vst_key(keyCode); ok do keys.down -= {k}
+		return vst3.kResultTrue if keys.editing else vst3.kResultFalse
 	}
 	lv_getSize :: proc "system" (this: rawptr, size: ^vst3.ViewRect) -> vst3.TResult {
 		view := container_of(cast(^vst3.IPlugView)this, LindaleView, "plugin_view")

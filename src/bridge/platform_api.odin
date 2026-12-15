@@ -2,6 +2,7 @@ package bridge
 
 import "core:math/linalg"
 import "core:mem"
+import "core:unicode/utf8"
 
 BUILD_ID :: #config(BUILD_ID, "a8e15a84")
 
@@ -29,6 +30,7 @@ KeyModifiers :: enum {
 	Shift,
 	Ctrl,
 	Alt,
+	Super, // Command, Windows key, Mod4
 }
 
 MouseButton :: enum { Left, Right, Middle }
@@ -44,6 +46,27 @@ MouseState :: struct {
 }
 
 SCROLL_LINE_PIXELS :: 40 // one wheel notch
+
+// typed characters arrive as text
+Key :: enum { Escape, Enter, Tab, Backspace, Delete, Left, Right, Up, Down, Home, End }
+
+KeyState :: struct {
+	down: bit_set[Key],
+	pressed: bit_set[Key], // includes key repeat
+	text: [32]u8, // UTF-8
+	text_len: int,
+	editing: bool, // keys go to the DAW otherwise
+	focus_lost: bool,
+}
+
+// drops control chars and overflow
+key_state_add_text :: proc(k: ^KeyState, r: rune) {
+	if r < 0x20 || r == 0x7f do return
+	bytes, n := utf8.encode_rune(r)
+	if k.text_len + n > len(k.text) do return
+	copy(k.text[k.text_len:], bytes[:n])
+	k.text_len += n
+}
 
 ShaderMode :: enum u8 {
 	Rect = 0,
@@ -159,4 +182,5 @@ PlatformApi :: struct {
 	begin_pass:        proc(r: Renderer, clear_color: ColorF32),
 	end_pass:          proc(r: Renderer),
 	draw:              proc(r: Renderer, cmd: DrawCommand),
+	set_keyboard_focus: proc(r: Renderer, focus: bool),
 }

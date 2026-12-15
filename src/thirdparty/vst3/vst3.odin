@@ -211,6 +211,23 @@ ViewRect :: struct {
 	left, top, right, bottom: i32
 }
 
+// keycodes.h, not in the C API
+VirtualKeyCodes :: enum i16 {
+	Back = 1, Tab, Clear, Return, Pause, Escape, Space, Next, End, Home,
+	Left, Up, Right, Down, PageUp, PageDown,
+	Select, Print, Enter, Snapshot, Insert, Delete, Help,
+	Numpad0, Numpad1, Numpad2, Numpad3, Numpad4, Numpad5, Numpad6, Numpad7, Numpad8, Numpad9,
+	Multiply, Add, Separator, Subtract, Decimal, Divide,
+	F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12,
+	NumLock, Scroll,
+	Shift, Control, Alt,
+	Equals, ContextMenu,
+	MediaPlay, MediaStop, MediaPrev, MediaNext, VolumeUp, VolumeDown,
+	F13, F14, F15, F16, F17, F18, F19, F20, F21, F22, F23, F24,
+	Super,
+	FirstAscii = 128, // plus ASCII for 0-9 and A-Z
+}
+
 BusInfo :: struct {
 	mediaType : MediaType,
 	direction: BusDirection,
