@@ -68,6 +68,11 @@ window_create :: proc(title: string, cfg: sdk.ViewConfig) -> PlatformWindow {
 	}
 }
 
+window_set_size :: proc(w: ^PlatformWindow, width, height: i32) {
+	if w.window == nil do return
+	w.window->setContentSize({F.Float(width), F.Float(height)})
+}
+
 window_run_event_loop :: proc() {
 	F.Application.sharedApplication()->run()
 }

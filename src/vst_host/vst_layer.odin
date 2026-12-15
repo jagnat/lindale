@@ -993,6 +993,7 @@ create_lindale_controller :: proc () -> ^LindaleController {
 		param_edit_end = lc_host_param_edit_end,
 		state_set = lc_host_state_set,
 		state_get = lc_host_state_get,
+		request_resize = lc_host_request_resize,
 	}
 
 	// Params are locked here, bypass is appended after the plugin's
@@ -1037,6 +1038,15 @@ create_lindale_controller :: proc () -> ^LindaleController {
 	}
 
 	// the store lives on the processor, which writes it into the component state
+	lc_host_request_resize :: proc(ctx: bridge.HostHandle, width, height: i32) {
+		controller := cast(^LindaleController)ctx
+		context = controller.ctx
+		frame := controller.view.frame
+		if frame == nil do return
+		rect := vst3.ViewRect{0, 0, width, height}
+		if frame->resizeView(&controller.view.plugin_view, &rect) != vst3.kResultOk do log.warnf("host refused resize to %vx%v", width, height)
+	}
+
 	lc_host_state_set :: proc(ctx: bridge.HostHandle, key: string, bytes: []u8) {
 		controller := cast(^LindaleController)ctx
 		context = controller.ctx
@@ -1412,6 +1422,7 @@ LindaleView :: struct {
 
 	ctx: runtime.Context,
 	parent: rawptr,
+	frame: ^vst3.IPlugFrame,
 	timer: ^plat.Timer,
 
 	// Linux has no UI thread timer, so platform timers are polled from the host's run loop
@@ -1643,6 +1654,7 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 		view := container_of(cast(^vst3.IPlugView)this, LindaleView, "plugin_view")
 		context = view.ctx
 		log.info("lv_setFrame")
+		view.frame = frame
 
 		when ODIN_OS == .Linux {
 			if view.run_loop != nil {
@@ -1690,7 +1702,7 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 		context = view.ctx
 		controller := container_of(view, LindaleController, "view")
 		cur := view.plugin.view_bounds
-		clamp_to_view_config(rect, cur.w, cur.h, controller.rt.view_config)
+		clamp_to_view_config(rect, cur.w, cur.h, sdk.zoom_view_config(controller.rt.view_config, sdk.ui_zoom(view.plugin)))
 		// log.debug("lv_checkSizeConstraint -> r:", rect.right, "b:", rect.bottom)
 		return vst3.kResultOk
 	}

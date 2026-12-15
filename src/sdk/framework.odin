@@ -3,6 +3,7 @@ package sdk
 import "base:intrinsics"
 import "core:mem"
 import "core:log"
+import "core:math"
 import "core:slice"
 import "core:strings"
 import "core:testing"
@@ -113,6 +114,8 @@ PluginController :: struct {
 	mouse: b.MouseState,
 	keys: b.KeyState,
 	view_bounds: RectI32,
+	zoom: f32, // 0 means 1, read through ui_zoom
+	pending_zoom: f32, // applied before the next draw
 	in_draw: bool,
 	last_draw_time: time.Tick,
 	frame_dt: f32, // seconds since previous draw
@@ -162,6 +165,10 @@ framework_draw :: proc(plug: ^PluginController) {
 	plug.in_draw = true
 	defer plug.in_draw = false
 
+	if plug.pending_zoom > 0 {
+		_zoom_apply(plug, plug.pending_zoom)
+		plug.pending_zoom = 0
+	}
 	draw_set_clear_color(plug.draw, plug.ui.theme.bg)
 	draw_clear(plug.draw)
 	if plugin_api().draw != nil do plugin_api().draw(plug)
@@ -211,7 +218,34 @@ framework_view_resized :: proc(plug: ^PluginController, rect: RectI32) {
 }
 
 framework_state_changed :: proc(plug: ^PluginController) {
+	if zoom, ok := slice.to_type(state_get(plug, ZOOM_STATE_KEY), f32); ok do _zoom_apply(plug, zoom)
 	if plugin_api().state_changed != nil do plugin_api().state_changed(plug)
+}
+
+ZOOM_STATE_KEY :: b.RESERVED_ID_PREFIX + "zoom"
+
+ui_zoom :: proc(plug: ^PluginController) -> f32 {
+	return plug.zoom if plug.zoom > 0 else 1
+}
+
+// Applied next frame, saved with the instance
+ui_set_zoom :: proc(plug: ^PluginController, zoom: f32) {
+	if zoom <= 0 do return
+	plug.pending_zoom = zoom
+	z := zoom
+	api := plug.host.host_api
+	if api != nil && api.state_set != nil do api.state_set(api.ctx, ZOOM_STATE_KEY, mem.ptr_to_bytes(&z))
+}
+
+_zoom_apply :: proc(plug: ^PluginController, zoom: f32) {
+	old := ui_zoom(plug)
+	if zoom <= 0 || zoom == old do return
+	w := i32(math.round(f32(plug.view_bounds.w) / old * zoom))
+	h := i32(math.round(f32(plug.view_bounds.h) / old * zoom))
+	plug.zoom = zoom
+	plug.view_bounds = {0, 0, w, h}
+	api := plug.host.host_api
+	if api != nil && api.request_resize != nil do api.request_resize(api.ctx, w, h)
 }
 
 framework_setup_processor :: proc(plug: ^PluginProcessor) -> rawptr {
@@ -344,7 +378,19 @@ resolve_view_config :: proc(v: ViewConfig) -> (cfg: ViewConfig) {
 	cfg = v
 	if cfg.default_width == 0 do cfg.default_width = cfg.min_width if cfg.min_width > 0 else DEFAULT_VIEW_WIDTH
 	if cfg.default_height == 0 do cfg.default_height = cfg.min_height if cfg.min_height > 0 else DEFAULT_VIEW_HEIGHT
+	if cfg.zoom_levels[0] == 0 do cfg.zoom_levels = {0 = 1, 1 = 1.25, 2 = 1.5, 3 = 2}
 	return
+}
+
+zoom_view_config :: proc(cfg: ViewConfig, zoom: f32) -> ViewConfig {
+	z := cfg
+	z.default_width = i32(math.round(f32(cfg.default_width) * zoom))
+	z.default_height = i32(math.round(f32(cfg.default_height) * zoom))
+	z.min_width = i32(math.round(f32(cfg.min_width) * zoom))
+	z.min_height = i32(math.round(f32(cfg.min_height) * zoom))
+	z.max_width = i32(math.round(f32(cfg.max_width) * zoom))
+	z.max_height = i32(math.round(f32(cfg.max_height) * zoom))
+	return z
 }
 
 // Lifecycle (not hot loaded)
@@ -490,4 +536,15 @@ test_param_table_follows_enum_order :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(params), 2)
 	testing.expect_value(t, params[TestParam.First].name, "first")
 	testing.expect_value(t, params[TestParam.Second].name, "second")
+}
+
+@(test)
+test_zoom_resizes_from_design_size :: proc(t: ^testing.T) {
+	host: b.HostContext
+	plug := PluginController{host = &host, view_bounds = {0, 0, 800, 600}}
+	_zoom_apply(&plug, 1.5)
+	testing.expect_value(t, plug.view_bounds, RectI32{0, 0, 1200, 900})
+	_zoom_apply(&plug, 1.25)
+	testing.expect_value(t, plug.view_bounds, RectI32{0, 0, 1000, 750})
+	testing.expect_value(t, ui_zoom(&plug), 1.25)
 }

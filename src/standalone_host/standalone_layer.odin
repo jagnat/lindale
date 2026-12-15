@@ -36,6 +36,7 @@ StandaloneHost :: struct {
 	proc_rt: hs.ProcessorRuntime,
 	ctrl_rt: hs.ControllerRuntime,
 	host_api: bridge.HostApi,
+	window: PlatformWindow,
 	controller_ctx: runtime.Context,
 	timer: ^plat.Timer,
 
@@ -65,8 +66,8 @@ run :: proc() {
 	host.block_size = i32(opts.block_size)
 	init_host(&host)
 
-	window := window_create(sdk.PLUGIN_NAME, host.ctrl_rt.view_config)
-	attach_view(&host, window.parent_view)
+	host.window = window_create(sdk.PLUGIN_NAME, host.ctrl_rt.view_config)
+	attach_view(&host, host.window.parent_view)
 
 	if !opts.no_audio {
 		intrinsics.atomic_store_explicit(&host.audio_running, true, .Release)
@@ -115,6 +116,7 @@ init_host :: proc(host: ^StandaloneHost) {
 		param_edit_end = sa_param_edit_end,
 		state_set = sa_state_set,
 		state_get = sa_state_get,
+		request_resize = sa_request_resize,
 	}
 
 	ok = hs.controller_runtime_init(&host.ctrl_rt, mod, nil, &host.host_api)
@@ -157,6 +159,11 @@ sa_state_set :: proc(ctx: bridge.HostHandle, key: string, bytes: []u8) {
 sa_state_get :: proc(ctx: bridge.HostHandle, key: string) -> []u8 {
 	host := cast(^StandaloneHost)ctx
 	return hs.state_store_get(&host.state, key)
+}
+
+sa_request_resize :: proc(ctx: bridge.HostHandle, width, height: i32) {
+	host := cast(^StandaloneHost)ctx
+	window_set_size(&host.window, width, height)
 }
 
 sa_timer_proc :: proc(timer: ^plat.Timer) {

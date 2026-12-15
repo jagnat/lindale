@@ -26,14 +26,17 @@ PluginDescriptor :: struct {
 	view: ViewConfig,
 }
 
-// Read once at controller init, not on hot reload
+// Read once at controller init, not on hot reload. Sizes are at 100% zoom
 ViewConfig :: struct {
 	default_width, default_height: i32, // falls back to min_*, then DEFAULT_VIEW_(WIDTH/HEIGHT)
 	min_width, min_height: i32, // 0 = unbounded
 	max_width, max_height: i32, // 0 = unbounded
 	resizable: bool, // default: false
 	aspect_ratio: f32, // width / height. 0 = unlocked
+	zoom_levels: [ZOOM_LEVELS_MAX]f32, // zero terminated, {1, 1.25, 1.5, 2} when empty
 }
+
+ZOOM_LEVELS_MAX :: 8
 
 DEFAULT_VIEW_WIDTH  :: i32(800)
 DEFAULT_VIEW_HEIGHT :: i32(600)

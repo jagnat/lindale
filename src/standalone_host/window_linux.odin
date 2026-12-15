@@ -12,6 +12,7 @@ PlatformWindow :: struct {
 	display: ^xlib.Display,
 	window: xlib.Window,
 	parent_view: rawptr,
+	fixed_size: bool,
 }
 
 @(private="file")
@@ -30,16 +31,7 @@ window_create :: proc(title: string, cfg: sdk.ViewConfig) -> PlatformWindow {
 	root := xlib.RootWindow(display, xlib.DefaultScreen(display))
 	window := xlib.CreateSimpleWindow(display, root, 0, 0, u32(cfg.default_width), u32(cfg.default_height), 0, 0, 0)
 
-	if !cfg.resizable {
-		hints := xlib.AllocSizeHints()
-		hints.flags = {.PMinSize, .PMaxSize}
-		hints.min_width = cfg.default_width
-		hints.min_height = cfg.default_height
-		hints.max_width = cfg.default_width
-		hints.max_height = cfg.default_height
-		xlib.SetWMNormalHints(display, window, hints)
-		xlib.Free(hints)
-	}
+	if !cfg.resizable do _set_fixed_size(display, window, cfg.default_width, cfg.default_height)
 
 	xlib.StoreName(display, window, strings.clone_to_cstring(title, context.temp_allocator))
 
@@ -55,8 +47,27 @@ window_create :: proc(title: string, cfg: sdk.ViewConfig) -> PlatformWindow {
 		display = display,
 		window = window,
 		parent_view = rawptr(uintptr(window)),
+		fixed_size = !cfg.resizable,
 	}
 	return main_window
+}
+
+window_set_size :: proc(w: ^PlatformWindow, width, height: i32) {
+	if w.display == nil do return
+	if w.fixed_size do _set_fixed_size(w.display, w.window, width, height)
+	xlib.ResizeWindow(w.display, w.window, u32(width), u32(height))
+	xlib.Flush(w.display)
+}
+
+_set_fixed_size :: proc(display: ^xlib.Display, window: xlib.Window, width, height: i32) {
+	hints := xlib.AllocSizeHints()
+	hints.flags = {.PMinSize, .PMaxSize}
+	hints.min_width = width
+	hints.min_height = height
+	hints.max_width = width
+	hints.max_height = height
+	xlib.SetWMNormalHints(display, window, hints)
+	xlib.Free(hints)
 }
 
 window_run_event_loop :: proc() {

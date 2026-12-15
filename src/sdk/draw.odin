@@ -320,7 +320,7 @@ draw_clear :: proc(ctx: ^DrawContext) {
 	ctx.batches_last = nil
 	ctx.total_instance_count = 0
 	ctx.scissor_depth = 0
-	ctx.transform = {scale = 1, alpha = 1}
+	ctx.transform = {scale = ui_zoom(ctx.plugin), alpha = 1}
 	ctx.transform_depth = 0
 
 	size := ctx.plugin.host.platform.get_size(ctx.plugin.host.renderer)

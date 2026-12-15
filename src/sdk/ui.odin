@@ -2,6 +2,7 @@ package sdk
 
 import "base:intrinsics"
 import "base:runtime"
+import "core:fmt"
 import "core:math"
 import "core:mem"
 import "core:log"
@@ -893,6 +894,24 @@ ui_drop_down_param :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_is_
 	ui_drop_down(ctx, choices, ParamBinding{param_idx})
 }
 
+ui_zoom_drop_down :: proc(ctx: ^UIContext, loc := #caller_location) {
+	levels := resolve_view_config(plugin_api().get_plugin_descriptor().view).zoom_levels
+	labels: [ZOOM_LEVELS_MAX]string
+	zoom := ui_zoom(ctx.plugin)
+	count := 0
+	selected: f32
+	for level, i in levels {
+		if level <= 0 do break
+		labels[i] = fmt.aprintf("%d%%", int(math.round(level * 100)), allocator = _ui_frame_alloc(ctx))
+		if abs(level - zoom) < abs(levels[int(selected)] - zoom) do selected = f32(i)
+		count += 1
+	}
+	if count < 2 do return
+	before := selected
+	ui_drop_down(ctx, labels[:count], FloatBinding{&selected, 0, f32(count - 1)}, loc)
+	if selected != before do ui_set_zoom(ctx.plugin, levels[int(math.round(selected))])
+}
+
 ui_toggle :: proc(ctx: ^UIContext, binding: ToggleBinding, loc := #caller_location) {
 	comp := ui_open_component(ctx, loc)
 	on: bool
@@ -1132,7 +1151,10 @@ ui_close_component :: proc(ctx: ^UIContext) {
 }
 
 ui_frame_begin :: proc(ctx: ^UIContext) {
+	zoom := ui_zoom(ctx.plugin)
 	ctx.mouse = ctx.plugin.mouse
+	ctx.mouse.pos /= zoom
+	ctx.mouse.scroll_delta /= zoom
 	ctx.keys = ctx.plugin.keys
 	_ui_hit_test(ctx)
 	_ui_update_edit(ctx)
@@ -1155,7 +1177,7 @@ ui_frame_begin :: proc(ctx: ^UIContext) {
 	ctx.frame_counter += 1
 	ctx.root = ui_alloc_component(ctx)
 	size := ctx.plugin.host.platform.get_size(ctx.plugin.host.renderer)
-	ui_set_root_size(ctx, f32(size.logical_width), f32(size.logical_height))
+	ui_set_root_size(ctx, f32(size.logical_width) / zoom, f32(size.logical_height) / zoom)
 	ctx.current_component = ctx.root
 }
 
@@ -1178,7 +1200,7 @@ ui_frame_end :: proc(ctx: ^UIContext) {
 
 // Endpoint-round to physical pixels so siblings stay flush
 ui_snap_components_to_pixels :: proc(ctx: ^UIContext) {
-	s := ctx.plugin.host.platform.get_size(ctx.plugin.host.renderer).scale_factor
+	s := ctx.plugin.host.platform.get_size(ctx.plugin.host.renderer).scale_factor * ui_zoom(ctx.plugin)
 	it := ui_iterate_pre_order(ctx)
 	for c in ui_next_pre_order(&it) {
 		x0 := math.round(c.calc_bounds.x * s) / s
