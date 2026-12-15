@@ -389,8 +389,8 @@ facet_run_analysis :: proc(plug: ^sdk.PluginController) {
 	}
 }
 
-draw_canvas_frame :: proc(ctx: ^sdk.UIContext, comp: ^sdk.Component) {
-	sdk.draw_rect(ctx.plugin.draw, comp.calc_bounds, {border = {80, 80, 80, 255}, border_width = 1.2}, 10)
+draw_canvas_frame :: proc(d: ^sdk.DrawContext, p: ^sdk.PaintArgs) {
+	sdk.draw_rect(d, sdk.RectF32{0, 0, p.size.x, p.size.y}, {border = {80, 80, 80, 255}, border_width = 1.2}, 10)
 }
 
 spectrum_x :: #force_inline proc(bounds: sdk.RectF32, freq, log_span: f32) -> f32 {
@@ -401,10 +401,10 @@ spectrum_y :: #force_inline proc(bounds: sdk.RectF32, db: f32) -> f32 {
 	return bounds.y + bounds.h * (1 - clamp((db - DB_FLOOR) / (DB_TOP - DB_FLOOR), 0, 1))
 }
 
-draw_spectrum_analyzer_canvas :: proc(ctx: ^sdk.UIContext, comp: ^sdk.Component, data: rawptr) {
-	draw_canvas_frame(ctx, comp)
-	bounds := comp.calc_bounds
-	a := cast(^AnalysisFrame)data
+draw_spectrum_analyzer_canvas :: proc(d: ^sdk.DrawContext, p: ^sdk.PaintArgs) {
+	draw_canvas_frame(d, p)
+	bounds := sdk.RectF32{0, 0, p.size.x, p.size.y}
+	a := cast(^AnalysisFrame)p.user
 	if a == nil || a.sample_rate <= 0 do return
 
 	SPECTRUM_OFFSET_X :: 12
@@ -426,20 +426,20 @@ draw_spectrum_analyzer_canvas :: proc(ctx: ^sdk.UIContext, comp: ^sdk.Component,
 			f := decade.f * f32(k)
 			if f >= FMAX do break
 			x := spectrum_x(bounds, f, log_span)
-			sdk.draw_line(ctx.plugin.draw, {x, bounds.y}, {x, bounds.y + bounds.h}, 1, {fill = GRID_COLOR})
+			sdk.draw_line(d, {x, bounds.y}, {x, bounds.y + bounds.h}, 1, {fill = GRID_COLOR})
 		}
 		x := spectrum_x(bounds, decade.f, log_span)
-		text_w := sdk.draw_measure_text(ctx.plugin.draw, decade.label, LABEL_SIZE).x
-		sdk.draw_text(ctx.plugin.draw, decade.label, {x - text_w / 2, bounds.y + bounds.h + 1}, color = LABEL_COLOR, size = LABEL_SIZE)
+		text_w := sdk.draw_measure_text(d, decade.label, LABEL_SIZE).x
+		sdk.draw_text(d, decade.label, {x - text_w / 2, bounds.y + bounds.h + 1}, color = LABEL_COLOR, size = LABEL_SIZE)
 	}
 
 	// dBFS gridlines and labels every 20db
 	for db := DB_TOP; db >= DB_FLOOR; db -= 20 {
 		y := spectrum_y(bounds, db)
-		if db != DB_TOP do sdk.draw_line(ctx.plugin.draw, {bounds.x, y}, {bounds.x + bounds.w, y}, 1, {fill = GRID_COLOR})
+		if db != DB_TOP do sdk.draw_line(d, {bounds.x, y}, {bounds.x + bounds.w, y}, 1, {fill = GRID_COLOR})
 		if db != DB_FLOOR {
 			s := fmt.tprintf("%d", int(db))
-			sdk.draw_text(ctx.plugin.draw, s, {bounds.x + 2, y}, color = LABEL_COLOR, size = LABEL_SIZE)
+			sdk.draw_text(d, s, {bounds.x + 2, y}, color = LABEL_COLOR, size = LABEL_SIZE)
 		}
 	}
 
@@ -450,12 +450,12 @@ draw_spectrum_analyzer_canvas :: proc(ctx: ^sdk.UIContext, comp: ^sdk.Component,
 	legend_w: f32
 	for t in 0 ..< a.fft_num_traces {
 		if t > 0 do legend_w += LEGEND_GAP
-		legend_w += sdk.draw_measure_text(ctx.plugin.draw, styles[t].label, LABEL_SIZE).x
+		legend_w += sdk.draw_measure_text(d, styles[t].label, LABEL_SIZE).x
 	}
 	lx := bounds.x + (bounds.w - legend_w) / 2
 	for t in 0 ..< a.fft_num_traces {
-		sdk.draw_text(ctx.plugin.draw, styles[t].label, {lx, bounds.y + 1}, styles[t].color, LABEL_SIZE)
-		lx += sdk.draw_measure_text(ctx.plugin.draw, styles[t].label, LABEL_SIZE).x + LEGEND_GAP
+		sdk.draw_text(d, styles[t].label, {lx, bounds.y + 1}, styles[t].color, LABEL_SIZE)
+		lx += sdk.draw_measure_text(d, styles[t].label, LABEL_SIZE).x + LEGEND_GAP
 	}
 
 	// Interpolate between bins using catmull-rom when bins are at least SMOOTH_MIN_BIN_PX apart
@@ -506,14 +506,14 @@ draw_spectrum_analyzer_canvas :: proc(ctx: ^sdk.UIContext, comp: ^sdk.Component,
 			append(&pts, sdk.Vec2f{spectrum_x(bounds, freq, log_span), spectrum_y(bounds, a.fft_smooth_db[c][i])})
 		}
 
-		sdk.draw_set_blend_mode(ctx.plugin.draw, .Max)
-		if len(pts) >= 2 do sdk.draw_polyline(ctx.plugin.draw, pts[:], 1.8, {fill = styles[c].color})
-		sdk.draw_set_blend_mode(ctx.plugin.draw, .Normal)
+		sdk.draw_set_blend_mode(d, .Max)
+		if len(pts) >= 2 do sdk.draw_polyline(d, pts[:], 1.8, {fill = styles[c].color})
+		sdk.draw_set_blend_mode(d, .Normal)
 	}
 
 	// frequency and dB readout at the mouse position (respects floating popups above the canvas)
-	mp := ctx.mouse.pos
-	if sdk.ui_is_hovered(ctx, comp) && mp.x >= bounds.x && mp.x < bounds.x + bounds.w && mp.y >= bounds.y && mp.y < bounds.y + bounds.h {
+	mp := p.mouse
+	if .Hover in p.state && mp.x >= bounds.x && mp.x < bounds.x + bounds.w && mp.y >= bounds.y && mp.y < bounds.y + bounds.h {
 		freq := FMIN * math.pow(f32(10), log_span * (mp.x - bounds.x) / bounds.w)
 		db := DB_TOP - (mp.y - bounds.y) / bounds.h * (DB_TOP - DB_FLOOR)
 		s: string
@@ -522,10 +522,10 @@ draw_spectrum_analyzer_canvas :: proc(ctx: ^sdk.UIContext, comp: ^sdk.Component,
 		} else {
 			s = fmt.tprintf("%.0f Hz  %.1f dB", freq, db)
 		}
-		tsz := sdk.draw_measure_text(ctx.plugin.draw, s, LABEL_SIZE)
+		tsz := sdk.draw_measure_text(d, s, LABEL_SIZE)
 		tx := clamp(mp.x + 14, bounds.x, bounds.x + bounds.w - tsz.x)
 		ty := clamp(mp.y - tsz.y - 6, bounds.y, bounds.y + bounds.h - tsz.y)
-		sdk.draw_text(ctx.plugin.draw, s, {tx, ty}, CONTROL_TEXT_COLOR, LABEL_SIZE)
+		sdk.draw_text(d, s, {tx, ty}, CONTROL_TEXT_COLOR, LABEL_SIZE)
 	}
 }
 
@@ -533,36 +533,35 @@ trail_alpha :: #force_inline proc(t: f32) -> f32 {
 	return t * t * t
 }
 
-draw_goniometer_canvas :: proc(ctx: ^sdk.UIContext, comp: ^sdk.Component, data: rawptr) {
-	draw_canvas_frame(ctx, comp)
+draw_goniometer_canvas :: proc(d: ^sdk.DrawContext, p: ^sdk.PaintArgs) {
+	draw_canvas_frame(d, p)
 
-	bounds := comp.calc_bounds
-	a := cast(^AnalysisFrame)data
+	bounds := sdk.RectF32{0, 0, p.size.x, p.size.y}
+	a := cast(^AnalysisFrame)p.user
 	if a == nil do return
 
 	cx := bounds.x + bounds.w / 2
 	cy := bounds.y + bounds.h / 2
 
 	SQRT_HALF :: f32(0.70710678)
-	dc := ctx.plugin.draw
 
-	m_plus := sdk.draw_measure_text(dc, "+M", LABEL_SIZE)
-	m_minus := sdk.draw_measure_text(dc, "-M", LABEL_SIZE)
-	s_plus := sdk.draw_measure_text(dc, "+S", LABEL_SIZE)
-	s_minus := sdk.draw_measure_text(dc, "-S", LABEL_SIZE)
-	l_size := sdk.draw_measure_text(dc, "L", LABEL_SIZE)
-	r_size := sdk.draw_measure_text(dc, "R", LABEL_SIZE)
+	m_plus := sdk.draw_measure_text(d, "+M", LABEL_SIZE)
+	m_minus := sdk.draw_measure_text(d, "-M", LABEL_SIZE)
+	s_plus := sdk.draw_measure_text(d, "+S", LABEL_SIZE)
+	s_minus := sdk.draw_measure_text(d, "-S", LABEL_SIZE)
+	l_size := sdk.draw_measure_text(d, "L", LABEL_SIZE)
+	r_size := sdk.draw_measure_text(d, "R", LABEL_SIZE)
 
 	radius_v := bounds.h * 0.5 - m_plus.y - LABEL_PAD
 	radius_h := bounds.w * 0.5 - max(s_plus.x, s_minus.x) - LABEL_PAD * 2
 	radius := min(radius_v, radius_h)
 	diag := radius * SQRT_HALF
 
-	sdk.draw_circle(dc, {cx, cy}, radius, {border = GRID_COLOR, border_width = 1})
-	sdk.draw_line(dc, {cx, cy - radius}, {cx, cy + radius}, 1, {fill = GRID_COLOR})
-	sdk.draw_line(dc, {cx - radius, cy}, {cx + radius, cy}, 1, {fill = GRID_COLOR})
-	sdk.draw_line(dc, {cx - diag, cy - diag}, {cx + diag, cy + diag}, 1, {fill = GRID_COLOR})
-	sdk.draw_line(dc, {cx + diag, cy - diag}, {cx - diag, cy + diag}, 1, {fill = GRID_COLOR})
+	sdk.draw_circle(d, {cx, cy}, radius, {border = GRID_COLOR, border_width = 1})
+	sdk.draw_line(d, {cx, cy - radius}, {cx, cy + radius}, 1, {fill = GRID_COLOR})
+	sdk.draw_line(d, {cx - radius, cy}, {cx + radius, cy}, 1, {fill = GRID_COLOR})
+	sdk.draw_line(d, {cx - diag, cy - diag}, {cx + diag, cy + diag}, 1, {fill = GRID_COLOR})
+	sdk.draw_line(d, {cx + diag, cy - diag}, {cx - diag, cy + diag}, 1, {fill = GRID_COLOR})
 
 	scale := radius * a.gonio_gain
 
@@ -576,22 +575,22 @@ draw_goniometer_canvas :: proc(ctx: ^sdk.UIContext, comp: ^sdk.Component, data: 
 			y := cy - (l + r) * SQRT_HALF * scale
 			alpha := trail_alpha(f32(k) * inv_n)
 			col := sdk.ColorU8{150, 100, 150, u8(alpha * 255)}
-			sdk.draw_line(dc, {x, y}, {x, y}, 2, {fill = col})
+			sdk.draw_line(d, {x, y}, {x, y}, 2, {fill = col})
 		}
 	}
 
-	sdk.draw_text(dc, "+M", {cx - m_plus.x / 2, cy - radius - m_plus.y - LABEL_PAD}, LABEL_COLOR, LABEL_SIZE)
-	sdk.draw_text(dc, "-M", {cx - m_minus.x / 2, cy + radius + LABEL_PAD}, LABEL_COLOR, LABEL_SIZE)
-	sdk.draw_text(dc, "+S", {cx + radius + LABEL_PAD, cy - s_plus.y / 2}, LABEL_COLOR, LABEL_SIZE)
-	sdk.draw_text(dc, "-S", {cx - radius - s_minus.x - LABEL_PAD, cy - s_minus.y / 2}, LABEL_COLOR, LABEL_SIZE)
-	sdk.draw_text(dc, "L", {cx - diag - l_size.x - LABEL_PAD, cy - diag - l_size.y - LABEL_PAD}, LABEL_COLOR, LABEL_SIZE)
-	sdk.draw_text(dc, "R", {cx + diag + LABEL_PAD, cy - diag - r_size.y - LABEL_PAD}, LABEL_COLOR, LABEL_SIZE)
+	sdk.draw_text(d, "+M", {cx - m_plus.x / 2, cy - radius - m_plus.y - LABEL_PAD}, LABEL_COLOR, LABEL_SIZE)
+	sdk.draw_text(d, "-M", {cx - m_minus.x / 2, cy + radius + LABEL_PAD}, LABEL_COLOR, LABEL_SIZE)
+	sdk.draw_text(d, "+S", {cx + radius + LABEL_PAD, cy - s_plus.y / 2}, LABEL_COLOR, LABEL_SIZE)
+	sdk.draw_text(d, "-S", {cx - radius - s_minus.x - LABEL_PAD, cy - s_minus.y / 2}, LABEL_COLOR, LABEL_SIZE)
+	sdk.draw_text(d, "L", {cx - diag - l_size.x - LABEL_PAD, cy - diag - l_size.y - LABEL_PAD}, LABEL_COLOR, LABEL_SIZE)
+	sdk.draw_text(d, "R", {cx + diag + LABEL_PAD, cy - diag - r_size.y - LABEL_PAD}, LABEL_COLOR, LABEL_SIZE)
 }
 
-draw_hilbert_canvas :: proc(ctx: ^sdk.UIContext, comp: ^sdk.Component, data: rawptr) {
-	draw_canvas_frame(ctx, comp)
-	bounds := comp.calc_bounds
-	a := cast(^AnalysisFrame)data
+draw_hilbert_canvas :: proc(d: ^sdk.DrawContext, p: ^sdk.PaintArgs) {
+	draw_canvas_frame(d, p)
+	bounds := sdk.RectF32{0, 0, p.size.x, p.size.y}
+	a := cast(^AnalysisFrame)p.user
 	if a == nil do return
 
 	cx := bounds.x + bounds.w / 2
@@ -610,18 +609,18 @@ draw_hilbert_canvas :: proc(ctx: ^sdk.UIContext, comp: ^sdk.Component, data: raw
 		p0 := a.hilbert_trail[(start + k) % HILBERT_TRAIL_SIZE]
 		p1 := a.hilbert_trail[(start + k + 1) % HILBERT_TRAIL_SIZE]
 		opacity := trail_alpha(f32(k + 1) * inv_n)
-		col := sdk.color_u8_lerp(ctx.theme.bg, trace_color, opacity)
+		col := sdk.color_u8_lerp(p.theme.bg, trace_color, opacity)
 		x0 := cx + real(p0) * scale
 		y0 := cy - imag(p0) * scale
 		x1 := cx + real(p1) * scale
 		y1 := cy - imag(p1) * scale
-		sdk.draw_line(ctx.plugin.draw, {x0, y0}, {x1, y1}, thickness, {fill = col})
+		sdk.draw_line(d, {x0, y0}, {x1, y1}, thickness, {fill = col})
 	}
 }
 
-draw_meter_canvas :: proc(ctx: ^sdk.UIContext, comp: ^sdk.Component, data: rawptr) {
-	bounds := comp.calc_bounds
-	a := cast(^AnalysisFrame)data
+draw_meter_canvas :: proc(d: ^sdk.DrawContext, p: ^sdk.PaintArgs) {
+	bounds := sdk.RectF32{0, 0, p.size.x, p.size.y}
+	a := cast(^AnalysisFrame)p.user
 	if a == nil do return
 
 	METER_OFFSET_X :: 22
@@ -646,9 +645,9 @@ draw_meter_canvas :: proc(ctx: ^sdk.UIContext, comp: ^sdk.Component, data: rawpt
 	for db := MAX_DB; db >= MIN_DB; db -= 6 {
 		y := bounds.y + bounds.h * (1 - (db - MIN_DB) / (MAX_DB - MIN_DB))
 		s := fmt.tprintf("%d", int(db))
-		tsz := sdk.draw_measure_text(ctx.plugin.draw, s, METER_LABEL_SIZE)
-		sdk.draw_text(ctx.plugin.draw, s, {bounds.x - tsz.x - 4, y - tsz.y / 2}, color = LABEL_COLOR, size = METER_LABEL_SIZE)
-		sdk.draw_line(ctx.plugin.draw, {bounds.x, y}, {bounds.x + bounds.w, y}, 1, {fill = GRID_COLOR})
+		tsz := sdk.draw_measure_text(d, s, METER_LABEL_SIZE)
+		sdk.draw_text(d, s, {bounds.x - tsz.x - 4, y - tsz.y / 2}, color = LABEL_COLOR, size = METER_LABEL_SIZE)
+		sdk.draw_line(d, {bounds.x, y}, {bounds.x + bounds.w, y}, 1, {fill = GRID_COLOR})
 	}
 
 	// Peak first, RMS on top
@@ -664,7 +663,7 @@ draw_meter_canvas :: proc(ctx: ^sdk.UIContext, comp: ^sdk.Component, data: rawpt
 				h := pix_per_db * (top_db - prev_db)
 				y := bounds.y + bounds.h - pix_per_db * (top_db - MIN_DB)
 				color := is_peak ? seg.peak_color : seg.rms_color
-				sdk.draw_rect(ctx.plugin.draw, {x, y, meter_w, h}, {fill = color}, 2)
+				sdk.draw_rect(d, {x, y, meter_w, h}, {fill = color}, 2)
 				prev_db = seg.top_db
 			}
 		}
@@ -683,7 +682,7 @@ draw_meter_canvas :: proc(ctx: ^sdk.UIContext, comp: ^sdk.Component, data: rawpt
 		}
 		x := bounds.x + f32(c) * (meter_w + METER_SPACING_PX)
 		y := bounds.y + bounds.h - pix_per_db * (dbs - MIN_DB)
-		sdk.draw_rect(ctx.plugin.draw, {x, y - PEAK_TICK_H / 2, meter_w, PEAK_TICK_H}, {fill = col}, 1)
+		sdk.draw_rect(d, {x, y - PEAK_TICK_H / 2, meter_w, PEAK_TICK_H}, {fill = col}, 1)
 	}
 }
 
@@ -777,7 +776,7 @@ facet_setup_controller :: proc(plug: ^sdk.PluginController) -> rawptr {
 	theme.control_h = LABEL_SIZE + 8
 	theme.raised.a = CONTROL_BG_ALPHA
 	theme.overlay.a = CONTROL_BG_ALPHA
-	theme.menu.colors[.FillSelected] = CONTROL_HOVER_COLOR
+	theme.menu_item.colors[.FillSelected] = CONTROL_HOVER_COLOR
 	theme.text = CONTROL_TEXT_COLOR
 	theme.border = GRID_COLOR
 	sdk.ui_set_theme(plug.ui, theme)

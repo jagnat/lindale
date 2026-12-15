@@ -33,10 +33,12 @@ PaintArgs :: struct {
 	text_size: f32,
 	text_align: AlignX,
 	state: bit_set[WidgetState],
-	hover_t, active_t: f32, // animated 0..1
+	hover_t, active_t, value_t: f32, // animated 0..1
 	vertical: bool,
+	mouse: Vec2f,
 	theme: ^Theme,
-	painter: ^Painter, // for its colors and params
+	painter: ^Painter, // for its colors and params, nil for canvases
+	user: rawptr, // canvas data
 }
 
 PaintProc :: proc(d: ^DrawContext, p: ^PaintArgs)
@@ -74,7 +76,7 @@ Theme :: struct {
 	text_role: TextRole,
 	drag_pixels: f32,
 
-	panel, popup, label, button, knob, slider, toggle, drop_down, menu: Painter,
+	panel, popup, label, button, knob, slider, toggle, drop_down, menu_item: Painter,
 }
 
 KNOB_ARC_DEFAULT :: KnobArc{
@@ -313,14 +315,6 @@ Signal :: struct {
 	mods: b.KeyModifierSet,
 }
 
-ComponentType :: enum {
-	None,
-	Toggle,
-	Canvas,
-	DropDown,
-	DropDownItem,
-}
-
 FloatBinding :: struct {
 	val: ^f32,
 	min, max: f32,
@@ -344,38 +338,7 @@ ToggleBinding :: union {
 	ParamBinding,
 }
 
-ToggleData :: struct {
-	binding: ToggleBinding,
-}
-
-CanvasData :: struct {
-	draw_proc: proc(ctx: ^UIContext, this: ^Component, data: rawptr),
-	data: rawptr
-}
-
-DropDownData :: struct {
-	choices: []string,
-	binding: ValueBinding,
-}
-
-DropDownItemData :: struct {
-	owner_id: Id,
-	index: int,
-	count: int,
-	text: string,
-	selected: bool,
-	binding: ValueBinding,
-}
-
-ComponentData :: union {
-	ToggleData,
-	CanvasData,
-	DropDownData,
-	DropDownItemData,
-}
-
 Component :: struct {
-	type: ComponentType,
 	id: Id,
 	interactive: bool, // set by ui_signal
 	layout: Layout,
@@ -388,6 +351,7 @@ Component :: struct {
 	in_floating: bool, // cached during layout for O(1) draw-order checks
 	float: FloatPlacement,
 	blocks_input: bool, // swallows hover for anything underneath
+	clip: bool, // scissors its painter to its bounds
 
 	// sized at frame end, widths before heights
 	calc_bounds: RectF32,
@@ -402,8 +366,6 @@ Component :: struct {
 	retained: ^Retained, // interactive components only, valid until the sweep at frame end
 	paint: PaintProc, // nil = nothing drawn
 	paint_args: PaintArgs,
-
-	data: ComponentData,
 }
 
 ComponentIterator :: struct {
@@ -683,20 +645,17 @@ ui_spacer_on_main_axis :: proc(ctx: ^UIContext, sizing: AxisSizing) {
 	ui_close_component(ctx)
 }
 
-// grows on both axes by default
-ui_canvas :: proc(ctx: ^UIContext, draw_proc: proc(ctx: ^UIContext, this: ^Component, data: rawptr), data: rawptr, loc := #caller_location) -> Signal {
+// grows on both axes by default, paint gets user as p.user
+ui_canvas :: proc(ctx: ^UIContext, paint: PaintProc, user: rawptr, loc := #caller_location) -> Signal {
 	comp := ui_open_component(ctx, loc)
-	comp.type = .Canvas
 	sig := ui_signal(ctx, comp)
-	comp.data = CanvasData{draw_proc, data}
+	comp.paint = paint
+	comp.paint_args.user = user
+	comp.clip = true
 	comp.layout.w = ui_grow()
 	comp.layout.h = ui_grow()
 	ui_close_component(ctx)
 	return sig
-}
-
-ui_is_hovered :: proc(ctx: ^UIContext, comp: ^Component) -> bool {
-	return comp != nil && comp.interactive && ctx.hovered_id == comp.id
 }
 
 ui_label :: proc(ctx: ^UIContext, text: string, size: f32 = 0, text_align: AlignX = .Left) {
@@ -783,7 +742,6 @@ ui_slider_h_param_labeled :: proc(ctx: ^UIContext, param: $P) where intrinsics.t
 
 ui_drop_down :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, loc := #caller_location) {
 	box := ui_open_component(ctx, loc)
-	box.type = .DropDown
 	if ui_signal(ctx, box).pressed do ctx.open_popup_id = 0 if ctx.open_popup_id == box.id else box.id
 	open := ctx.open_popup_id == box.id
 	t := ui_theme(ctx)
@@ -794,10 +752,13 @@ ui_drop_down :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, 
 	item_w := widest + t.pad * 3
 	box.layout.w = ui_fixed(item_w + t.control_h / 3 + t.pad)
 	box.layout.h = ui_fixed(t.control_h)
-	box.data = DropDownData{choices = choices, binding = binding}
+	selected := binding_norm_to_index(ctx, binding, len(choices))
+	if len(choices) > 0 do box.paint_args.text = choices[clamp(selected, 0, len(choices) - 1)]
+	box.paint_args.text_size = t.text_size[t.text_role]
+	if open do box.paint_args.state += {.Open}
+	_ui_set_painter(box, &t.drop_down, paint_drop_down)
 
 	if open {
-		selected := binding_norm_to_index(ctx, binding, len(choices))
 		popup := ui_open_component(ctx)
 		_ui_set_painter(popup, &t.popup, paint_popup)
 		popup.layout = {dir = .Vertical, padding = ui_pad(t.gap)}
@@ -807,7 +768,6 @@ ui_drop_down :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, 
 
 		for choice, i in choices {
 			item := ui_open_component(ctx)
-			item.type = .DropDownItem
 			// release counts even if the press was on the drop down, so press drag release picks
 			if ui_signal(ctx, item).hovered && .Left in ctx.mouse.released {
 				binding_begin_edit(ctx, binding)
@@ -817,14 +777,10 @@ ui_drop_down :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, 
 			}
 			item.layout.w = ui_fixed(item_w)
 			item.layout.h = ui_fixed(t.control_h)
-			item.data = DropDownItemData {
-				owner_id = box.id,
-				index = i,
-				count = len(choices),
-				text = choice,
-				selected = i == selected,
-				binding = binding,
-			}
+			item.paint_args.text = choice
+			item.paint_args.text_size = t.text_size[t.text_role]
+			if i == selected do item.paint_args.state += {.Selected}
+			_ui_set_painter(item, &t.menu_item, paint_menu_item)
 			ui_close_component(ctx)
 		}
 		ui_close_component(ctx)
@@ -854,22 +810,28 @@ ui_drop_down_param :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_is_
 
 ui_toggle :: proc(ctx: ^UIContext, binding: ToggleBinding, loc := #caller_location) {
 	comp := ui_open_component(ctx, loc)
-	comp.type = .Toggle
+	on: bool
+	switch v in binding {
+	case ToggleBoolBinding: on = v.val^
+	case ParamBinding: on = param_get_normalized(ctx.plugin, v.param_idx) >= 0.5
+	}
 	if ui_signal(ctx, comp).clicked {
+		on = !on
 		switch v in binding {
 		case ToggleBoolBinding:
-			v.val^ = !v.val^
+			v.val^ = on
 		case ParamBinding:
-			on := param_get_normalized(ctx.plugin, v.param_idx) >= 0.5
 			param_begin_edit(ctx.plugin, v.param_idx)
-			param_set_normalized(ctx.plugin, v.param_idx, 0 if on else 1)
+			param_set_normalized(ctx.plugin, v.param_idx, 1 if on else 0)
 			param_end_edit(ctx.plugin, v.param_idx)
 		}
 	}
-	size := ui_theme(ctx).toggle.size
-	comp.layout.w = ui_fixed(size.x)
-	comp.layout.h = ui_fixed(size.y)
-	comp.data = ToggleData{binding = binding}
+	t := ui_theme(ctx)
+	comp.layout.w = ui_fixed(t.toggle.size.x)
+	comp.layout.h = ui_fixed(t.toggle.size.y)
+	comp.paint_args.value = 1 if on else 0
+	comp.paint_args.value_t = ui_animate(ctx, comp.id, comp.paint_args.value, 18)
+	_ui_set_painter(comp, &t.toggle, paint_toggle)
 	ui_close_component(ctx)
 }
 
@@ -1475,10 +1437,10 @@ _paint_box :: proc(d: ^DrawContext, p: ^PaintArgs, fill: ColorU8) {
 	}, t.radius)
 }
 
-// Fill eased toward FillHover, FillActive while held
+// Fill eased toward FillHover, FillActive while held or open
 _paint_state_fill :: proc(p: ^PaintArgs, fill: ColorU8) -> ColorU8 {
 	t, pt := p.theme, p.painter
-	if .Active in p.state do return paint_color(t, pt, .FillActive, fill)
+	if .Active in p.state || .Open in p.state do return paint_color(t, pt, .FillActive, fill)
 	return color_u8_lerp(paint_color(t, pt, .Fill, fill), paint_color(t, pt, .FillHover, fill), p.hover_t)
 }
 
@@ -1538,119 +1500,67 @@ paint_knob :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	draw_line(d, center + dir * 2, center + dir * (radius - arc.arc_width - 4), arc.track_width, {fill = color})
 }
 
+paint_toggle :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	MARGIN :: 3
+	t, pt := p.theme, p.painter
+	r := p.size.y / 2
+	fill := color_u8_lerp(paint_color(t, pt, .Track, t.accent), paint_color(t, pt, .Fill, t.accent), p.value_t)
+	draw_rect(d, {0, 0, p.size.x, p.size.y}, {fill = fill}, r)
+	draw_circle(d, {r + (p.size.x - p.size.y) * p.value_t, r}, r - MARGIN, {fill = t.on_accent})
+}
+
+paint_drop_down :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	t, pt := p.theme, p.painter
+	fill := t.raised
+	draw_rect(d, {0, 0, p.size.x, p.size.y}, {
+		fill = _paint_state_fill(p, fill),
+		border = paint_color(t, pt, .Border, fill),
+		border_width = t.stroke,
+	}, t.radius)
+	text_color := paint_color(t, pt, .Text, fill)
+	text_h := draw_measure_text(d, p.text, p.text_size).y
+	draw_text(d, p.text, {t.pad, (p.size.y - text_h) * 0.5}, text_color, p.text_size)
+	cs := t.control_h / 3
+	cx := p.size.x - t.pad - cs * 0.5
+	cy := p.size.y * 0.5
+	tip := cs * 0.25 * (-1 if .Open in p.state else 1)
+	mid := Vec2f{cx, cy + tip}
+	draw_line(d, {cx - cs * 0.5, cy - tip}, mid, 1.5, {fill = text_color})
+	draw_line(d, mid, {cx + cs * 0.5, cy - tip}, 1.5, {fill = text_color})
+}
+
+paint_menu_item :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	t, pt := p.theme, p.painter
+	if .Hover in p.state {
+		draw_rect(d, {0, 0, p.size.x, p.size.y}, {fill = paint_color(t, pt, .FillSelected, t.overlay)}, t.radius * 0.5)
+	}
+	text_color := paint_color(t, pt, .Text, t.overlay)
+	text_h := draw_measure_text(d, p.text, p.text_size).y
+	draw_text(d, p.text, {t.pad * 1.5, (p.size.y - text_h) * 0.5}, text_color, p.text_size)
+	if .Selected in p.state do draw_circle(d, {t.pad * 0.75, p.size.y * 0.5}, p.text_size * 0.15, {fill = text_color})
+}
+
 ui_generate_draw_calls :: proc(ctx: ^UIContext) {
+	d := ctx.plugin.draw
 	it := ui_iterate_draw_order(ctx)
-
 	for c in ui_next_draw_order(&it) {
-		if c == ctx.root do continue // Skip root node
-		theme := _comp_theme(ctx, c)
-		if c.paint != nil {
-			a := &c.paint_args
-			a.size = {c.calc_bounds.w, c.calc_bounds.h}
-			a.theme = theme
-			if r := c.retained; r != nil {
-				a.hover_t = r.hover_t
-				a.active_t = r.active_t
-			}
-			if c.interactive && c.id == ctx.hovered_id do a.state += {.Hover}
-			if c.interactive && c.id == ctx.active_id do a.state += {.Active}
-			draw_push_offset(ctx.plugin.draw, {c.calc_bounds.x, c.calc_bounds.y})
-			c.paint(ctx.plugin.draw, a)
-			draw_pop_transform(ctx.plugin.draw)
-			continue
+		if c.paint == nil do continue
+		bounds := c.calc_bounds
+		a := &c.paint_args
+		a.size = {bounds.w, bounds.h}
+		a.mouse = ctx.mouse.pos - {bounds.x, bounds.y}
+		a.theme = _comp_theme(ctx, c)
+		if r := c.retained; r != nil {
+			a.hover_t = r.hover_t
+			a.active_t = r.active_t
 		}
-		#partial switch c.type {
-			case .Toggle: {
-				bounds := c.calc_bounds
-				d := c.data.(ToggleData) or_continue
-				p := &theme.toggle
-
-				on: bool
-				switch v in d.binding {
-				case ToggleBoolBinding:
-					on = v.val^
-				case ParamBinding:
-					on = param_get_normalized(ctx.plugin, v.param_idx) >= 0.5
-				}
-
-				t := ui_animate(ctx, c.id, f32(1) if on else f32(0), 18)
-				bg_color := color_u8_lerp(paint_color(theme, p, .Track, theme.accent), paint_color(theme, p, .Fill, theme.accent), t)
-				pill_rad := bounds.h / 2
-				// Pill background
-				draw_rect(ctx.plugin.draw, bounds, {fill = bg_color}, pill_rad)
-				// Thumb circle
-				MARGIN :: 3
-				thumb_r := pill_rad - MARGIN
-				thumb_x := bounds.x + MARGIN + thumb_r + (bounds.w - bounds.h) * t
-				thumb_y := bounds.y + pill_rad
-				draw_circle(ctx.plugin.draw, {thumb_x, thumb_y}, thumb_r, {fill = theme.on_accent})
-			}
-			case .Canvas: {
-				d := c.data.(CanvasData) or_continue
-				cb := c.calc_bounds
-				draw_push_scissor(ctx.plugin.draw, cb)
-				if d.draw_proc != nil do d.draw_proc(ctx, c, d.data)
-				draw_pop_scissor(ctx.plugin.draw)
-			}
-			case .DropDown: {
-				bounds := c.calc_bounds
-				d := c.data.(DropDownData) or_continue
-				p := &theme.drop_down
-				fill := theme.raised
-
-				hover_t := c.retained.hover_t
-				bg_color := color_u8_lerp(paint_color(theme, p, .Fill, fill), paint_color(theme, p, .FillHover, fill), hover_t)
-				if ctx.open_popup_id == c.id do bg_color = paint_color(theme, p, .FillActive, fill)
-
-				draw_rect(ctx.plugin.draw, bounds, {
-					fill = bg_color,
-					border = paint_color(theme, p, .Border, fill),
-					border_width = theme.stroke,
-				}, theme.radius)
-
-				text_color := paint_color(theme, p, .Text, fill)
-				idx := binding_norm_to_index(ctx, d.binding, len(d.choices))
-				if len(d.choices) > 0 {
-					size := theme.text_size[theme.text_role]
-					text := d.choices[clamp(idx, 0, len(d.choices) - 1)]
-					text_size := draw_measure_text(ctx.plugin.draw, text, size)
-					draw_text(ctx.plugin.draw, text, {
-						bounds.x + theme.pad,
-						bounds.y + (bounds.h - text_size.y) * 0.5,
-					}, text_color, size)
-				}
-
-				cs := theme.control_h / 3
-				cx := bounds.x + bounds.w - theme.pad - cs * 0.5
-				cy := bounds.y + bounds.h * 0.5
-				flip := f32(-1) if ctx.open_popup_id == c.id else f32(1)
-				left := Vec2f{cx - cs * 0.5, cy - cs * 0.25 * flip}
-				mid := Vec2f{cx, cy + cs * 0.25 * flip}
-				right := Vec2f{cx + cs * 0.5, cy - cs * 0.25 * flip}
-				draw_line(ctx.plugin.draw, left, mid, 1.5, {fill = text_color})
-				draw_line(ctx.plugin.draw, mid, right, 1.5, {fill = text_color})
-			}
-			case .DropDownItem: {
-				bounds := c.calc_bounds
-				d := c.data.(DropDownItemData) or_continue
-				p := &theme.menu
-
-				if c.id == ctx.hovered_id {
-					draw_rect(ctx.plugin.draw, bounds, {fill = paint_color(theme, p, .FillSelected, theme.overlay)}, theme.radius * 0.5)
-				}
-
-				size := theme.text_size[theme.text_role]
-				text_color := paint_color(theme, p, .Text, theme.overlay)
-				text_size := draw_measure_text(ctx.plugin.draw, d.text, size)
-				text_y := bounds.y + (bounds.h - text_size.y) * 0.5
-				draw_text(ctx.plugin.draw, d.text, {bounds.x + theme.pad * 1.5, text_y}, text_color, size)
-
-				if d.selected {
-					r := size * 0.15
-					draw_circle(ctx.plugin.draw, {bounds.x + theme.pad * 0.75, bounds.y + bounds.h * 0.5}, r, {fill = text_color})
-				}
-			}
-		}
+		if c.interactive && c.id == ctx.hovered_id do a.state += {.Hover}
+		if c.interactive && c.id == ctx.active_id do a.state += {.Active}
+		draw_push_offset(d, {bounds.x, bounds.y})
+		if c.clip do draw_push_scissor(d, {0, 0, bounds.w, bounds.h})
+		c.paint(d, a)
+		if c.clip do draw_pop_scissor(d)
+		draw_pop_transform(d)
 	}
 }
 

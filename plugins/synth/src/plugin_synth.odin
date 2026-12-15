@@ -464,10 +464,10 @@ synth_draw :: proc(plug: ^sdk.PluginController) {
 		fft_data.sample_rate = f32(plug.processor_peer.audio_processor.sample_rate)
 	}
 
-	scope_draw :: proc(ctx: ^sdk.UIContext, comp: ^sdk.Component, data: rawptr) {
-		fft := cast(^FftData)data
+	scope_draw :: proc(d: ^sdk.DrawContext, p: ^sdk.PaintArgs) {
+		fft := cast(^FftData)p.user
 		if fft == nil do return
-		bounds := comp.calc_bounds
+		bounds := sdk.RectF32{0, 0, p.size.x, p.size.y}
 
 		if fft.sample_rate <= 0 || len(fft.vals) < 2 do return
 
@@ -491,7 +491,7 @@ synth_draw :: proc(plug: ^sdk.PluginController) {
 			n += 1
 		}
 		if n >= 2 {
-			sdk.draw_polyline(ctx.plugin.draw, pts[:n], 1, {fill = {255, 255, 255, 255}})
+			sdk.draw_polyline(d, pts[:n], 1, {fill = {255, 255, 255, 255}})
 		}
 	}
 

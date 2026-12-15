@@ -598,21 +598,21 @@ pokey_paint_timbre_knob :: proc(d: ^sdk.DrawContext, p: ^sdk.PaintArgs) {
 	sdk.draw_line(d, center + dir * body * 0.3, center + dir * (body - 4), 3, {fill = t.accent if .Active in p.state else t.text})
 }
 
-pokey_draw_waveform_canvas :: proc(ctx: ^sdk.UIContext, comp: ^sdk.Component, data: rawptr) {
-	state := cast(^PokeyControlState)data
-	r := comp.calc_bounds
-	sdk.draw_rect(ctx.plugin.draw, r, {border = {80, 80, 80, 255}, border_width = 1.2}, 10)
+pokey_draw_waveform_canvas :: proc(d: ^sdk.DrawContext, p: ^sdk.PaintArgs) {
+	state := cast(^PokeyControlState)p.user
+	r := sdk.RectF32{0, 0, p.size.x, p.size.y}
+	sdk.draw_rect(d, r, {border = {80, 80, 80, 255}, border_width = 1.2}, 10)
 	if state.view_len <= 0 || state.sample_count < 2 do return
 
 	PAD :: 10
 	cols := max(int(r.w - 2 * PAD), 2)
-	pts := make([]sdk.Vec2f, cols, allocator = ctx.plugin.host.frame_allocator)
-	vals := make([]f32, cols, allocator = ctx.plugin.host.frame_allocator)
+	pts := make([]sdk.Vec2f, cols, allocator = d.plugin.host.frame_allocator)
+	vals := make([]f32, cols, allocator = d.plugin.host.frame_allocator)
 	peak: f32 = SCOPE_FULL_SCALE
 	for i in 0 ..< cols {
-		p := state.view_start + state.view_len * f64(i) / f64(cols - 1)
-		j := clamp(int(p), 0, state.sample_count - 2)
-		frac := f32(clamp(p - f64(j), 0, 1))
+		pos := state.view_start + state.view_len * f64(i) / f64(cols - 1)
+		j := clamp(int(pos), 0, state.sample_count - 2)
+		frac := f32(clamp(pos - f64(j), 0, 1))
 		vals[i] = state.sample_buf[j] * (1 - frac) + state.sample_buf[j + 1] * frac
 		peak = max(peak, abs(vals[i]))
 	}
@@ -622,7 +622,7 @@ pokey_draw_waveform_canvas :: proc(ctx: ^sdk.UIContext, comp: ^sdk.Component, da
 			r.y + r.h / 2 - (r.h / 2 - PAD) * vals[i] / peak,
 		}
 	}
-	sdk.draw_polyline(ctx.plugin.draw, pts, 1.5, {fill = ctx.theme.accent})
+	sdk.draw_polyline(d, pts, 1.5, {fill = p.theme.accent})
 }
 
 // Snapshots the latest samples and picks a view window phase-locked to the scope voice's period
