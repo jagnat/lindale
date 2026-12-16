@@ -49,6 +49,7 @@ PaintArgs :: struct {
 	state: bit_set[WidgetState],
 	hover_t, active_t, value_t: f32, // animated 0..1
 	vertical: bool,
+	steps: int, // 0 = continuous
 	mouse: Vec2f,
 	theme: ^Theme,
 	painter: ^Painter, // for its colors and params, nil for canvases
@@ -93,7 +94,7 @@ Theme :: struct {
 	disabled: bool, // widgets ignore input and draw at disabled_alpha
 	drag_pixels: f32,
 
-	panel, popup, label, button, knob, slider, toggle, drop_down, menu_item: Painter,
+	panel, popup, label, button, knob, slider, toggle, drop_down, menu_item, number_box: Painter,
 }
 
 KNOB_ARC_DEFAULT :: KnobArc{
@@ -410,6 +411,7 @@ Component :: struct {
 	theme: ^Theme, // nil = use ctx.theme
 	retained: ^Retained, // interactive components only, valid until the sweep at frame end
 	regions, regions_tail: ^_HitRegion,
+	measured: bool, // ui_size asked, keeps its rect
 	paint: PaintProc, // nil = nothing drawn
 	paint_args: PaintArgs,
 }
@@ -893,7 +895,7 @@ ui_slider_h_param_labeled :: proc(ctx: ^UIContext, param: $P) where intrinsics.t
 	ui_open_composite(ctx, {w = ui_grow(), gap = 5, align_y = .Center})
 	ui_label(ctx, desc.name)
 	ui_slider(ctx, ParamBinding{param_idx}, orientation = .Horizontal)
-	ui_param_value_label(ctx, param_idx, text_align = .Right)
+	ui_value_readout(ctx, ParamBinding{param_idx}, text_align = .Right)
 	ui_close_component(ctx)
 }
 
@@ -1036,13 +1038,14 @@ ui_toggle_param_labeled :: proc(ctx: ^UIContext, param: $P) where intrinsics.typ
 	ui_close_component(ctx)
 }
 
-ui_knob :: proc(ctx: ^UIContext, binding: ValueBinding, loc := #caller_location) {
+// steps 0 takes the param's step count
+ui_knob :: proc(ctx: ^UIContext, binding: ValueBinding, steps := 0, loc := #caller_location) {
 	comp := ui_open_component(ctx, loc)
 	sig := ui_signal(ctx, comp)
 	t := ui_theme(ctx)
-	if _ui_value_drag(ctx, sig, binding) {
-		binding_set_norm(ctx, binding, clamp(ctx.drag_anchor_norm - sig.drag_delta.y / t.drag_pixels, 0, 1))
-	}
+	steps := steps if steps > 0 else _binding_steps(ctx, binding)
+	_ui_vertical_drag(ctx, sig, binding, steps)
+	comp.paint_args.steps = steps
 	size := t.knob.size
 	if fs, ok := t.knob.params.(Filmstrip); ok && size == {} && fs.frames > 0 {
 		size = image_size(ctx.plugin, fs.image)
@@ -1067,7 +1070,7 @@ ui_knob_param_labeled :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_
 	ui_open_composite(ctx, {dir = .Vertical, gap = 4, align_x = .Center})
 	ui_label(ctx, desc.name)
 	ui_knob(ctx, ParamBinding{param_idx})
-	ui_param_value_label(ctx, param_idx)
+	ui_value_readout(ctx, ParamBinding{param_idx})
 	ui_close_component(ctx)
 }
 
@@ -1093,17 +1096,74 @@ ui_slider_param_max_value_width :: proc(ctx: ^UIContext, param_idx: ParamIndex) 
 	return max_width
 }
 
-@(private="file")
-ui_param_value_label :: proc(ctx: ^UIContext, param_idx: ParamIndex, text_align: AlignX = .Center) {
-	desc := param_desc(ctx.plugin, param_idx)
-	max_w := ui_slider_param_max_value_width(ctx, param_idx)
-	buf := make([]byte, 40, allocator = ctx.plugin.host.frame_allocator)
-	str := b.param_format_value_with_unit(ctx.plugin.host.params.values[param_idx], desc, buf)
+// format is for float bindings
+ui_value_readout :: proc(ctx: ^UIContext, binding: ValueBinding, format := "%.2f", text_align: AlignX = .Center) {
 	size := ui_theme(ctx).text_size[.Value]
+	str := _ui_value_text(ctx, binding, format)
 	// widest value so layout doesn't shift
-	w := math.max(max_w, draw_measure_text(ctx.plugin.draw, str, size).x)
+	w := math.max(_ui_value_max_width(ctx, binding, format, size), draw_measure_text(ctx.plugin.draw, str, size).x)
 	ui_next_w(ctx, ui_fixed(w))
 	ui_label(ctx, str, size, text_align)
+}
+
+// drag up and down. format is for float bindings
+ui_number_box :: proc(ctx: ^UIContext, binding: ValueBinding, format := "%.2f", loc := #caller_location) {
+	comp := ui_open_component(ctx, loc)
+	sig := ui_signal(ctx, comp)
+	t := ui_theme(ctx)
+	_ui_vertical_drag(ctx, sig, binding, _binding_steps(ctx, binding))
+	size := t.text_size[.Value]
+	comp.layout.w = ui_fixed(_ui_value_max_width(ctx, binding, format, size) + t.pad * 2)
+	comp.layout.h = ui_fixed(t.control_h)
+	comp.paint_args.text = _ui_value_text(ctx, binding, format)
+	comp.paint_args.text_size = size
+	_ui_set_painter(comp, &t.number_box, paint_number_box)
+	ui_close_component(ctx)
+}
+
+_ui_value_text :: proc(ctx: ^UIContext, binding: ValueBinding, format: string) -> string {
+	switch v in binding {
+	case ParamBinding:
+		buf := make([]byte, 40, allocator = ctx.plugin.host.frame_allocator)
+		return b.param_format_value_with_unit(ctx.plugin.host.params.values[v.param_idx], param_desc(ctx.plugin, v.param_idx), buf)
+	case FloatBinding:
+		return fmt.aprintf(format, v.val^, allocator = ctx.plugin.host.frame_allocator)
+	}
+	return ""
+}
+
+_ui_value_max_width :: proc(ctx: ^UIContext, binding: ValueBinding, format: string, size: f32) -> f32 {
+	switch v in binding {
+	case ParamBinding:
+		return ui_slider_param_max_value_width(ctx, v.param_idx)
+	case FloatBinding:
+		lo := fmt.aprintf(format, v.min, allocator = ctx.plugin.host.frame_allocator)
+		hi := fmt.aprintf(format, v.max, allocator = ctx.plugin.host.frame_allocator)
+		return math.max(draw_measure_text(ctx.plugin.draw, lo, size).x, draw_measure_text(ctx.plugin.draw, hi, size).x)
+	}
+	return 0
+}
+
+_binding_steps :: proc(ctx: ^UIContext, binding: ValueBinding) -> int {
+	if pb, ok := binding.(ParamBinding); ok do return int(param_desc(ctx.plugin, pb.param_idx).step_count)
+	return 0
+}
+
+// From the value at press, so steps are reached by total distance
+_ui_vertical_drag :: proc(ctx: ^UIContext, sig: Signal, binding: ValueBinding, steps: int) {
+	if !_ui_value_drag(ctx, sig, binding) do return
+	n := clamp(ctx.drag_anchor_norm - sig.drag_delta.y / ui_theme(ctx).drag_pixels, 0, 1)
+	if steps > 0 do n = math.round(n * f32(steps)) / f32(steps)
+	binding_set_norm(ctx, binding, n)
+}
+
+// Last frame's size of the open panel, for switching layout by size
+ui_size :: proc(ctx: ^UIContext) -> Vec2f {
+	c := ctx.current_component
+	if c == ctx.root do return {c.calc_bounds.w, c.calc_bounds.h}
+	c.measured = true
+	r := _ui_retained_get(ctx, c.id)
+	return {r.rect.w, r.rect.h}
 }
 
 @(private="file")
@@ -1358,7 +1418,10 @@ _ui_update_retained :: proc(ctx: ^UIContext) {
 	active_seen := false
 	it := ui_iterate_draw_order(ctx)
 	for c in ui_next_draw_order(&it) {
-		if !c.interactive && !c.blocks_input && c.layout.scroll == {} do continue
+		if !c.interactive && !c.blocks_input && c.layout.scroll == {} {
+			if c.measured do _ui_retained_get(ctx, c.id).rect = c.calc_bounds
+			continue
+		}
 		r := _ui_retained_get(ctx, c.id)
 		z += 1
 		r.z = 0 if _comp_theme(ctx, c).disabled else z
@@ -1932,6 +1995,11 @@ paint_knob :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	if p.value > 0.001 do draw_arc(d, center, radius, arc.start_angle, angle, arc.arc_width, {fill = color})
 	dir := Vec2f{math.cos(angle), math.sin(angle)}
 	draw_line(d, center + dir * 2, center + dir * (radius - arc.arc_width - 4), arc.track_width, {fill = color})
+	if p.steps < 1 || p.steps > 24 do return
+	for i in 0..=p.steps {
+		a := arc.start_angle + f32(i) / f32(p.steps) * arc.sweep
+		draw_circle(d, center + Vec2f{math.cos(a), math.sin(a)} * (radius - arc.arc_width), 1.2, {fill = paint_color(t, pt, .Track, t.accent)})
+	}
 }
 
 // needs Filmstrip params, a zero painter size is the frame size
@@ -1942,6 +2010,17 @@ paint_knob_filmstrip :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	i := math.round(p.value * (n - 1))
 	uv := RectF32{i / n, 0, 1 / n, 1} if fs.horizontal else RectF32{0, i / n, 1, 1 / n}
 	draw_image(d, fs.image, {0, 0, p.size.x, p.size.y}, uv)
+}
+
+paint_number_box :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	t, pt := p.theme, p.painter
+	draw_rect(d, {0, 0, p.size.x, p.size.y}, {
+		fill = _paint_state_fill(p, t.overlay),
+		border = paint_color(t, pt, .Border, t.raised),
+		border_width = t.stroke,
+	}, t.radius)
+	text_size := draw_measure_text(d, p.text, p.text_size)
+	draw_text(d, p.text, (p.size - text_size) * 0.5, paint_color(t, pt, .Text, t.text), p.text_size)
 }
 
 paint_toggle :: proc(d: ^DrawContext, p: ^PaintArgs) {
@@ -2976,6 +3055,43 @@ test_drag_point_sits_above_its_canvas :: proc(t: ^testing.T) {
 	testing.expect_value(t, pos, Vec2f{1, 0})
 	_, p = _test_region_frame(&ctx, {pos = {300, -100}, released = {.Left}}, &pos)
 	testing.expect(t, !p.active && ctx.active_id == 0, "release")
+}
+
+@(test)
+test_stepped_drag_snaps_by_total_distance :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	ctx := UIContext{theme = DEFAULT_THEME}
+	v: f32
+	bind := FloatBinding{&v, 0, 1}
+	_test_signal_frame(&ctx, {pos = {15, 15}})
+	s := _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}, pressed = {.Left}})
+	_ui_vertical_drag(&ctx, s, bind, 4)
+	for y in ([]f32{13, 11, 9, 7, 5, 3}) {
+		s = _test_signal_frame(&ctx, {pos = {15, y}, down = {.Left}})
+		_ui_vertical_drag(&ctx, s, bind, 4)
+	}
+	testing.expect_value(t, v, 0)
+	s = _test_signal_frame(&ctx, {pos = {15, -15}, down = {.Left}})
+	_ui_vertical_drag(&ctx, s, bind, 4)
+	testing.expect_value(t, v, 0.25)
+}
+
+@(test)
+test_ui_size_reads_last_frame :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	plug: PluginController
+	ctx := UIContext{plugin = &plug}
+	sizes: [2]Vec2f
+	for &got in sizes {
+		test_init_ctx(&ctx)
+		test_open_comp(&ctx, ui_fixed(120), ui_fixed(40))
+		got = ui_size(&ctx)
+		test_close_comp(&ctx)
+		ui_layout_components(&ctx)
+		_ui_update_retained(&ctx)
+	}
+	testing.expect_value(t, sizes[0], Vec2f{})
+	testing.expect_value(t, sizes[1], Vec2f{120, 40})
 }
 
 @(test)
