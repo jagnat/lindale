@@ -1,0 +1,1137 @@
+package sdk
+
+import "base:intrinsics"
+import "base:runtime"
+import "core:fmt"
+import "core:math"
+import "core:testing"
+import b "../bridge"
+
+// for Theme.toggle
+TOGGLE_CHECKBOX :: Painter{paint = paint_toggle_checkbox, size = {18, 18}}
+TOGGLE_LED :: Painter{paint = paint_toggle_led, size = {16, 16}}
+TOGGLE_POWER :: Painter{paint = paint_toggle_power, size = {30, 30}}
+
+_SEGMENT_INSET :: 2
+
+FloatBinding :: struct {
+	val: ^f32,
+	min, max: f32,
+}
+
+ParamBinding :: struct {
+	param_idx: ParamIndex,
+}
+
+ValueBinding :: union {
+	FloatBinding,
+	ParamBinding,
+}
+
+ToggleBoolBinding :: struct {
+	val: ^bool,
+}
+
+ToggleBinding :: union {
+	ToggleBoolBinding,
+	ParamBinding,
+}
+
+// p points into the component's theme
+_ui_set_painter :: proc(c: ^Component, p: ^Painter, builtin: PaintProc) {
+	c.paint = p.paint if p.paint != nil else builtin
+	c.paint_args.painter = p
+}
+
+// ui_next_* targets the next opened component, for composites the outer panel
+
+ui_next_w :: proc(ctx: ^UIContext, sizing: AxisSizing) {
+	ctx.next.w = sizing
+	ctx.next_pending = true
+}
+
+ui_next_h :: proc(ctx: ^UIContext, sizing: AxisSizing) {
+	ctx.next.h = sizing
+	ctx.next_pending = true
+}
+
+// cross axis only
+ui_next_align_x :: proc(ctx: ^UIContext, align: AlignX) {
+	ctx.next.align_x = align
+	ctx.next_pending = true
+}
+
+ui_next_align_y :: proc(ctx: ^UIContext, align: AlignY) {
+	ctx.next.align_y = align
+	ctx.next_pending = true
+}
+
+ui_next_float :: proc(ctx: ^UIContext, placement: FloatPlacement) {
+	ctx.next.float = placement
+	ctx.next_pending = true
+}
+
+// Copies col_sizes, since a literal there may not live until layout at frame end
+_ui_set_layout :: proc(ctx: ^UIContext, c: ^Component, layout: Layout) {
+	l := layout
+	l.col_sizes = nil
+	if len(layout.col_sizes) > 0 {
+		l.col_sizes = make([]AxisSizing, len(layout.col_sizes), _ui_frame_alloc(ctx))
+		copy(l.col_sizes, layout.col_sizes)
+	}
+	c.layout = l
+}
+
+// invisible
+@(deferred_in = _ui_panel_close)
+ui_panel :: proc(ctx: ^UIContext, layout: Layout, loc := #caller_location) -> bool {
+	comp := ui_open_component(ctx, loc)
+	_ui_set_layout(ctx, comp, layout)
+	return true
+}
+_ui_panel_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Source_Code_Location) {
+	ui_close_component(ctx)
+}
+
+// draws the theme panel background
+@(deferred_in = _ui_box_close)
+ui_box :: proc(ctx: ^UIContext, layout: Layout, loc := #caller_location) -> bool {
+	comp := ui_open_component(ctx, loc)
+	_ui_set_layout(ctx, comp, layout)
+	_ui_set_painter(comp, &ui_theme(ctx).panel, paint_panel)
+	return true
+}
+_ui_box_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Source_Code_Location) {
+	ui_close_component(ctx)
+}
+
+// spacers run along the parent main axis
+ui_spacer_grow :: proc(ctx: ^UIContext) {
+	ui_spacer_on_main_axis(ctx, ui_grow())
+}
+
+ui_spacer_fixed :: proc(ctx: ^UIContext, pixels: f32) {
+	ui_spacer_on_main_axis(ctx, ui_fixed(pixels))
+}
+
+ui_spacer :: proc {ui_spacer_grow, ui_spacer_fixed}
+
+@(private="file")
+ui_spacer_on_main_axis :: proc(ctx: ^UIContext, sizing: AxisSizing) {
+	comp := ui_open_component(ctx)
+	if comp.parent.layout.dir == .Horizontal {
+		comp.layout.w = sizing
+	} else {
+		comp.layout.h = sizing
+	}
+	ui_close_component(ctx)
+}
+
+ui_separator :: proc(ctx: ^UIContext) {
+	comp := ui_open_component(ctx)
+	t := ui_theme(ctx)
+	thick := ui_fixed(math.max(t.stroke, 1))
+	if comp.parent.layout.dir == .Horizontal {
+		comp.layout.w, comp.layout.h = thick, ui_grow()
+	} else {
+		comp.layout.w, comp.layout.h = ui_grow(), thick
+	}
+	_ui_set_painter(comp, &t.separator, paint_separator)
+	ui_close_component(ctx)
+}
+
+// a box with a title, w and h size the box and the rest lays out its content
+@(deferred_in = _ui_section_close)
+ui_section :: proc(ctx: ^UIContext, title: string, layout: Layout, loc := #caller_location) -> bool {
+	box := ui_open_component(ctx, loc)
+	t := ui_theme(ctx)
+	size := t.text_size[.Small]
+	title_h := draw_measure_text(ctx.plugin.draw, title, size).y if title != "" else 0
+	box.layout = {dir = .Vertical, w = layout.w, h = layout.h, padding = {t.pad, t.pad + title_h, t.pad, t.pad}}
+	box.paint_args = {text = title, text_size = size}
+	_ui_set_painter(box, &t.section, paint_section)
+	content := ui_open_component(ctx)
+	l := layout
+	l.w, l.h = ui_grow(), ui_grow()
+	_ui_set_layout(ctx, content, l)
+	return true
+}
+_ui_section_close :: proc(ctx: ^UIContext, title: string, layout: Layout, loc: runtime.Source_Code_Location) {
+	ui_close_component(ctx)
+	ui_close_component(ctx)
+}
+
+// grows on both axes by default, paint gets user as p.user
+ui_canvas :: proc(ctx: ^UIContext, paint: PaintProc, user: rawptr, loc := #caller_location) -> Signal {
+	comp := ui_open_component(ctx, loc)
+	sig := ui_signal(ctx, comp)
+	comp.paint = paint
+	comp.paint_args.user = user
+	comp.layout.clip = true
+	comp.layout.w = ui_grow()
+	comp.layout.h = ui_grow()
+	ui_close_component(ctx)
+	return sig
+}
+
+ui_label :: proc(ctx: ^UIContext, text: string, size: f32 = 0, text_align: AlignX = .Left) {
+	comp := ui_open_component(ctx)
+	t := ui_theme(ctx)
+	resolved_size := size if size > 0 else t.text_size[t.text_role]
+	text_size := draw_measure_text(ctx.plugin.draw, text, resolved_size)
+	comp.layout.w = ui_fixed(text_size.x)
+	comp.layout.h = ui_fixed(text_size.y)
+	comp.paint_args = {text = text, text_size = resolved_size, text_align = text_align}
+	_ui_set_painter(comp, &t.label, paint_label)
+	ui_close_component(ctx)
+}
+
+// icon takes the text color
+ui_button :: proc(ctx: ^UIContext, label: string, icon := Icon{}, loc := #caller_location) -> bool {
+	comp := ui_open_component(ctx, loc)
+	sig := ui_signal(ctx, comp)
+	_ui_button_content(ctx, comp, label, icon)
+	_ui_set_painter(comp, &ui_theme(ctx).button, paint_button)
+	ui_close_component(ctx)
+	return sig.clicked
+}
+
+_ui_button_content :: proc(ctx: ^UIContext, comp: ^Component, label: string, icon: Icon) {
+	t := ui_theme(ctx)
+	size := t.text_size[t.text_role]
+	text_size := draw_measure_text(ctx.plugin.draw, label, size)
+	ascent, descent, _ := font_get_vertical_metrics(&ctx.plugin.draw.font_state, size)
+	content := Vec2f{text_size.x, ascent - descent if label != "" else 0}
+	if icon.image != 0 {
+		isz := icon_size(ctx.plugin, icon)
+		content.x += isz.x + (t.gap if label != "" else 0)
+		content.y = max(content.y, isz.y)
+	}
+	comp.layout.w = ui_fixed(content.x + t.pad * 2)
+	comp.layout.h = ui_fixed(content.y + t.pad * 2)
+	comp.paint_args = {text = label, text_size = size, icon = icon}
+}
+
+// on while held, the binding follows it
+ui_momentary :: proc(ctx: ^UIContext, label: string, binding: ToggleBinding = nil, icon := Icon{}, loc := #caller_location) -> (held: bool) {
+	comp := ui_open_component(ctx, loc)
+	sig := ui_signal(ctx, comp)
+	held = sig.dragging || sig.pressed
+	switch v in binding {
+	case ToggleBoolBinding:
+		v.val^ = held
+	case ParamBinding:
+		if sig.pressed {
+			param_begin_edit(ctx.plugin, v.param_idx)
+			param_set_normalized(ctx.plugin, v.param_idx, 1)
+			ctx.drag_param = v.param_idx
+			ctx.drag_param_off = true
+		}
+		if sig.released do _ui_end_drag_param(ctx)
+	}
+	_ui_button_content(ctx, comp, label, icon)
+	comp.paint_args.value = 1 if held else 0
+	comp.paint_args.value_t = ui_animate(ctx, comp.id, comp.paint_args.value, 18)
+	_ui_set_painter(comp, &ui_theme(ctx).momentary, paint_momentary)
+	ui_close_component(ctx)
+	return
+}
+
+// selected only changes the look
+ui_selectable :: proc(ctx: ^UIContext, label: string, selected: bool, loc := #caller_location) -> (clicked: bool) {
+	comp := ui_open_component(ctx, loc)
+	clicked = ui_signal(ctx, comp).clicked
+	t := ui_theme(ctx)
+	size := t.text_size[t.text_role]
+	comp.layout.w = ui_fixed(draw_measure_text(ctx.plugin.draw, label, size).x + t.pad * 2)
+	comp.layout.h = ui_fixed(t.control_h)
+	comp.paint_args = {text = label, text_size = size}
+	if selected do comp.paint_args.state += {.Selected}
+	_ui_set_painter(comp, &t.selectable, paint_selectable)
+	ui_close_component(ctx)
+	return
+}
+
+ui_slider :: proc(ctx: ^UIContext, binding: ValueBinding, orientation: SliderOrientation = .Vertical, loc := #caller_location) {
+	comp := ui_open_component(ctx, loc)
+	sig := ui_signal(ctx, comp)
+	t := ui_theme(ctx)
+	thumb_w := _painter_size(&t.slider, DEFAULT_THEME.slider.size).x
+	if _ui_value_drag(ctx, sig, binding) {
+		r := comp.retained.rect
+		if orientation == .Vertical {
+			if range := r.h - thumb_w; range > 0 do binding_set_norm(ctx, binding, clamp(1 - (sig.local.y - thumb_w / 2) / range, 0, 1))
+		} else {
+			if range := r.w - thumb_w; range > 0 do binding_set_norm(ctx, binding, clamp((sig.local.x - thumb_w / 2) / range, 0, 1))
+		}
+	}
+	_ui_value_drag_end(ctx, sig, binding)
+	if orientation == .Vertical {
+		comp.layout.w = ui_fixed(thumb_w)
+		comp.layout.h = ui_grow(min = 200, max = 500)
+	} else {
+		comp.layout.w = ui_grow(min = 100, max = 500)
+		comp.layout.h = ui_fixed(thumb_w)
+	}
+	comp.paint_args = {value = binding_get_norm(ctx, binding), vertical = orientation == .Vertical}
+	_ui_set_painter(comp, &t.slider, paint_slider)
+	ui_close_component(ctx)
+}
+
+@(private="file")
+ui_open_composite :: proc(ctx: ^UIContext, layout: Layout) {
+	comp := ui_open_component(ctx)
+	comp.layout = layout
+}
+
+ui_slider_param_labeled :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_is_enum(P) {
+	param_idx := ParamIndex(param)
+	desc := param_desc(ctx.plugin, param_idx)
+	_ui_push_key_raw(ctx, u64(param_idx))
+	defer ui_pop_key(ctx)
+	ui_open_composite(ctx, {dir = .Vertical, h = ui_grow(), gap = 5, align_x = .Center})
+	ui_value_readout(ctx, ParamBinding{param_idx})
+	ui_slider(ctx, ParamBinding{param_idx})
+	ui_label(ctx, desc.name)
+	ui_close_component(ctx)
+}
+
+ui_slider_h_param_labeled :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_is_enum(P) {
+	param_idx := ParamIndex(param)
+	desc := param_desc(ctx.plugin, param_idx)
+	_ui_push_key_raw(ctx, u64(param_idx))
+	defer ui_pop_key(ctx)
+	ui_open_composite(ctx, {w = ui_grow(), gap = 5, align_y = .Center})
+	ui_label(ctx, desc.name)
+	ui_slider(ctx, ParamBinding{param_idx}, orientation = .Horizontal)
+	ui_value_readout(ctx, ParamBinding{param_idx}, text_align = .Right)
+	ui_close_component(ctx)
+}
+
+ui_drop_down :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, loc := #caller_location) {
+	box := ui_open_component(ctx, loc)
+	sig := ui_signal(ctx, box)
+	if sig.pressed {
+		ctx.open_popup_id = 0 if ctx.open_popup_id == box.id else box.id
+		// not held, so items hover during press drag release
+		ctx.active_id = 0
+	}
+	t := ui_theme(ctx)
+	if t.disabled && ctx.open_popup_id == box.id do ctx.open_popup_id = 0
+	open := ctx.open_popup_id == box.id
+	widest: f32
+	for choice in choices {
+		widest = math.max(widest, draw_measure_text(ctx.plugin.draw, choice, t.text_size[t.text_role]).x)
+	}
+	item_w := widest + t.pad * 3
+	box.layout.w = ui_fixed(item_w + t.control_h / 3 + t.pad)
+	box.layout.h = ui_fixed(t.control_h)
+	selected := binding_norm_to_index(ctx, binding, len(choices))
+	if open {
+		popup := ui_open_component(ctx)
+		_ui_set_painter(popup, &t.popup, paint_popup)
+		popup.layout = {dir = .Vertical, padding = ui_pad(t.gap)}
+		popup.floating = true
+		popup.float = {anchor = .OutsideBottom, flip = true, offset = {0, t.gap}}
+		popup.blocks_input = true
+
+		for choice, i in choices {
+			item := ui_open_component(ctx)
+			item_sig := ui_signal(ctx, item)
+			if item_sig.pressed do ctx.active_id = 0
+			// release counts even if the press was on the drop down, so press drag release picks
+			if item_sig.hovered && .Left in ctx.mouse.released {
+				_binding_pick(ctx, binding, i, len(choices))
+				ctx.open_popup_id = 0
+			}
+			item.layout.w = ui_fixed(item_w)
+			item.layout.h = ui_fixed(t.control_h)
+			item.paint_args.text = choice
+			item.paint_args.text_size = t.text_size[t.text_role]
+			if i == selected do item.paint_args.state += {.Selected}
+			_ui_set_painter(item, &t.menu_item, paint_menu_item)
+			ui_close_component(ctx)
+		}
+		ui_close_component(ctx)
+		// picked this frame, drop the popup now
+		if ctx.open_popup_id != box.id {
+			box.first_child = nil
+			box.last_child = nil
+		}
+	}
+	selected = binding_norm_to_index(ctx, binding, len(choices))
+	if len(choices) > 0 do box.paint_args.text = choices[clamp(selected, 0, len(choices) - 1)]
+	box.paint_args.text_size = t.text_size[t.text_role]
+	if ctx.open_popup_id == box.id do box.paint_args.state += {.Open}
+	_ui_set_painter(box, &t.drop_down, paint_drop_down)
+	ui_close_component(ctx)
+	ctx.last_signal = sig
+	ctx.last_comp = box
+}
+
+// Choices come from desc.labels or the param's step_count
+ui_drop_down_param :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_is_enum(P) {
+	param_idx := ParamIndex(param)
+	_ui_push_key_raw(ctx, u64(param_idx))
+	defer ui_pop_key(ctx)
+	ui_drop_down(ctx, _param_choices(ctx, param_idx), ParamBinding{param_idx})
+}
+
+_param_choices :: proc(ctx: ^UIContext, param_idx: ParamIndex) -> []string {
+	desc := param_desc(ctx.plugin, param_idx)
+	if len(desc.labels) > 0 do return desc.labels
+	count := int(desc.step_count) + 1
+	choices := make([]string, count, allocator = _ui_frame_alloc(ctx))
+	for i in 0 ..< count {
+		buf := make([]byte, 40, allocator = _ui_frame_alloc(ctx))
+		norm := f64(i) / f64(desc.step_count) if desc.step_count > 0 else 0
+		choices[i] = b.param_format_value_with_unit(b.normalized_to_param(norm, desc), desc, buf)
+	}
+	return choices
+}
+
+// equal width segments, a click picks one
+ui_segmented :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, loc := #caller_location) {
+	row := ui_open_component(ctx, loc)
+	sig := ui_signal(ctx, row)
+	t := ui_theme(ctx)
+	size := t.text_size[t.text_role]
+	widest: f32
+	for choice in choices do widest = math.max(widest, draw_measure_text(ctx.plugin.draw, choice, size).x)
+	row.layout.padding = ui_pad(_SEGMENT_INSET)
+	_ui_set_painter(row, &t.segmented, paint_segmented)
+	for choice, i in choices {
+		item := ui_open_component(ctx)
+		if ui_signal(ctx, item).clicked do _binding_pick(ctx, binding, i, len(choices))
+		item.layout.w = ui_grow(min = widest + t.pad * 2)
+		item.layout.h = ui_fixed(t.control_h - _SEGMENT_INSET * 2)
+		item.paint_args = {text = choice, text_size = size}
+		_ui_set_painter(item, &t.segment, paint_segment)
+		ui_close_component(ctx)
+	}
+	_ui_mark_selected(row, binding_norm_to_index(ctx, binding, len(choices)))
+	ui_close_component(ctx)
+	ctx.last_signal = sig
+	ctx.last_comp = row
+}
+
+ui_segmented_param :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_is_enum(P) {
+	param_idx := ParamIndex(param)
+	_ui_push_key_raw(ctx, u64(param_idx))
+	defer ui_pop_key(ctx)
+	ui_segmented(ctx, _param_choices(ctx, param_idx), ParamBinding{param_idx})
+}
+
+ui_radio :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, loc := #caller_location) {
+	col := ui_open_component(ctx, loc)
+	sig := ui_signal(ctx, col)
+	t := ui_theme(ctx)
+	size := t.text_size[t.text_role]
+	col.layout = {dir = .Vertical, gap = t.gap}
+	for choice, i in choices {
+		item := ui_open_component(ctx)
+		if ui_signal(ctx, item).clicked do _binding_pick(ctx, binding, i, len(choices))
+		item.layout.w = ui_fixed(t.control_h + draw_measure_text(ctx.plugin.draw, choice, size).x)
+		item.layout.h = ui_fixed(t.control_h)
+		item.paint_args = {text = choice, text_size = size}
+		_ui_set_painter(item, &t.radio, paint_radio)
+		ui_close_component(ctx)
+	}
+	_ui_mark_selected(col, binding_norm_to_index(ctx, binding, len(choices)))
+	ui_close_component(ctx)
+	ctx.last_signal = sig
+	ctx.last_comp = col
+}
+
+ui_radio_param :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_is_enum(P) {
+	param_idx := ParamIndex(param)
+	_ui_push_key_raw(ctx, u64(param_idx))
+	defer ui_pop_key(ctx)
+	ui_radio(ctx, _param_choices(ctx, param_idx), ParamBinding{param_idx})
+}
+
+_ui_mark_selected :: proc(parent: ^Component, index: int) {
+	i := 0
+	it := ui_iterate_children(parent)
+	for c in ui_next_child(&it) {
+		if i == index do c.paint_args.state += {.Selected}
+		i += 1
+	}
+}
+
+ui_zoom_drop_down :: proc(ctx: ^UIContext, loc := #caller_location) {
+	levels := resolve_view_config(plugin_api().get_plugin_descriptor().view).zoom_levels
+	labels: [ZOOM_LEVELS_MAX]string
+	zoom := ui_zoom(ctx.plugin)
+	count := 0
+	selected: f32
+	for level, i in levels {
+		if level <= 0 do break
+		labels[i] = fmt.aprintf("%d%%", int(math.round(level * 100)), allocator = _ui_frame_alloc(ctx))
+		if abs(level - zoom) < abs(levels[int(selected)] - zoom) do selected = f32(i)
+		count += 1
+	}
+	if count < 2 do return
+	before := selected
+	ui_drop_down(ctx, labels[:count], FloatBinding{&selected, 0, f32(count - 1)}, loc)
+	if selected != before do ui_set_zoom(ctx.plugin, levels[int(math.round(selected))])
+}
+
+// zero is the image's own size, one zero axis keeps the aspect
+ui_image :: proc(ctx: ^UIContext, img: ImageId, size := Vec2f{}, loc := #caller_location) {
+	comp := ui_open_component(ctx, loc)
+	sz := image_size(ctx.plugin, img)
+	if size.x > 0 && size.y > 0 {
+		sz = size
+	} else if size.x > 0 && sz.x > 0 {
+		sz = {size.x, sz.y * size.x / sz.x}
+	} else if size.y > 0 && sz.y > 0 {
+		sz = {sz.x * size.y / sz.y, size.y}
+	}
+	comp.layout.w = ui_fixed(sz.x)
+	comp.layout.h = ui_fixed(sz.y)
+	comp.paint = _paint_image
+	comp.paint_args.icon = {image = img}
+	ui_close_component(ctx)
+}
+
+_paint_image :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	draw_icon(d, p.icon, {0, 0, p.size.x, p.size.y}, {255, 255, 255, 255})
+}
+
+ui_toggle :: proc(ctx: ^UIContext, binding: ToggleBinding, loc := #caller_location) {
+	comp := ui_open_component(ctx, loc)
+	on: bool
+	switch v in binding {
+	case ToggleBoolBinding: on = v.val^
+	case ParamBinding: on = param_get_normalized(ctx.plugin, v.param_idx) >= 0.5
+	}
+	if ui_signal(ctx, comp).clicked {
+		on = !on
+		switch v in binding {
+		case ToggleBoolBinding:
+			v.val^ = on
+		case ParamBinding:
+			param_begin_edit(ctx.plugin, v.param_idx)
+			param_set_normalized(ctx.plugin, v.param_idx, 1 if on else 0)
+			param_end_edit(ctx.plugin, v.param_idx)
+		}
+	}
+	t := ui_theme(ctx)
+	size := _painter_size(&t.toggle, DEFAULT_THEME.toggle.size)
+	comp.layout.w = ui_fixed(size.x)
+	comp.layout.h = ui_fixed(size.y)
+	comp.paint_args.value = 1 if on else 0
+	comp.paint_args.value_t = ui_animate(ctx, comp.id, comp.paint_args.value, 18)
+	_ui_set_painter(comp, &t.toggle, paint_toggle)
+	ui_close_component(ctx)
+}
+
+ui_toggle_param_labeled :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_is_enum(P) {
+	param_idx := ParamIndex(param)
+	desc := param_desc(ctx.plugin, param_idx)
+	_ui_push_key_raw(ctx, u64(param_idx))
+	defer ui_pop_key(ctx)
+	ui_open_composite(ctx, {gap = 6})
+	ui_toggle(ctx, ParamBinding{param_idx})
+	ui_label(ctx, desc.name)
+	ui_close_component(ctx)
+}
+
+// steps are intervals, 0 takes the param's step count
+ui_knob :: proc(ctx: ^UIContext, binding: ValueBinding, steps := 0, loc := #caller_location) {
+	comp := ui_open_component(ctx, loc)
+	sig := ui_signal(ctx, comp)
+	t := ui_theme(ctx)
+	steps := steps if steps > 0 else _binding_steps(ctx, binding)
+	_ui_vertical_drag(ctx, sig, binding, steps)
+	comp.paint_args.steps = steps
+	size := t.knob.size
+	if fs, ok := t.knob.params.(Filmstrip); ok && size == {} && fs.frames > 0 {
+		size = image_size(ctx.plugin, fs.image)
+		if fs.horizontal {
+			size.x /= f32(fs.frames)
+		} else {
+			size.y /= f32(fs.frames)
+		}
+	}
+	if size == {} do size = DEFAULT_THEME.knob.size
+	comp.layout.w = ui_fixed(size.x)
+	comp.layout.h = ui_fixed(size.y)
+	comp.paint_args.value = binding_get_norm(ctx, binding)
+	_ui_set_painter(comp, &t.knob, paint_knob)
+	ui_close_component(ctx)
+}
+
+ui_knob_param_labeled :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_is_enum(P) {
+	param_idx := ParamIndex(param)
+	desc := param_desc(ctx.plugin, param_idx)
+	_ui_push_key_raw(ctx, u64(param_idx))
+	defer ui_pop_key(ctx)
+	ui_open_composite(ctx, {dir = .Vertical, gap = 4, align_x = .Center})
+	ui_label(ctx, desc.name)
+	ui_knob(ctx, ParamBinding{param_idx})
+	ui_value_readout(ctx, ParamBinding{param_idx})
+	ui_close_component(ctx)
+}
+
+// Returns the width of the widest possible formatted value string for a parameter.
+// Used to pre-size value labels so they don't change width as the value changes.
+// size 0 is the theme's value text size
+ui_slider_param_max_value_width :: proc(ctx: ^UIContext, param_idx: ParamIndex, size: f32 = 0) -> f32 {
+	desc := param_desc(ctx.plugin, param_idx)
+	buf := make([]byte, 40, allocator = _ui_frame_alloc(ctx))
+	size := size if size > 0 else ui_theme(ctx).text_size[.Value]
+	max_width: f32 = 0
+
+	if len(desc.labels) > 0 {
+		for label in desc.labels {
+			w := draw_measure_text(ctx.plugin.draw, label, size).x
+			max_width = math.max(max_width, w)
+		}
+	} else {
+		str := b.param_format_value_with_unit(desc.min, desc, buf)
+		max_width = math.max(max_width, draw_measure_text(ctx.plugin.draw, str, size).x)
+		str = b.param_format_value_with_unit(desc.max, desc, buf)
+		max_width = math.max(max_width, draw_measure_text(ctx.plugin.draw, str, size).x)
+	}
+	return max_width
+}
+
+// format is for float bindings
+ui_value_readout :: proc(ctx: ^UIContext, binding: ValueBinding, format := "%.2f", text_align: AlignX = .Center) {
+	t := ctx.next.theme if ctx.next.theme != nil else ui_theme(ctx)
+	size := t.text_size[.Value]
+	str := _ui_value_text(ctx, binding, format)
+	// widest value so layout doesn't shift
+	if ctx.next.w == nil do ui_next_w(ctx, ui_fixed(math.max(_ui_value_max_width(ctx, binding, format, size), draw_measure_text(ctx.plugin.draw, str, size).x)))
+	ui_label(ctx, str, size, text_align)
+}
+
+// drag up and down. format is for float bindings
+ui_number_box :: proc(ctx: ^UIContext, binding: ValueBinding, format := "%.2f", loc := #caller_location) {
+	comp := ui_open_component(ctx, loc)
+	sig := ui_signal(ctx, comp)
+	t := ui_theme(ctx)
+	_ui_vertical_drag(ctx, sig, binding, _binding_steps(ctx, binding))
+	size := t.text_size[.Value]
+	str := _ui_value_text(ctx, binding, format)
+	w := math.max(_ui_value_max_width(ctx, binding, format, size), draw_measure_text(ctx.plugin.draw, str, size).x)
+	comp.layout.w = ui_fixed(w + t.pad * 2)
+	comp.layout.h = ui_fixed(t.control_h)
+	comp.paint_args.text = str
+	comp.paint_args.text_size = size
+	_ui_set_painter(comp, &t.number_box, paint_number_box)
+	ui_close_component(ctx)
+}
+
+_ui_value_text :: proc(ctx: ^UIContext, binding: ValueBinding, format: string) -> string {
+	switch v in binding {
+	case ParamBinding:
+		buf := make([]byte, 40, allocator = _ui_frame_alloc(ctx))
+		return b.param_format_value_with_unit(param_get(ctx.plugin, v.param_idx), param_desc(ctx.plugin, v.param_idx), buf)
+	case FloatBinding:
+		return fmt.aprintf(format, v.val^, allocator = _ui_frame_alloc(ctx))
+	}
+	return ""
+}
+
+_ui_value_max_width :: proc(ctx: ^UIContext, binding: ValueBinding, format: string, size: f32) -> f32 {
+	switch v in binding {
+	case ParamBinding:
+		return ui_slider_param_max_value_width(ctx, v.param_idx, size)
+	case FloatBinding:
+		lo := fmt.aprintf(format, v.min, allocator = _ui_frame_alloc(ctx))
+		hi := fmt.aprintf(format, v.max, allocator = _ui_frame_alloc(ctx))
+		return math.max(draw_measure_text(ctx.plugin.draw, lo, size).x, draw_measure_text(ctx.plugin.draw, hi, size).x)
+	}
+	return 0
+}
+
+_binding_steps :: proc(ctx: ^UIContext, binding: ValueBinding) -> int {
+	if pb, ok := binding.(ParamBinding); ok do return int(param_desc(ctx.plugin, pb.param_idx).step_count)
+	return 0
+}
+
+// From the value at press, so steps are reached by total distance
+_ui_vertical_drag :: proc(ctx: ^UIContext, sig: Signal, binding: ValueBinding, steps: int) {
+	if _ui_value_drag(ctx, sig, binding) {
+		n := clamp(ctx.drag_anchor_norm - sig.drag_delta.y / math.max(ui_theme(ctx).drag_pixels, 1), 0, 1)
+		if steps > 0 do n = math.round(n * f32(steps)) / f32(steps)
+		binding_set_norm(ctx, binding, n)
+	}
+	_ui_value_drag_end(ctx, sig, binding)
+}
+
+// Last frame's size of the open panel, for switching layout by size
+ui_size :: proc(ctx: ^UIContext) -> Vec2f {
+	c := ctx.current_component
+	if c == ctx.root do return {c.calc_bounds.w, c.calc_bounds.h}
+	c.measured = true
+	r := _ui_retained_get(ctx, c.id)
+	return {r.rect.w, r.rect.h}
+}
+
+@(private="file")
+binding_get_norm :: proc(ctx: ^UIContext, binding: ValueBinding) -> f32 {
+	switch v in binding {
+	case FloatBinding: return clamp((v.val^ - v.min) / (v.max - v.min), 0, 1)
+	case ParamBinding: return f32(param_get_normalized(ctx.plugin, v.param_idx))
+	}
+	return 0
+}
+
+@(private="file")
+binding_set_norm :: proc(ctx: ^UIContext, binding: ValueBinding, norm: f32) {
+	switch v in binding {
+	case FloatBinding: v.val^ = v.min + norm * (v.max - v.min)
+	case ParamBinding: param_set_normalized(ctx.plugin, v.param_idx, f64(norm))
+	}
+}
+
+// List params quantize by step_count, float bindings by choice count
+@(private="file")
+binding_index_to_norm :: proc(ctx: ^UIContext, binding: ValueBinding, index: int, count: int) -> f32 {
+	if pb, ok := binding.(ParamBinding); ok {
+		desc := param_desc(ctx.plugin, pb.param_idx)
+		if desc.step_count > 0 do return f32(index) / f32(desc.step_count)
+		return 0
+	}
+	if count > 1 do return f32(index) / f32(count - 1)
+	return 0
+}
+
+@(private="file")
+binding_norm_to_index :: proc(ctx: ^UIContext, binding: ValueBinding, count: int) -> int {
+	norm := binding_get_norm(ctx, binding)
+	if pb, ok := binding.(ParamBinding); ok {
+		desc := param_desc(ctx.plugin, pb.param_idx)
+		if desc.step_count > 0 do return clamp(int(math.round(norm * f32(desc.step_count))), 0, count - 1)
+		return 0
+	}
+	if count > 1 do return clamp(int(math.round(norm * f32(count - 1))), 0, count - 1)
+	return 0
+}
+
+@(private="file")
+binding_begin_edit :: proc(ctx: ^UIContext, binding: ValueBinding) {
+	if pb, ok := binding.(ParamBinding); ok do param_begin_edit(ctx.plugin, pb.param_idx)
+}
+
+@(private="file")
+binding_end_edit :: proc(ctx: ^UIContext, binding: ValueBinding) {
+	if pb, ok := binding.(ParamBinding); ok do param_end_edit(ctx.plugin, pb.param_idx)
+}
+
+@(private="file")
+binding_reset_to_default :: proc(ctx: ^UIContext, binding: ValueBinding) {
+	if pb, ok := binding.(ParamBinding); ok {
+		param_commit(ctx.plugin, pb.param_idx, param_desc(ctx.plugin, pb.param_idx).default_value)
+	}
+}
+
+// Edit gesture around a drag, double click resets. True while the value follows the mouse
+// Set the value, then call _ui_value_drag_end
+_ui_value_drag :: proc(ctx: ^UIContext, sig: Signal, binding: ValueBinding) -> bool {
+	if sig.double_clicked {
+		binding_reset_to_default(ctx, binding)
+		ctx.active_id = 0
+		return false
+	}
+	if sig.pressed {
+		binding_begin_edit(ctx, binding)
+		if pb, ok := binding.(ParamBinding); ok do ctx.drag_param = pb.param_idx
+		ctx.drag_anchor_norm = binding_get_norm(ctx, binding)
+	}
+	return sig.dragging || sig.pressed
+}
+
+_ui_value_drag_end :: proc(ctx: ^UIContext, sig: Signal, binding: ValueBinding) {
+	if !sig.released || sig.double_clicked do return
+	binding_end_edit(ctx, binding)
+	ctx.drag_param = nil
+}
+
+_binding_pick :: proc(ctx: ^UIContext, binding: ValueBinding, index, count: int) {
+	binding_begin_edit(ctx, binding)
+	binding_set_norm(ctx, binding, binding_index_to_norm(ctx, binding, index, count))
+	binding_end_edit(ctx, binding)
+}
+
+// a momentary also turns its param off
+_ui_end_drag_param :: proc(ctx: ^UIContext) {
+	if p, ok := ctx.drag_param.?; ok {
+		if ctx.drag_param_off do param_set_normalized(ctx.plugin, p, 0)
+		param_end_edit(ctx.plugin, p)
+	}
+	ctx.drag_param = nil
+	ctx.drag_param_off = false
+}
+
+_painter_size :: proc(p: ^Painter, default: Vec2f) -> Vec2f {
+	return p.size if p.size != {} else default
+}
+
+paint_panel :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	_paint_box(d, p, p.theme.surface)
+}
+
+// needs NineSlice params
+paint_panel_nine_slice :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	if p.painter == nil do return
+	ns, ok := p.painter.params.(NineSlice)
+	if !ok do return
+	sz := image_size(d.plugin, ns.image)
+	if sz.x <= 0 || sz.y <= 0 do return
+	ins := ns.insets
+	kx := math.min(1, p.size.x / (ins.left + ins.right)) if ins.left + ins.right > 0 else 1
+	ky := math.min(1, p.size.y / (ins.top + ins.bottom)) if ins.top + ins.bottom > 0 else 1
+	xs := [4]f32{0, ins.left * kx, p.size.x - ins.right * kx, p.size.x}
+	ys := [4]f32{0, ins.top * ky, p.size.y - ins.bottom * ky, p.size.y}
+	us := [4]f32{0, ins.left / sz.x, 1 - ins.right / sz.x, 1}
+	vs := [4]f32{0, ins.top / sz.y, 1 - ins.bottom / sz.y, 1}
+	for j in 0..<3 {
+		for i in 0..<3 {
+			r := RectF32{xs[i], ys[j], xs[i + 1] - xs[i], ys[j + 1] - ys[j]}
+			if r.w <= 0 || r.h <= 0 do continue
+			draw_image(d, ns.image, r, {us[i], vs[j], us[i + 1] - us[i], vs[j + 1] - vs[j]})
+		}
+	}
+}
+
+paint_popup :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	_paint_box(d, p, p.theme.overlay)
+}
+
+_paint_box :: proc(d: ^DrawContext, p: ^PaintArgs, fill: ColorU8) {
+	t := p.theme
+	draw_rect(d, {0, 0, p.size.x, p.size.y}, {
+		fill = paint_color(t, p.painter, .Fill, fill),
+		border = paint_color(t, p.painter, .Border, fill),
+		border_width = t.stroke,
+	}, t.radius)
+}
+
+// Fill eased toward FillHover, FillActive while held or open
+_paint_state_fill :: proc(p: ^PaintArgs, fill: ColorU8) -> ColorU8 {
+	t, pt := p.theme, p.painter
+	if .Active in p.state || .Open in p.state do return paint_color(t, pt, .FillActive, fill)
+	return color_u8_lerp(paint_color(t, pt, .Fill, fill), paint_color(t, pt, .FillHover, fill), p.hover_t)
+}
+
+paint_label :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	w := draw_measure_text(d, p.text, p.text_size).x
+	x := (p.size.x - w) * _align_factor(int(p.text_align))
+	draw_text(d, p.text, {x, 0}, paint_color(p.theme, p.painter, .Text, p.theme.text), p.text_size)
+}
+
+paint_button :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	_paint_button(d, p, p.theme.raised)
+}
+
+paint_momentary :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	_paint_button(d, p, color_u8_lerp(p.theme.raised, p.theme.accent, p.value_t))
+}
+
+// nothing until hovered, FillSelected when selected
+paint_selectable :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	t, pt := p.theme, p.painter
+	fill: ColorU8
+	if .Selected in p.state {
+		fill = _hovered(p, paint_color(t, pt, .FillSelected, t.overlay))
+	} else {
+		fill = paint_color(t, pt, .FillHover, t.overlay)
+		fill.a = u8(f32(fill.a) * p.hover_t)
+	}
+	if fill.a > 0 do draw_rect(d, {0, 0, p.size.x, p.size.y}, {fill = fill}, t.radius * 0.5)
+	text_h := draw_measure_text(d, p.text, p.text_size).y
+	draw_text(d, p.text, {t.pad, (p.size.y - text_h) * 0.5}, paint_color(t, pt, .Text, t.overlay), p.text_size)
+}
+
+_hovered :: proc(p: ^PaintArgs, base: ColorU8) -> ColorU8 {
+	return color_u8_lerp(base, _mix(base, p.theme.text, p.theme.hover_mix), p.hover_t)
+}
+
+_paint_button :: proc(d: ^DrawContext, p: ^PaintArgs, fill: ColorU8) {
+	t, pt := p.theme, p.painter
+	draw_rect(d, {0, 0, p.size.x, p.size.y}, {
+		fill = _paint_state_fill(p, fill),
+		border = paint_color(t, pt, .Border, fill),
+		border_width = t.stroke,
+	}, t.radius)
+	text_color := paint_color(t, pt, .Text, fill)
+	text_size := draw_measure_text(d, p.text, p.text_size)
+	if p.icon.image == 0 {
+		draw_text(d, p.text, (p.size - text_size) * 0.5, text_color, p.text_size)
+		return
+	}
+	isz := icon_size(d.plugin, p.icon)
+	gap := t.gap if p.text != "" else 0
+	x := (p.size.x - isz.x - gap - text_size.x) * 0.5
+	draw_icon(d, p.icon, {x, (p.size.y - isz.y) * 0.5, isz.x, isz.y}, text_color)
+	draw_text(d, p.text, {x + isz.x + gap, (p.size.y - text_size.y) * 0.5}, text_color, p.text_size)
+}
+
+// lo is along the value axis from the zero end, thick is centered across it
+_slider_rect :: proc(p: ^PaintArgs, lo, length, thick: f32) -> RectF32 {
+	if p.vertical do return {(p.size.x - thick) / 2, p.size.y - lo - length, thick, length}
+	return {lo, (p.size.y - thick) / 2, length, thick}
+}
+
+paint_slider :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	RAIL_W :: 4
+	t, pt := p.theme, p.painter
+	length := p.size.y if p.vertical else p.size.x
+	thumb := math.min(_painter_size(pt, DEFAULT_THEME.slider.size).x, length)
+	pos := p.value * (length - thumb)
+	draw_rect(d, _slider_rect(p, thumb / 2, length - thumb, RAIL_W), {
+		fill = paint_color(t, pt, .Track, t.accent),
+		border = paint_color(t, pt, .Border, t.accent),
+		border_width = 0.8,
+	}, RAIL_W / 2)
+	if pos > 0 do draw_rect(d, _slider_rect(p, thumb / 2, pos, RAIL_W), {fill = paint_color(t, pt, .Fill, t.accent)}, RAIL_W / 2)
+	draw_rect(d, _slider_rect(p, pos, thumb, thumb), {
+		fill = _paint_state_fill(p, t.accent),
+		border = paint_color(t, pt, .FillActive, t.accent),
+		border_width = 0.5,
+	}, thumb / 2)
+}
+
+paint_knob :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	t, pt := p.theme, p.painter
+	arc := pt.params.(KnobArc) or_else KNOB_ARC_DEFAULT
+	color := _paint_state_fill(p, t.accent)
+	center := p.size * 0.5
+	radius := min(p.size.x, p.size.y) * 0.5 - arc.arc_width
+	draw_arc(d, center, radius, arc.start_angle, arc.start_angle + arc.sweep, arc.track_width, {fill = paint_color(t, pt, .Track, t.accent)})
+	angle := arc.start_angle + p.value * arc.sweep
+	if p.value > 0.001 do draw_arc(d, center, radius, arc.start_angle, angle, arc.arc_width, {fill = color})
+	dir := Vec2f{math.cos(angle), math.sin(angle)}
+	draw_line(d, center + dir * 2, center + dir * (radius - arc.arc_width - 4), arc.track_width, {fill = color})
+	if p.steps < 1 || p.steps > 24 || radius <= arc.arc_width do return
+	for i in 0..=p.steps {
+		a := arc.start_angle + f32(i) / f32(p.steps) * arc.sweep
+		draw_circle(d, center + Vec2f{math.cos(a), math.sin(a)} * (radius - arc.arc_width), 1.2, {fill = paint_color(t, pt, .Track, t.accent)})
+	}
+}
+
+// needs Filmstrip params, a zero painter size is the frame size
+paint_knob_filmstrip :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	if p.painter == nil do return
+	fs, ok := p.painter.params.(Filmstrip)
+	if !ok || fs.frames < 1 do return
+	n := f32(fs.frames)
+	i := math.round(clamp(p.value, 0, 1) * (n - 1))
+	uv := RectF32{i / n, 0, 1 / n, 1} if fs.horizontal else RectF32{0, i / n, 1, 1 / n}
+	draw_image(d, fs.image, {0, 0, p.size.x, p.size.y}, uv)
+}
+
+paint_number_box :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	t, pt := p.theme, p.painter
+	draw_rect(d, {0, 0, p.size.x, p.size.y}, {
+		fill = _paint_state_fill(p, t.overlay),
+		border = paint_color(t, pt, .Border, t.raised),
+		border_width = t.stroke,
+	}, t.radius)
+	text_size := draw_measure_text(d, p.text, p.text_size)
+	draw_text(d, p.text, (p.size - text_size) * 0.5, paint_color(t, pt, .Text, t.text), p.text_size)
+}
+
+paint_toggle :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	MARGIN :: 3
+	t, pt := p.theme, p.painter
+	r := p.size.y / 2
+	fill := color_u8_lerp(paint_color(t, pt, .Track, t.accent), paint_color(t, pt, .Fill, t.accent), p.value_t)
+	draw_rect(d, {0, 0, p.size.x, p.size.y}, {fill = fill}, r)
+	if r > MARGIN do draw_circle(d, {r + math.max(p.size.x - p.size.y, 0) * p.value_t, r}, r - MARGIN, {fill = t.on_accent})
+}
+
+paint_toggle_checkbox :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	t, pt := p.theme, p.painter
+	s := math.min(p.size.x, p.size.y)
+	o := Vec2f{0, (p.size.y - s) * 0.5}
+	on := paint_color(t, pt, .Fill, t.accent)
+	draw_rect(d, {o.x, o.y, s, s}, {
+		fill = color_u8_lerp(_hovered(p, t.overlay), on, p.value_t),
+		border = color_u8_lerp(paint_color(t, pt, .Border, t.overlay), on, p.value_t),
+		border_width = t.stroke,
+	}, s * 0.2)
+	mark := t.on_accent
+	mark.a = u8(f32(mark.a) * p.value_t)
+	if mark.a == 0 do return
+	m0, m1, m2 := o + Vec2f{0.26, 0.52} * s, o + Vec2f{0.43, 0.69} * s, o + Vec2f{0.75, 0.33} * s
+	draw_line(d, m0, m1, s * 0.12, {fill = mark})
+	draw_line(d, m1, m2, s * 0.12, {fill = mark})
+}
+
+paint_toggle_led :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	t, pt := p.theme, p.painter
+	c := p.size * 0.5
+	r := math.min(p.size.x, p.size.y) * 0.5
+	on := paint_color(t, pt, .Fill, t.accent)
+	glow := on
+	glow.a = u8(f32(glow.a) * 0.35 * p.value_t)
+	if glow.a > 0 do draw_circle(d, c, r, {fill = glow})
+	draw_circle(d, c, r * 0.7, {fill = _hovered(p, color_u8_lerp(_mix(on, t.bg, 0.75), on, p.value_t))})
+}
+
+paint_toggle_power :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	GAP :: 0.7 // radians each side of the top
+	t, pt := p.theme, p.painter
+	c := p.size * 0.5
+	r := math.min(p.size.x, p.size.y) * 0.5
+	fill := color_u8_lerp(_hovered(p, t.raised), paint_color(t, pt, .Fill, t.accent), p.value_t)
+	draw_circle(d, c, r, {fill = fill, border = paint_color(t, pt, .Border, t.raised), border_width = t.stroke})
+	sym := color_u8_lerp(t.text_dim, t.on_accent, p.value_t)
+	sr, w := r * 0.45, math.max(r * 0.12, 1)
+	top := f32(3 * math.PI / 2)
+	draw_arc(d, c, sr, top + GAP, top + 2 * math.PI - GAP, w, {fill = sym})
+	draw_line(d, c - Vec2f{0, sr * 1.25}, c - Vec2f{0, sr * 0.25}, w, {fill = sym})
+}
+
+paint_drop_down :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	t, pt := p.theme, p.painter
+	fill := t.raised
+	draw_rect(d, {0, 0, p.size.x, p.size.y}, {
+		fill = _paint_state_fill(p, fill),
+		border = paint_color(t, pt, .Border, fill),
+		border_width = t.stroke,
+	}, t.radius)
+	text_color := paint_color(t, pt, .Text, fill)
+	text_h := draw_measure_text(d, p.text, p.text_size).y
+	draw_text(d, p.text, {t.pad, (p.size.y - text_h) * 0.5}, text_color, p.text_size)
+	cs := t.control_h / 3
+	cx := p.size.x - t.pad - cs * 0.5
+	cy := p.size.y * 0.5
+	tip := cs * 0.25 * (-1 if .Open in p.state else 1)
+	mid := Vec2f{cx, cy + tip}
+	draw_line(d, {cx - cs * 0.5, cy - tip}, mid, 1.5, {fill = text_color})
+	draw_line(d, mid, {cx + cs * 0.5, cy - tip}, 1.5, {fill = text_color})
+}
+
+paint_menu_item :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	t, pt := p.theme, p.painter
+	if .Hover in p.state {
+		draw_rect(d, {0, 0, p.size.x, p.size.y}, {fill = paint_color(t, pt, .FillSelected, t.overlay)}, t.radius * 0.5)
+	}
+	text_color := paint_color(t, pt, .Text, t.overlay)
+	text_h := draw_measure_text(d, p.text, p.text_size).y
+	draw_text(d, p.text, {t.pad * 1.5, (p.size.y - text_h) * 0.5}, text_color, p.text_size)
+	if .Selected in p.state do draw_circle(d, {t.pad * 0.75, p.size.y * 0.5}, p.text_size * 0.15, {fill = text_color})
+}
+
+paint_segmented :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	_paint_box(d, p, p.theme.overlay)
+}
+
+// Fill when selected
+paint_segment :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	t, pt := p.theme, p.painter
+	selected := .Selected in p.state
+	fill := _paint_state_fill(p, t.accent) if selected else _hovered(p, t.overlay)
+	draw_rect(d, {0, 0, p.size.x, p.size.y}, {fill = fill}, math.max(t.radius - _SEGMENT_INSET, 0))
+	text_size := draw_measure_text(d, p.text, p.text_size)
+	color := t.on_accent if selected else paint_color(t, pt, .Text, t.overlay)
+	draw_text(d, p.text, (p.size - text_size) * 0.5, color, p.text_size)
+}
+
+paint_radio :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	t, pt := p.theme, p.painter
+	c := Vec2f{p.size.y, p.size.y} * 0.5
+	r := p.size.y * 0.3
+	ring := color_u8_lerp(t.text_dim, paint_color(t, pt, .Border, t.overlay), p.hover_t)
+	draw_circle(d, c, r, {border = ring, border_width = t.stroke})
+	if .Selected in p.state do draw_circle(d, c, r * 0.5, {fill = paint_color(t, pt, .Fill, t.accent)})
+	text_h := draw_measure_text(d, p.text, p.text_size).y
+	draw_text(d, p.text, {p.size.y, (p.size.y - text_h) * 0.5}, paint_color(t, pt, .Text, t.overlay), p.text_size)
+}
+
+paint_separator :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	draw_rect(d, {0, 0, p.size.x, p.size.y}, {fill = paint_color(p.theme, p.painter, .Border, p.theme.border)})
+}
+
+// title at the top left, Text recolors it
+paint_section :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	t := p.theme
+	_paint_box(d, p, t.surface)
+	color := t.text_dim
+	if p.painter != nil do color = p.painter.colors[.Text].? or_else color
+	draw_text(d, p.text, {t.pad, t.pad * 0.5}, color, p.text_size)
+}
+
+// Tests
+
+@(test)
+test_separator_crosses_its_parent :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	ctx: UIContext
+	_test_init_ctx(&ctx)
+	row := _test_open_comp(&ctx, ui_fixed(200), ui_fixed(40))
+	ui_separator(&ctx)
+	_test_close_comp(&ctx)
+	col := _test_open_comp(&ctx, ui_fixed(100), ui_fixed(80), .Vertical)
+	ui_separator(&ctx)
+	_test_close_comp(&ctx)
+
+	ui_layout_components(&ctx)
+
+	v, h := row.first_child.calc_bounds, col.first_child.calc_bounds
+	testing.expect(t, _approx(v.w, 1) && _approx(v.h, 40), "vertical line in a row")
+	testing.expect(t, _approx(h.w, 100) && _approx(h.h, 1), "horizontal line in a column")
+}
+
+@(test)
+test_section_pads_its_content :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	ctx: UIContext
+	_test_init_ctx(&ctx)
+	ctx.theme = DEFAULT_THEME
+	content: ^Component
+	if ui_section(&ctx, "", {w = ui_fixed(200)}) {
+		content = ctx.current_component
+		_test_leaf(&ctx, ui_fixed(50), ui_fixed(30))
+	}
+
+	ui_layout_components(&ctx)
+
+	box := content.parent.calc_bounds
+	testing.expect(t, _approx(box.w, 200) && _approx(box.h, 50), "fixed width, fit height")
+	testing.expect(t, _approx(content.calc_bounds.x - box.x, 10) && _approx(content.calc_bounds.w, 180), "content fills the box inside its padding")
+}
+
+@(test)
+test_stepped_drag_snaps_by_total_distance :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	ctx := UIContext{theme = DEFAULT_THEME}
+	v: f32
+	bind := FloatBinding{&v, 0, 1}
+	_test_signal_frame(&ctx, {pos = {15, 15}})
+	s := _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}, pressed = {.Left}})
+	_ui_vertical_drag(&ctx, s, bind, 4)
+	for y in ([]f32{13, 11, 9, 7, 5, 3}) {
+		s = _test_signal_frame(&ctx, {pos = {15, y}, down = {.Left}})
+		_ui_vertical_drag(&ctx, s, bind, 4)
+	}
+	testing.expect_value(t, v, 0)
+	s = _test_signal_frame(&ctx, {pos = {15, -15}, down = {.Left}})
+	_ui_vertical_drag(&ctx, s, bind, 4)
+	testing.expect_value(t, v, 0.25)
+}
+
+@(test)
+test_ui_size_reads_last_frame :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	plug: PluginController
+	ctx := UIContext{plugin = &plug}
+	sizes: [2]Vec2f
+	for &got in sizes {
+		_test_init_ctx(&ctx)
+		_test_open_comp(&ctx, ui_fixed(120), ui_fixed(40))
+		got = ui_size(&ctx)
+		_test_close_comp(&ctx)
+		ui_layout_components(&ctx)
+		_ui_update_retained(&ctx)
+	}
+	testing.expect_value(t, sizes[0], Vec2f{})
+	testing.expect_value(t, sizes[1], Vec2f{120, 40})
+}
