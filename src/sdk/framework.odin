@@ -235,8 +235,7 @@ framework_view_attached :: proc(plug: ^PluginController) {
 framework_view_removed :: proc(plug: ^PluginController) {
 	if plug.ui != nil {
 		ui_edit_end(plug.ui)
-		if p, ok := plug.ui.drag_param.?; ok do param_end_edit(plug, p)
-		plug.ui.drag_param = nil
+		_ui_end_drag_param(plug.ui)
 		plug.ui.active_id = 0
 		plug.ui.open_popup_id = 0
 	}
