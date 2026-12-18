@@ -107,6 +107,7 @@ draw_push_offset :: proc(ctx: ^DrawContext, offset: Vec2f) {
 }
 
 draw_push_scale :: proc(ctx: ^DrawContext, scale: f32) {
+	assert(scale > 0)
 	t := ctx.transform
 	t.scale *= scale
 	_draw_push_transform(ctx, t)
@@ -339,7 +340,9 @@ draw_arc :: proc(ctx: ^DrawContext, center: Vec2f, radius: f32, start_angle, end
 }
 
 draw_instance :: proc(ctx: ^DrawContext, instance: DrawInstance) {
-	draw_add_instance_to_batch(ctx, draw_get_current_batch(ctx), instance)
+	batch := draw_get_current_batch(ctx)
+	if ctx.scissor_depth > 0 && (batch.params.scissor.w <= 0 || batch.params.scissor.h <= 0) do return
+	draw_add_instance_to_batch(ctx, batch, instance)
 }
 
 draw_clear :: proc(ctx: ^DrawContext) {
@@ -351,11 +354,12 @@ draw_clear :: proc(ctx: ^DrawContext) {
 	ctx.transform_depth = 0
 
 	size := ctx.plugin.host.platform.get_size(ctx.plugin.host.renderer)
-	font_set_scale(&ctx.font_state, size.scale_factor)
+	font_set_scale(&ctx.font_state, size.scale_factor, ui_zoom(ctx.plugin))
 }
 
 draw_submit :: proc(ctx: ^DrawContext) {
 	assert(ctx.transform_depth == 0, "draw transform left pushed at submit")
+	assert(ctx.scissor_depth == 0, "draw scissor left pushed at submit")
 	p := ctx.plugin.host.platform
 	r := ctx.plugin.host.renderer
 
@@ -433,6 +437,12 @@ image_embedded :: proc(plug: ^PluginController, key: string, png_1x: []u8, png_2
 
 	hash := string_hash_u64(key)
 	hash = hash if hash != 0 else 1
+	for other, i in d.images[:d.image_count] {
+		if plug.image_textures[other.slot].key == hash {
+			log.errorf("image %q: key used twice", key)
+			return ImageId(i + 1)
+		}
+	}
 	for t, i in plug.image_textures {
 		if t.key == hash {
 			img.slot = i
@@ -450,13 +460,14 @@ image_embedded :: proc(plug: ^PluginController, key: string, png_1x: []u8, png_2
 	return ImageId(d.image_count)
 }
 
+// only the pixels outlive the frame
 _image_decode :: proc(plug: ^PluginController, key: string, data: []u8) -> (_ImagePixels, bool) {
-	img, err := png.load_from_bytes(data, {.alpha_add_if_missing, .alpha_premultiply}, plug.host.session_allocator)
+	img, err := png.load_from_bytes(data, {.alpha_add_if_missing, .alpha_premultiply}, plug.host.frame_allocator)
 	if err != nil || img.depth != 8 || img.channels != 4 {
 		log.errorf("image %q: not an 8 bit PNG (%v)", key, err)
 		return {}, false
 	}
-	return {i32(img.width), i32(img.height), img.pixels[:]}, true
+	return {i32(img.width), i32(img.height), slice.clone(img.pixels[:], plug.host.session_allocator)}, true
 }
 
 // design units
@@ -517,11 +528,13 @@ draw_icon :: proc(ctx: ^DrawContext, icon: Icon, rect: RectF32, tint: ColorU8) {
 	uv := RectF32{0, 0, 1, 1}
 	if icon.cell.w > 0 {
 		sz := image_size(ctx.plugin, icon.image)
+		if sz.x <= 0 || sz.y <= 0 do return
 		uv = {icon.cell.x / sz.x, icon.cell.y / sz.y, icon.cell.w / sz.x, icon.cell.h / sz.y}
 	}
 	draw_image(ctx, icon.image, rect, uv, tint)
 }
 
 draw_measure_text :: proc(ctx: ^DrawContext, text: string, size: f32 = FONT_SIZE_DEFAULT) -> Vec2f {
-	return font_measure_bounds(&ctx.font_state, text, size)
+	z := ui_zoom(ctx.plugin)
+	return font_measure_bounds(&ctx.font_state, text, size * z) / z
 }

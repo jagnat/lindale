@@ -14,6 +14,6 @@ HostApi :: struct {
 	state_set: proc(ctx: HostHandle, key: string, bytes: []u8),
 	state_get: proc(ctx: HostHandle, key: string) -> []u8,
 
-	// same units as view_bounds, the host may refuse
-	request_resize: proc(ctx: HostHandle, width, height: i32),
+	// same units as view_bounds, false if the host refused
+	request_resize: proc(ctx: HostHandle, width, height: i32) -> bool,
 }

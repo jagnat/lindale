@@ -170,7 +170,15 @@ void main() {
 	float cornerRad = shapeParam;
 
 	if ((flags & DRAW_FLAG_TEXTURED) != 0u) {
-		vec4 sampleColor = texture(tex, uv);
+		vec2 sampleUv = uv;
+		if (singleChannelTexture == 0u) {
+			// inside the sub rect, so linear filtering can't pull in atlas neighbors
+			vec2 halfTexel = 0.5 / vec2(textureSize(tex, 0));
+			vec2 lo = min(instanceUv0, instanceUv1) + halfTexel;
+			vec2 hi = max(max(instanceUv0, instanceUv1) - halfTexel, lo);
+			sampleUv = clamp(uv, lo, hi);
+		}
+		vec4 sampleColor = texture(tex, sampleUv);
 
 		if (singleChannelTexture == 1u) {
 			outputColor = fillColor * sampleColor.r;

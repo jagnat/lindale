@@ -1038,13 +1038,16 @@ create_lindale_controller :: proc () -> ^LindaleController {
 	}
 
 	// the store lives on the processor, which writes it into the component state
-	lc_host_request_resize :: proc(ctx: bridge.HostHandle, width, height: i32) {
+	// no frame means no open view, which opens at view_bounds
+	lc_host_request_resize :: proc(ctx: bridge.HostHandle, width, height: i32) -> bool {
 		controller := cast(^LindaleController)ctx
 		context = controller.ctx
 		frame := controller.view.frame
-		if frame == nil do return
+		if frame == nil do return true
 		rect := vst3.ViewRect{0, 0, width, height}
-		if frame->resizeView(&controller.view.plugin_view, &rect) != vst3.kResultOk do log.warnf("host refused resize to %vx%v", width, height)
+		if frame->resizeView(&controller.view.plugin_view, &rect) == vst3.kResultOk do return true
+		log.warnf("host refused resize to %vx%v", width, height)
+		return false
 	}
 
 	lc_host_state_set :: proc(ctx: bridge.HostHandle, key: string, bytes: []u8) {
@@ -1394,6 +1397,18 @@ make_message :: proc(host_app: ^vst3.IHostApplication) -> ^vst3.IMessage {
 	return msg
 }
 
+// command is Cmd on mac and Ctrl elsewhere, control is Ctrl on mac and Win elsewhere
+_vst_modifiers :: proc "contextless" (m: i16) -> bridge.KeyModifierSet {
+	COMMAND :: bridge.KeyModifiers.Super when ODIN_OS == .Darwin else bridge.KeyModifiers.Ctrl
+	CONTROL :: bridge.KeyModifiers.Ctrl when ODIN_OS == .Darwin else bridge.KeyModifiers.Super
+	mods: bridge.KeyModifierSet
+	if m & 1 != 0 do mods += {.Shift}
+	if m & 2 != 0 do mods += {.Alt}
+	if m & 4 != 0 do mods += {COMMAND}
+	if m & 8 != 0 do mods += {CONTROL}
+	return mods
+}
+
 _vst_key :: proc "contextless" (code: i16) -> (bridge.Key, bool) {
 	#partial switch vst3.VirtualKeyCodes(code) {
 	case .Back: return .Backspace, true
@@ -1431,6 +1446,7 @@ LindaleView :: struct {
 	timer_handler_vtable: vst3.Linux_ITimerHandlerVtbl,
 	event_handler: vst3.Linux_IEventHandler,
 	event_handler_vtable: vst3.Linux_IEventHandlerVtbl,
+	event_registered: bool,
 }
 
 timer_proc :: proc (timer: ^plat.Timer) {
@@ -1580,7 +1596,11 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 			} else {
 				if view.run_loop->registerTimer(&view.timer_handler, hs.MS_PER_FRAME) != vst3.kResultOk do log.error("lv_attached: registerTimer failed")
 				fd := plat.renderer_connection_fd(controller.rt.renderer)
-				if view.run_loop->registerEventHandler(&view.event_handler, fd) != vst3.kResultOk do log.error("lv_attached: registerEventHandler failed")
+				if view.run_loop->registerEventHandler(&view.event_handler, fd) != vst3.kResultOk {
+					log.error("lv_attached: registerEventHandler failed")
+				} else {
+					view.event_registered = true
+				}
 			}
 		}
 
@@ -1595,8 +1615,9 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 		when ODIN_OS == .Linux {
 			if view.run_loop != nil {
 				view.run_loop->unregisterTimer(&view.timer_handler)
-				view.run_loop->unregisterEventHandler(&view.event_handler)
+				if view.event_registered do view.run_loop->unregisterEventHandler(&view.event_handler)
 			}
+			view.event_registered = false
 		}
 
 		if view.timer != nil && plat.timer_running(view.timer) {
@@ -1619,11 +1640,14 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 		context = view.ctx
 		keys := &view.plugin.keys
 		if !keys.editing do return vst3.kResultFalse
+		view.plugin.mouse.modifiers = _vst_modifiers(modifiers)
 		if k, ok := _vst_key(keyCode); ok {
 			keys.down += {k}
 			keys.pressed += {k}
 		}
-		bridge.key_state_add_text(keys, rune(key))
+		// TODO: surrogate pairs
+		if key < 0xD800 || key >= 0xE000 do bridge.key_state_add_text(keys, rune(key))
+		repaint_callback(view)
 		return vst3.kResultTrue
 	}
 	lv_onKeyUp :: proc "system" (this: rawptr, key: u16, keyCode: i16, modifiers: i16) -> vst3.TResult {
@@ -1660,8 +1684,10 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 		view := container_of(cast(^vst3.IPlugView)this, LindaleView, "plugin_view")
 		context = view.ctx
 		log.info("lv_onFocus")
-
-		// plugin_draw(view.plugin)
+		if state == 0 {
+			view.plugin.keys.down = {}
+			view.plugin.keys.focus_lost = true
+		}
 		return vst3.kResultOk
 	}
 	lv_setFrame :: proc "system" (this: rawptr, frame: ^vst3.IPlugFrame) -> vst3.TResult {
@@ -1708,7 +1734,8 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 	}
 	eh_onFDIsSet :: proc "system" (this: rawptr, fd: c.int) {
 		view := container_of(cast(^vst3.Linux_IEventHandler)this, LindaleView, "event_handler")
-		repaint_callback(view)
+		context = view.ctx
+		hs.controller_runtime_input(&view.controller.rt, view.controller.processor_link != nil)
 	}
 	th_onTimer :: proc "system" (this: rawptr) {
 		view := container_of(cast(^vst3.Linux_ITimerHandler)this, LindaleView, "timer_handler")

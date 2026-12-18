@@ -158,7 +158,8 @@ _mac_key :: proc (code: u16) -> (bridge.Key, bool) {
 // to the host unless editing
 @(objc_type=LindaleMetalView, objc_implement, objc_selector="keyDown:")
 LindaleMetalView_keyDown :: proc (self: ^LindaleMetalView, event: ^F.Event) {
-	if self.keys == nil || !self.keys.editing {
+	// command shortcuts stay with the menus
+	if self.keys == nil || !self.keys.editing || .Command in event->modifierFlags() {
 		_view_super_event(self, intrinsics.objc_find_selector("keyDown:"), event)
 		return
 	}
@@ -168,8 +169,10 @@ LindaleMetalView_keyDown :: proc (self: ^LindaleMetalView, event: ^F.Event) {
 		self.keys.pressed += {key}
 	}
 	// function keys arrive as private use characters
-	for r in event->characters()->odinString() {
-		if r < 0xF700 || r > 0xF8FF do bridge.key_state_add_text(self.keys, r)
+	if chars := event->characters(); chars != nil {
+		for r in chars->odinString() {
+			if r < 0xF700 || r > 0xF8FF do bridge.key_state_add_text(self.keys, r)
+		}
 	}
 	if self.on_repaint != nil do self.on_repaint(self.on_repaint_data)
 }
@@ -280,6 +283,8 @@ LindaleMetalView_scrollWheel :: proc (self: ^LindaleMetalView, event: ^F.Event) 
 	scale := f32(1) if intrinsics.objc_send(F.BOOL, event, "hasPreciseScrollingDeltas") else bridge.SCROLL_LINE_PIXELS
 	self.mouse.scroll_delta.x += f32(dx) * scale
 	self.mouse.scroll_delta.y += f32(dy) * scale
+	self.mouse.pos = view_get_mouse_pos(self, event)
+	if self.on_repaint != nil do self.on_repaint(self.on_repaint_data)
 }
 
 @(objc_type=LindaleMetalView, objc_implement, objc_selector="setFrameSize:")
@@ -462,10 +467,15 @@ renderer_set_keyboard_focus :: proc(r: bridge.Renderer, focus: bool) {
 	view := cast(^F.Responder)renderer.view
 	if focus {
 		prev := window->firstResponder()
-		if prev != view && window->makeFirstResponder(view) do renderer.prev_responder = prev
-	} else if window->firstResponder() == view {
+		if prev != view && window->makeFirstResponder(view) {
+			// retained, the host may free it while we edit
+			if prev != nil do prev->retain()
+			renderer.prev_responder = prev
+		}
+	} else {
 		// nil makes the window itself first responder
-		window->makeFirstResponder(renderer.prev_responder)
+		if window->firstResponder() == view do window->makeFirstResponder(renderer.prev_responder)
+		if renderer.prev_responder != nil do renderer.prev_responder->release()
 		renderer.prev_responder = nil
 	}
 }

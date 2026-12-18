@@ -37,8 +37,7 @@ window_create :: proc(title: string, cfg: sdk.ViewConfig) -> PlatformWindow {
 	if cfg.resizable do style |= win.WS_THICKFRAME | win.WS_MAXIMIZEBOX
 
 	// grow the window rect so the client area matches the view size
-	rect := win.RECT{0, 0, cfg.default_width, cfg.default_height}
-	win.AdjustWindowRect(&rect, style, false)
+	rect := _window_rect(cfg.default_width, cfg.default_height, style, win.GetDpiForSystem())
 
 	hwnd := win.CreateWindowExW(
 		0,
@@ -59,9 +58,16 @@ window_create :: proc(title: string, cfg: sdk.ViewConfig) -> PlatformWindow {
 
 window_set_size :: proc(w: ^PlatformWindow, width, height: i32) {
 	if w.hwnd == nil do return
-	rect := win.RECT{0, 0, width, height}
-	win.AdjustWindowRect(&rect, u32(win.GetWindowLongW(w.hwnd, win.GWL_STYLE)), false)
+	rect := _window_rect(width, height, u32(win.GetWindowLongW(w.hwnd, win.GWL_STYLE)), win.GetDpiForWindow(w.hwnd))
 	win.SetWindowPos(w.hwnd, nil, 0, 0, rect.right - rect.left, rect.bottom - rect.top, win.SWP_NOMOVE | win.SWP_NOZORDER)
+}
+
+// the renderer divides by the same dpi
+_window_rect :: proc(width, height: i32, style: u32, dpi: u32) -> win.RECT {
+	s := f32(dpi) / 96
+	rect := win.RECT{0, 0, i32(f32(width) * s), i32(f32(height) * s)}
+	win.AdjustWindowRectExForDpi(&rect, style, false, 0, dpi)
+	return rect
 }
 
 window_run_event_loop :: proc(host: ^StandaloneHost) {

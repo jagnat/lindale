@@ -167,7 +167,15 @@ fragment float4 PSMain(VSOutput input [[stage_in]], constant UniformBuffer &unif
 	float cornerRad = shapeParam;
 
 	if ((flags & DRAW_FLAG_TEXTURED) != 0u) {
-		float4 sampleColor = tex.sample(sampl, input.uv);
+		float2 sampleUv = input.uv;
+		if (uniformBuffer.singleChannelTexture == 0) {
+			// inside the sub rect, so linear filtering can't pull in atlas neighbors
+			float2 halfTexel = 0.5 / float2(tex.get_width(), tex.get_height());
+			float2 lo = min(input.instanceUv0, input.instanceUv1) + halfTexel;
+			float2 hi = max(max(input.instanceUv0, input.instanceUv1) - halfTexel, lo);
+			sampleUv = clamp(input.uv, lo, hi);
+		}
+		float4 sampleColor = tex.sample(sampl, sampleUv);
 
 		if (uniformBuffer.singleChannelTexture == 1) {
 			outputColor = fillColor * sampleColor.r;

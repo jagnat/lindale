@@ -15,11 +15,13 @@ FONT_SIZE_DEFAULT :: 22
 FontState :: struct {
 	font_context: fs.FontContext,
 	scale: f32,
+	zoom: f32, // the atlas resets when it changes
 	alloc: runtime.Allocator,
 }
 
 font_init :: proc(ctx: ^FontState, ttf: []u8, alloc: runtime.Allocator) {
 	ctx.scale = 1.0
+	ctx.zoom = 1.0
 	ctx.alloc = alloc
 	context.allocator = alloc
 	fs.Init(&ctx.font_context, FONT_ATLAS_SIZE, FONT_ATLAS_SIZE, .TOPLEFT)
@@ -77,9 +79,10 @@ font_get_vertical_metrics :: proc(ctx: ^FontState, size: f32) -> (ascender, desc
 	return
 }
 
-font_set_scale :: proc(ctx: ^FontState, scale: f32) {
-	if abs(scale - ctx.scale) < 0.01 do return
+font_set_scale :: proc(ctx: ^FontState, scale, zoom: f32) {
+	if abs(scale - ctx.scale) < 0.01 && abs(zoom - ctx.zoom) < 0.01 do return
 	ctx.scale = scale
+	ctx.zoom = zoom
 	context.allocator = ctx.alloc
 	fs.ResetAtlas(&ctx.font_context, FONT_ATLAS_SIZE, FONT_ATLAS_SIZE)
 	font_invalidate_texture(ctx)

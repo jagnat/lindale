@@ -167,8 +167,10 @@ framework_draw :: proc(plug: ^PluginController) {
 	defer plug.in_draw = false
 
 	if plug.pending_zoom > 0 {
-		_zoom_apply(plug, plug.pending_zoom)
+		z := plug.pending_zoom
 		plug.pending_zoom = 0
+		api := plug.host.host_api
+		if _zoom_apply(plug, z) && api != nil && api.state_set != nil do api.state_set(api.ctx, ZOOM_STATE_KEY, mem.ptr_to_bytes(&z))
 	}
 	draw_set_clear_color(plug.draw, plug.ui.theme.bg)
 	draw_clear(plug.draw)
@@ -191,7 +193,11 @@ framework_setup_controller :: proc(plug: ^PluginController) -> rawptr {
 
 	plug.ui = new(UIContext, plug.host.session_allocator)
 	plug.ui.plugin = plug
-	plug.keys.editing = false // reload drops the edit
+	// reload drops the edit
+	if plug.keys.editing && plug.host.renderer != nil && plug.host.platform != nil && plug.host.platform.set_keyboard_focus != nil {
+		plug.host.platform.set_keyboard_focus(plug.host.renderer, false)
+	}
+	plug.keys.editing = false
 	plug.ui.theme = DEFAULT_THEME
 
 	plug.state = nil
@@ -232,24 +238,28 @@ ui_zoom :: proc(plug: ^PluginController) -> f32 {
 	return plug.zoom if plug.zoom > 0 else 1
 }
 
-// Applied next frame, saved with the instance
+// Applied next frame, saved with the instance if the host takes the resize
 ui_set_zoom :: proc(plug: ^PluginController, zoom: f32) {
 	if zoom <= 0 do return
 	plug.pending_zoom = zoom
-	z := zoom
-	api := plug.host.host_api
-	if api != nil && api.state_set != nil do api.state_set(api.ctx, ZOOM_STATE_KEY, mem.ptr_to_bytes(&z))
 }
 
-_zoom_apply :: proc(plug: ^PluginController, zoom: f32) {
+// set before the request, hosts check size constraints inside it
+_zoom_apply :: proc(plug: ^PluginController, zoom: f32) -> bool {
 	old := ui_zoom(plug)
-	if zoom <= 0 || zoom == old do return
+	if zoom <= 0 || zoom == old do return false
+	old_bounds := plug.view_bounds
 	w := i32(math.round(f32(plug.view_bounds.w) / old * zoom))
 	h := i32(math.round(f32(plug.view_bounds.h) / old * zoom))
 	plug.zoom = zoom
 	plug.view_bounds = {0, 0, w, h}
 	api := plug.host.host_api
-	if api != nil && api.request_resize != nil do api.request_resize(api.ctx, w, h)
+	if api != nil && api.request_resize != nil && !api.request_resize(api.ctx, w, h) {
+		plug.zoom = old
+		plug.view_bounds = old_bounds
+		return false
+	}
+	return true
 }
 
 framework_setup_processor :: proc(plug: ^PluginProcessor) -> rawptr {

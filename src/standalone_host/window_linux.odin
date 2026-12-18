@@ -5,6 +5,7 @@ import "core:strings"
 import "core:sys/posix"
 import "vendor:x11/xlib"
 
+import hs "../host_shared"
 import "../sdk"
 import plat "../platform_specific"
 
@@ -29,9 +30,10 @@ window_create :: proc(title: string, cfg: sdk.ViewConfig) -> PlatformWindow {
 	}
 
 	root := xlib.RootWindow(display, xlib.DefaultScreen(display))
-	window := xlib.CreateSimpleWindow(display, root, 0, 0, u32(cfg.default_width), u32(cfg.default_height), 0, 0, 0)
+	w, h := _physical_size(display, cfg.default_width, cfg.default_height)
+	window := xlib.CreateSimpleWindow(display, root, 0, 0, u32(w), u32(h), 0, 0, 0)
 
-	if !cfg.resizable do _set_fixed_size(display, window, cfg.default_width, cfg.default_height)
+	if !cfg.resizable do _set_fixed_size(display, window, w, h)
 
 	xlib.StoreName(display, window, strings.clone_to_cstring(title, context.temp_allocator))
 
@@ -54,9 +56,16 @@ window_create :: proc(title: string, cfg: sdk.ViewConfig) -> PlatformWindow {
 
 window_set_size :: proc(w: ^PlatformWindow, width, height: i32) {
 	if w.display == nil do return
-	if w.fixed_size do _set_fixed_size(w.display, w.window, width, height)
-	xlib.ResizeWindow(w.display, w.window, u32(width), u32(height))
+	pw, ph := _physical_size(w.display, width, height)
+	if w.fixed_size do _set_fixed_size(w.display, w.window, pw, ph)
+	xlib.ResizeWindow(w.display, w.window, u32(pw), u32(ph))
 	xlib.Flush(w.display)
+}
+
+// the renderer divides the window size by the same scale
+_physical_size :: proc(display: ^xlib.Display, width, height: i32) -> (i32, i32) {
+	s := plat.get_scale_factor(display)
+	return i32(f32(width) * s), i32(f32(height) * s)
 }
 
 _set_fixed_size :: proc(display: ^xlib.Display, window: xlib.Window, width, height: i32) {
@@ -85,6 +94,14 @@ window_run_event_loop :: proc(host: ^StandaloneHost) {
 			if event.type == .ClientMessage && xlib.Atom(event.xclient.data.l[0]) == wm_delete_window do return
 		}
 		posix.poll(&fds[0], len(fds), plat.timer_poll())
-		if .IN in fds[1].revents do sa_repaint_callback(host)
+		dead := posix.Poll_Event{.ERR, .HUP, .NVAL}
+		if fds[0].revents & dead != {} || fds[1].revents & dead != {} {
+			log.error("X connection lost")
+			return
+		}
+		if .IN in fds[1].revents {
+			context = host.controller_ctx
+			hs.controller_runtime_input(&host.ctrl_rt, true)
+		}
 	}
 }

@@ -102,7 +102,6 @@ GLRenderer :: struct {
 
 // X11 has no per-window DPI
 // Xft.dpi is what toolkits read, unset means 96
-@(private="file")
 get_scale_factor :: proc(display: ^xlib.Display) -> f32 {
 	resources := string(xlib.ResourceManagerString(display))
 	for line in strings.split_lines_iterator(&resources) {
@@ -426,6 +425,8 @@ process_events :: proc(renderer: ^GLRenderer) {
 		case .FocusOut:
 			// NotifyPointer comes from taking focus
 			if renderer.keys == nil || event.xfocus.detail == .NotifyPointer do continue
+			// focus went elsewhere, so ending the edit must not take it back
+			renderer.prev_focus = 0
 			renderer.keys.down = {}
 			renderer.keys.focus_lost = true
 		}

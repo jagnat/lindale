@@ -188,6 +188,7 @@ ControllerRuntime :: struct {
 	frame_temp: runtime.Default_Temp_Allocator,
 	session_arena: vm.Arena,
 	last_generation: u64,
+	in_frame: bool, // a resize can repaint from inside a frame
 }
 
 controller_runtime_set_peer :: proc(rt: ^ControllerRuntime, proc_rt: ^ProcessorRuntime) {
@@ -318,7 +319,9 @@ update_frame_dt :: proc(plug: ^sdk.PluginController) {
 // Runs one controller frame
 // Polls input/resize, checks hot-reload, updates dt, draws, resets frame arena
 controller_runtime_frame :: proc(rt: ^ControllerRuntime, has_state: bool) {
-	if rt.renderer == nil do return
+	if rt.renderer == nil || rt.in_frame do return
+	rt.in_frame = true
+	defer rt.in_frame = false
 
 	plat.renderer_poll(rt.renderer)
 
@@ -335,6 +338,16 @@ controller_runtime_frame :: proc(rt: ^ControllerRuntime, has_state: bool) {
 	mod.api.draw(&rt.plugin)
 	rt.plugin.peer_state = nil
 	free_all(rt.host_ctx.frame_allocator)
+}
+
+// Input wakeups draw at most once per frame interval, the timer draws the rest
+controller_runtime_input :: proc(rt: ^ControllerRuntime, has_state: bool) {
+	if rt.renderer == nil || rt.in_frame do return
+	if time.tick_since(rt.plugin.last_draw_time) < MS_PER_FRAME * time.Millisecond {
+		plat.renderer_poll(rt.renderer)
+		return
+	}
+	controller_runtime_frame(rt, has_state)
 }
 
 // Tests

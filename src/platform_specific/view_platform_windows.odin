@@ -560,12 +560,16 @@ lindale_wndproc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wParam: win.WPA
 
 	// hosts that use dialog navigation would take arrows and tab
 	case win.WM_GETDLGCODE:
-		return DLGC_WANTALLKEYS
+		if renderer.keys != nil && renderer.keys.editing do return DLGC_WANTALLKEYS
 
+	// key up always, or keys stick
 	case win.WM_KEYDOWN, win.WM_SYSKEYDOWN, win.WM_KEYUP, win.WM_SYSKEYUP:
 		if renderer.keys == nil do break
-		if key, ok := _vk_to_key(wParam); ok {
-			if msg == win.WM_KEYDOWN || msg == win.WM_SYSKEYDOWN {
+		down := msg == win.WM_KEYDOWN || msg == win.WM_SYSKEYDOWN
+		if down && !renderer.keys.editing do break
+		key, ok := _vk_to_key(wParam)
+		if ok {
+			if down {
 				renderer.keys.down += {key}
 				renderer.keys.pressed += {key}
 			} else {
@@ -573,22 +577,29 @@ lindale_wndproc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wParam: win.WPA
 			}
 			if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data)
 		}
+		if renderer.keys.editing && (ok || msg == win.WM_KEYDOWN || msg == win.WM_KEYUP) do return 0
 
 	// surrogate pairs arrive as two messages
 	case win.WM_CHAR:
-		if renderer.keys == nil do break
+		if renderer.keys == nil || !renderer.keys.editing do break
 		c := u16(wParam)
 		if c >= 0xD800 && c < 0xDC00 {
 			renderer.high_surrogate = c
-			break
+			return 0
 		}
 		r := rune(c)
-		if c >= 0xDC00 && c < 0xE000 do r = 0x10000 + (rune(renderer.high_surrogate) - 0xD800) << 10 + (r - 0xDC00)
+		if c >= 0xDC00 && c < 0xE000 {
+			if renderer.high_surrogate == 0 do return 0
+			r = 0x10000 + (rune(renderer.high_surrogate) - 0xD800) << 10 + (r - 0xDC00)
+		}
+		renderer.high_surrogate = 0
 		context = renderer.ctx
 		bridge.key_state_add_text(renderer.keys, r)
 		if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data)
+		return 0
 
 	case win.WM_KILLFOCUS:
+		renderer.high_surrogate = 0
 		if renderer.keys == nil do break
 		renderer.keys.down = {}
 		renderer.keys.focus_lost = true

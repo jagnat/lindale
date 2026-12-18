@@ -165,7 +165,17 @@ float4 PSMain(VSOutput input) : SV_TARGET {
 	float cornerRad = shapeParam;
 
 	if ((flags & DRAW_FLAG_TEXTURED) != 0u) {
-		float4 sampleColor = tex.Sample(sampl, input.uv);
+		float2 sampleUv = input.uv;
+		if (singleChannelTexture == 0) {
+			// inside the sub rect, so linear filtering can't pull in atlas neighbors
+			uint texW, texH;
+			tex.GetDimensions(texW, texH);
+			float2 halfTexel = 0.5 / float2(texW, texH);
+			float2 lo = min(input.instanceUv0, input.instanceUv1) + halfTexel;
+			float2 hi = max(max(input.instanceUv0, input.instanceUv1) - halfTexel, lo);
+			sampleUv = clamp(input.uv, lo, hi);
+		}
+		float4 sampleColor = tex.Sample(sampl, sampleUv);
 
 		if (singleChannelTexture == 1) {
 			outputColor = fillColor * sampleColor.r;
