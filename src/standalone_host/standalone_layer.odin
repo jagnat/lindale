@@ -164,6 +164,7 @@ sa_state_get :: proc(ctx: bridge.HostHandle, key: string) -> []u8 {
 sa_request_resize :: proc(ctx: bridge.HostHandle, width, height: i32) -> bool {
 	host := cast(^StandaloneHost)ctx
 	window_set_size(&host.window, width, height)
+	plat.renderer_resize(host.ctrl_rt.renderer, width, height)
 	return true
 }
 

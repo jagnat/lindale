@@ -1,6 +1,7 @@
 package standalone_host
 
 import "core:log"
+import "core:math"
 import "core:strings"
 import "core:sys/posix"
 import "vendor:x11/xlib"
@@ -65,7 +66,7 @@ window_set_size :: proc(w: ^PlatformWindow, width, height: i32) {
 // the renderer divides the window size by the same scale
 _physical_size :: proc(display: ^xlib.Display, width, height: i32) -> (i32, i32) {
 	s := plat.get_scale_factor(display)
-	return i32(f32(width) * s), i32(f32(height) * s)
+	return i32(math.round(f32(width) * s)), i32(math.round(f32(height) * s))
 }
 
 _set_fixed_size :: proc(display: ^xlib.Display, window: xlib.Window, width, height: i32) {

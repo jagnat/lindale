@@ -1038,12 +1038,12 @@ create_lindale_controller :: proc () -> ^LindaleController {
 	}
 
 	// the store lives on the processor, which writes it into the component state
-	// no frame means no open view, which opens at view_bounds
+	// no frame or no open view means the next open uses view_bounds
 	lc_host_request_resize :: proc(ctx: bridge.HostHandle, width, height: i32) -> bool {
 		controller := cast(^LindaleController)ctx
 		context = controller.ctx
 		frame := controller.view.frame
-		if frame == nil do return true
+		if frame == nil || controller.rt.renderer == nil do return true
 		rect := vst3.ViewRect{0, 0, width, height}
 		if frame->resizeView(&controller.view.plugin_view, &rect) == vst3.kResultOk do return true
 		log.warnf("host refused resize to %vx%v", width, height)
@@ -1503,6 +1503,7 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 	view.event_handler.lpVtbl = &view.event_handler_vtable
 	view.ctx = context
 	view.plugin = plug
+	view.frame = nil
 	if view.timer == nil {
 		view.timer = plat.timer_create(hs.MS_PER_FRAME, timer_proc, view)
 	}
@@ -1640,13 +1641,24 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 		context = view.ctx
 		keys := &view.plugin.keys
 		if !keys.editing do return vst3.kResultFalse
+		when ODIN_OS == .Darwin {
+			if modifiers & 4 != 0 do return vst3.kResultFalse
+		}
 		view.plugin.mouse.modifiers = _vst_modifiers(modifiers)
 		if k, ok := _vst_key(keyCode); ok {
 			keys.down += {k}
 			keys.pressed += {k}
 		}
+		// Windows AltGr arrives as Ctrl+Alt (bits 4|2)
+		when ODIN_OS == .Darwin {
+			shortcut := modifiers & 8 != 0
+		} else when ODIN_OS == .Windows {
+			shortcut := modifiers & 8 != 0 || (modifiers & 6 != 6 && modifiers & 6 != 0)
+		} else {
+			shortcut := modifiers & (2 | 4 | 8) != 0
+		}
 		// TODO: surrogate pairs
-		if key < 0xD800 || key >= 0xE000 do bridge.key_state_add_text(keys, rune(key))
+		if !shortcut && (key < 0xD800 || key >= 0xE000) do bridge.key_state_add_text(keys, rune(key))
 		repaint_callback(view)
 		return vst3.kResultTrue
 	}
@@ -1676,6 +1688,7 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 		rect := sdk.RectI32{0, 0, newSize.right - newSize.left, newSize.bottom - newSize.top}
 		// log.debug("lv_onSize r:", newSize.right, "l:", newSize.left, "b:", newSize.bottom, "t:", newSize.top)
 		plat.renderer_resize(view.controller.rt.renderer, rect.w, rect.h)
+		if view.controller.rt.in_frame do return vst3.kResultOk
 		mod := hs.controller_runtime_sync(&view.controller.rt, view.controller.processor_link != nil)
 		mod.api.view_resized(view.plugin, rect)
 		return vst3.kResultOk

@@ -427,14 +427,6 @@ image_embedded :: proc(plug: ^PluginController, key: string, png_1x: []u8, png_2
 		log.errorf("image %q: more than %d images", key, MAX_IMAGES)
 		return 0
 	}
-	img := _Image{slot = -1}
-	ok: bool
-	if img.variants[0], ok = _image_decode(plug, key, png_1x); !ok do return 0
-	if png_2x != nil {
-		if img.variants[1], ok = _image_decode(plug, key, png_2x); !ok do return 0
-	}
-	img.size = {f32(img.variants[0].w), f32(img.variants[0].h)}
-
 	hash := string_hash_u64(key)
 	hash = hash if hash != 0 else 1
 	for other, i in d.images[:d.image_count] {
@@ -443,6 +435,14 @@ image_embedded :: proc(plug: ^PluginController, key: string, png_1x: []u8, png_2
 			return ImageId(i + 1)
 		}
 	}
+	img := _Image{slot = -1}
+	ok: bool
+	if img.variants[0], ok = _image_decode(plug, key, png_1x); !ok do return 0
+	if png_2x != nil {
+		if img.variants[1], ok = _image_decode(plug, key, png_2x); !ok do return 0
+	}
+	img.size = {f32(img.variants[0].w), f32(img.variants[0].h)}
+
 	for t, i in plug.image_textures {
 		if t.key == hash {
 			img.slot = i

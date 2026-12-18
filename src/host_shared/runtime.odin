@@ -233,6 +233,7 @@ controller_runtime_init :: proc(
 
 	rt.last_generation = mod.generation
 	mod.api.setup_controller(&rt.plugin)
+	free_all(rt.host_ctx.frame_allocator)
 	return true
 }
 
@@ -245,6 +246,7 @@ controller_runtime_sync :: proc(rt: ^ControllerRuntime, has_state: bool) -> HotM
 		vm.arena_free_all(&rt.session_arena)
 		mod.api.setup_controller(&rt.plugin)
 		if has_state do mod.api.state_changed(&rt.plugin)
+		free_all(rt.host_ctx.frame_allocator)
 	}
 	return mod
 }

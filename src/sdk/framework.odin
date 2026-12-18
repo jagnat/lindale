@@ -197,12 +197,29 @@ framework_setup_controller :: proc(plug: ^PluginController) -> rawptr {
 	if plug.keys.editing && plug.host.renderer != nil && plug.host.platform != nil && plug.host.platform.set_keyboard_focus != nil {
 		plug.host.platform.set_keyboard_focus(plug.host.renderer, false)
 	}
-	plug.keys.editing = false
+	plug.keys = {}
 	plug.ui.theme = DEFAULT_THEME
 
 	plug.state = nil
 	if plugin_api().setup_controller != nil do plug.state = plugin_api().setup_controller(plug)
+	_sweep_image_textures(plug)
 	return plug.state
+}
+
+_sweep_image_textures :: proc(plug: ^PluginController) {
+	used: [MAX_IMAGES]bool
+	if plug.draw != nil {
+		for img in plug.draw.images[:plug.draw.image_count] {
+			if img.slot >= 0 && img.slot < MAX_IMAGES do used[img.slot] = true
+		}
+	}
+	p := plug.host.platform if plug.host != nil else nil
+	r := plug.host.renderer if plug.host != nil else nil
+	for &t, i in plug.image_textures {
+		if t.key == 0 || used[i] do continue
+		if r != nil && p != nil && t.handle != b.INVALID_TEXTURE do p.destroy_texture(r, t.handle)
+		t = {}
+	}
 }
 
 framework_view_attached :: proc(plug: ^PluginController) {
@@ -216,6 +233,15 @@ framework_view_attached :: proc(plug: ^PluginController) {
 }
 
 framework_view_removed :: proc(plug: ^PluginController) {
+	if plug.ui != nil {
+		ui_edit_end(plug.ui)
+		if p, ok := plug.ui.drag_param.?; ok do param_end_edit(plug, p)
+		plug.ui.drag_param = nil
+		plug.ui.active_id = 0
+		plug.ui.open_popup_id = 0
+	}
+	plug.mouse = {}
+	plug.keys = {}
 	if plug.draw != nil {
 		font_invalidate_texture(&plug.draw.font_state)
 	}
@@ -238,19 +264,23 @@ ui_zoom :: proc(plug: ^PluginController) -> f32 {
 	return plug.zoom if plug.zoom > 0 else 1
 }
 
+_MAX_VIEW_SIZE :: 16384
+
 // Applied next frame, saved with the instance if the host takes the resize
 ui_set_zoom :: proc(plug: ^PluginController, zoom: f32) {
-	if zoom <= 0 do return
+	if !(zoom > 0) do return
 	plug.pending_zoom = zoom
 }
 
 // set before the request, hosts check size constraints inside it
 _zoom_apply :: proc(plug: ^PluginController, zoom: f32) -> bool {
 	old := ui_zoom(plug)
-	if zoom <= 0 || zoom == old do return false
+	if !(zoom > 0) || zoom == old do return false
+	wf := math.round(f32(plug.view_bounds.w) / old * zoom)
+	hf := math.round(f32(plug.view_bounds.h) / old * zoom)
+	if !(wf >= 1 && wf <= _MAX_VIEW_SIZE && hf >= 1 && hf <= _MAX_VIEW_SIZE) do return false
 	old_bounds := plug.view_bounds
-	w := i32(math.round(f32(plug.view_bounds.w) / old * zoom))
-	h := i32(math.round(f32(plug.view_bounds.h) / old * zoom))
+	w, h := i32(wf), i32(hf)
 	plug.zoom = zoom
 	plug.view_bounds = {0, 0, w, h}
 	api := plug.host.host_api
@@ -561,4 +591,6 @@ test_zoom_resizes_from_design_size :: proc(t: ^testing.T) {
 	_zoom_apply(&plug, 1.25)
 	testing.expect_value(t, plug.view_bounds, RectI32{0, 0, 1000, 750})
 	testing.expect_value(t, ui_zoom(&plug), 1.25)
+	testing.expect(t, !_zoom_apply(&plug, math.nan_f32()) && !_zoom_apply(&plug, math.inf_f32(1)) && !_zoom_apply(&plug, 1e30) && !_zoom_apply(&plug, 1e-30), "invalid zooms rejected")
+	testing.expect_value(t, plug.view_bounds, RectI32{0, 0, 1000, 750})
 }

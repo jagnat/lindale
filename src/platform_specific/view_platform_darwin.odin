@@ -437,6 +437,11 @@ renderer_destroy :: proc(r: bridge.Renderer) {
 	for pipeline in renderer.pipelines do if pipeline != nil do pipeline->release()
 	if renderer.command_queue != nil do renderer.command_queue->release()
 
+	if renderer.prev_responder != nil {
+		renderer.prev_responder->release()
+		renderer.prev_responder = nil
+	}
+
 	if renderer.view != nil {
 		intrinsics.objc_send(nil, renderer.view, "removeFromSuperview")
 		renderer.view->release()
@@ -463,18 +468,19 @@ renderer_set_keyboard_focus :: proc(r: bridge.Renderer, focus: bool) {
 	renderer := cast(^MetalRenderer)r
 	if renderer == nil do return
 	window := intrinsics.objc_send(^F.Window, renderer.view, "window")
-	if window == nil do return
 	view := cast(^F.Responder)renderer.view
 	if focus {
+		if window == nil do return
 		prev := window->firstResponder()
 		if prev != view && window->makeFirstResponder(view) {
 			// retained, the host may free it while we edit
 			if prev != nil do prev->retain()
+			if renderer.prev_responder != nil do renderer.prev_responder->release()
 			renderer.prev_responder = prev
 		}
 	} else {
 		// nil makes the window itself first responder
-		if window->firstResponder() == view do window->makeFirstResponder(renderer.prev_responder)
+		if window != nil && window->firstResponder() == view do window->makeFirstResponder(renderer.prev_responder)
 		if renderer.prev_responder != nil do renderer.prev_responder->release()
 		renderer.prev_responder = nil
 	}

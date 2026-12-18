@@ -1,5 +1,6 @@
 package standalone_host
 
+import "core:math"
 import win "core:sys/windows"
 
 import "../sdk"
@@ -65,7 +66,7 @@ window_set_size :: proc(w: ^PlatformWindow, width, height: i32) {
 // the renderer divides by the same dpi
 _window_rect :: proc(width, height: i32, style: u32, dpi: u32) -> win.RECT {
 	s := f32(dpi) / 96
-	rect := win.RECT{0, 0, i32(f32(width) * s), i32(f32(height) * s)}
+	rect := win.RECT{0, 0, i32(math.round(f32(width) * s)), i32(math.round(f32(height) * s))}
 	win.AdjustWindowRectExForDpi(&rect, style, false, 0, dpi)
 	return rect
 }

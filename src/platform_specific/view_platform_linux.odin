@@ -3,6 +3,7 @@ package platform_specific
 import "base:runtime"
 import "core:fmt"
 import "core:log"
+import "core:math"
 import "core:math/linalg"
 import "core:strconv"
 import "core:strings"
@@ -91,6 +92,7 @@ GLRenderer :: struct {
 	mouse: ^bridge.MouseState,
 	keys: ^bridge.KeyState,
 	prev_focus: xlib.Window,
+	focus_serial: uint,
 	last_click_time: xlib.Time,
 	last_click_button: bridge.MouseButton,
 	on_repaint: proc "c" (rawptr),
@@ -134,8 +136,8 @@ renderer_create :: proc(parent: rawptr, width, height: i32) -> bridge.Renderer {
 	renderer.scale_factor = get_scale_factor(display)
 	renderer.logical_width = width
 	renderer.logical_height = height
-	renderer.physical_width = i32(f32(width) * renderer.scale_factor)
-	renderer.physical_height = i32(f32(height) * renderer.scale_factor)
+	renderer.physical_width = i32(math.round(f32(width) * renderer.scale_factor))
+	renderer.physical_height = i32(math.round(f32(height) * renderer.scale_factor))
 
 	fb_attribs := []i32{
 		GLX_X_RENDERABLE, 1,
@@ -291,11 +293,15 @@ renderer_set_key_state :: proc(r: bridge.Renderer, keys: ^bridge.KeyState) {
 renderer_set_keyboard_focus :: proc(r: bridge.Renderer, focus: bool) {
 	renderer := cast(^GLRenderer)r
 	if renderer == nil do return
-	if focus && renderer.prev_focus == 0 {
-		revert: xlib.FocusRevert
-		xlib.GetInputFocus(renderer.display, &renderer.prev_focus, &revert)
+	if focus {
+		if renderer.prev_focus == 0 {
+			revert: xlib.FocusRevert
+			xlib.GetInputFocus(renderer.display, &renderer.prev_focus, &revert)
+			if renderer.prev_focus == renderer.window do renderer.prev_focus = renderer.parent_window
+		}
+		renderer.focus_serial = xlib.NextRequest(renderer.display)
 		xlib.SetInputFocus(renderer.display, renderer.window, .RevertToParent, xlib.CurrentTime)
-	} else if !focus && renderer.prev_focus != 0 {
+	} else if renderer.prev_focus != 0 {
 		xlib.SetInputFocus(renderer.display, renderer.prev_focus, .RevertToParent, xlib.CurrentTime)
 		renderer.prev_focus = 0
 	}
@@ -415,19 +421,23 @@ process_events :: proc(renderer: ^GLRenderer) {
 				if is_key do renderer.keys.down -= {key}
 				continue
 			}
+			if !renderer.keys.editing do continue
 			if is_key {
 				renderer.keys.down += {key}
 				renderer.keys.pressed += {key}
 			}
 			// TODO: input method, Latin-1 only
-			for c in buf[:n] do bridge.key_state_add_text(renderer.keys, rune(c))
+			if ev.state & {.ControlMask, .Mod1Mask, .Mod4Mask} == {} {
+				for c in buf[:n] do bridge.key_state_add_text(renderer.keys, rune(c))
+			}
 
 		case .FocusOut:
-			// NotifyPointer comes from taking focus
-			if renderer.keys == nil || event.xfocus.detail == .NotifyPointer do continue
+			// NotifyPointer comes from taking focus, older serials predate SetInputFocus
+			if renderer.keys == nil || event.xfocus.detail == .NotifyPointer || event.xfocus.serial < renderer.focus_serial do continue
+			renderer.keys.down = {}
+			if event.xfocus.mode == .NotifyGrab || event.xfocus.mode == .NotifyUngrab do continue
 			// focus went elsewhere, so ending the edit must not take it back
 			renderer.prev_focus = 0
-			renderer.keys.down = {}
 			renderer.keys.focus_lost = true
 		}
 	}
@@ -437,8 +447,8 @@ renderer_resize :: proc(r: bridge.Renderer, width, height: i32) {
 	renderer := cast(^GLRenderer)r
 	if renderer == nil do return
 
-	physical_width := i32(f32(width) * renderer.scale_factor)
-	physical_height := i32(f32(height) * renderer.scale_factor)
+	physical_width := i32(math.round(f32(width) * renderer.scale_factor))
+	physical_height := i32(math.round(f32(height) * renderer.scale_factor))
 	xlib.ResizeWindow(renderer.display, renderer.window, u32(physical_width), u32(physical_height))
 	xlib.Flush(renderer.display)
 
@@ -450,8 +460,8 @@ resize_internal :: proc(renderer: ^GLRenderer, logical_width, logical_height: i3
 	renderer.logical_width = logical_width
 	renderer.logical_height = logical_height
 	renderer.scale_factor = scale_factor
-	renderer.physical_width = i32(f32(logical_width) * scale_factor)
-	renderer.physical_height = i32(f32(logical_height) * scale_factor)
+	renderer.physical_width = i32(math.round(f32(logical_width) * scale_factor))
+	renderer.physical_height = i32(math.round(f32(logical_height) * scale_factor))
 
 	renderer.uniforms.proj_matrix = linalg.matrix_ortho3d_f32(0, f32(logical_width), f32(logical_height), 0, -1, 1)
 	renderer.uniforms.dims = {f32(logical_width), f32(logical_height)}
@@ -582,9 +592,11 @@ renderer_poll :: proc(r: bridge.Renderer) {
 			xlib.Flush(renderer.display)
 
 			scale_factor := renderer.scale_factor
-			logical_width := i32(f32(parent_width) / scale_factor)
-			logical_height := i32(f32(parent_height) / scale_factor)
+			logical_width := i32(math.round(f32(parent_width) / scale_factor))
+			logical_height := i32(math.round(f32(parent_height) / scale_factor))
 			resize_internal(renderer, logical_width, logical_height, scale_factor)
+			renderer.physical_width = parent_width
+			renderer.physical_height = parent_height
 		}
 	}
 }

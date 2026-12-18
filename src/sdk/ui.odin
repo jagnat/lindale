@@ -940,8 +940,10 @@ ui_drop_down :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, 
 
 		for choice, i in choices {
 			item := ui_open_component(ctx)
+			item_sig := ui_signal(ctx, item)
+			if item_sig.pressed do ctx.active_id = 0
 			// release counts even if the press was on the drop down, so press drag release picks
-			if ui_signal(ctx, item).hovered && .Left in ctx.mouse.released {
+			if item_sig.hovered && .Left in ctx.mouse.released {
 				binding_begin_edit(ctx, binding)
 				binding_set_norm(ctx, binding, binding_index_to_norm(ctx, binding, i, len(choices)))
 				binding_end_edit(ctx, binding)
@@ -1467,17 +1469,13 @@ _comp_theme :: proc(ctx: ^UIContext, c: ^Component) -> ^Theme {
 
 // Rects and draw order for next frame's hit test, plus hover and active animation
 _ui_update_retained :: proc(ctx: ^UIContext) {
+	for &r in ctx.retained do r.z = 0
 	z: u32
 	active_seen := false
 	it := ui_iterate_draw_order(ctx)
 	for c in ui_next_draw_order(&it) {
 		if !c.interactive && !c.blocks_input && c.layout.scroll == {} {
-			if c.measured {
-				r := _ui_retained_get(ctx, c.id)
-				r.rect = c.calc_bounds
-				r.z = 0
-				r.blocks, r.interactive, r.scroll = false, false, {}
-			}
+			if c.measured do _ui_retained_get(ctx, c.id).rect = c.calc_bounds
 			continue
 		}
 		r := _ui_retained_get(ctx, c.id)
@@ -3291,4 +3289,40 @@ test_disabled_ignores_input_and_releases :: proc(t: ^testing.T) {
 	testing.expect_value(t, ctx.active_id, 0)
 	s = _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}, pressed = {.Left}})
 	testing.expect(t, !s.pressed && !s.dragging, "presses are ignored")
+}
+
+@(test)
+test_detached_component_clears_hitbox_immediately :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	plug: PluginController
+	ctx := UIContext{plugin = &plug}
+	frame :: proc(ctx: ^UIContext, detach: bool) -> (behind_id, overlay_id: Id) {
+		ctx.frame_counter += 1
+		test_init_ctx(ctx)
+		behind := test_open_comp(ctx, ui_fixed(100), ui_fixed(100))
+		ui_signal(ctx, behind)
+		behind_id = behind.id
+		overlay := test_open_comp(ctx, ui_fixed(100), ui_fixed(100))
+		overlay.floating = true
+		ui_signal(ctx, overlay)
+		overlay_id = overlay.id
+		test_close_comp(ctx)
+		if detach {
+			behind.first_child = nil
+			behind.last_child = nil
+		}
+		test_close_comp(ctx)
+		ui_layout_components(ctx)
+		_ui_resolve_clips(ctx)
+		_ui_update_retained(ctx)
+		_ui_sweep_retained(ctx)
+		return
+	}
+	behind_id, overlay_id := frame(&ctx, false)
+	ctx.mouse.pos = {20, 20}
+	_ui_hit_test(&ctx)
+	testing.expect_value(t, ctx.hovered_id, overlay_id)
+	frame(&ctx, true)
+	_ui_hit_test(&ctx)
+	testing.expect_value(t, ctx.hovered_id, behind_id)
 }

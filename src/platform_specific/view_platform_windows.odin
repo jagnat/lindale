@@ -3,6 +3,7 @@ package platform_specific
 import "base:runtime"
 import "core:fmt"
 import "core:log"
+import "core:math"
 import "core:mem"
 import "core:math/linalg"
 
@@ -159,8 +160,8 @@ renderer_create :: proc(parent: rawptr, width, height: i32) -> bridge.Renderer {
 	renderer.scale_factor = f32(dpi) / 96.0
 	renderer.logical_width = width
 	renderer.logical_height = height
-	renderer.physical_width = i32(f32(width) * renderer.scale_factor)
-	renderer.physical_height = i32(f32(height) * renderer.scale_factor)
+	renderer.physical_width = i32(math.round(f32(width) * renderer.scale_factor))
+	renderer.physical_height = i32(math.round(f32(height) * renderer.scale_factor))
 
 	h_instance := self_module()
 
@@ -422,8 +423,10 @@ renderer_set_keyboard_focus :: proc(r: bridge.Renderer, focus: bool) {
 	if focus {
 		prev := win.SetFocus(renderer.hwnd)
 		if prev != renderer.hwnd do renderer.prev_focus = prev
-	} else if win.GetFocus() == renderer.hwnd {
-		win.SetFocus(renderer.prev_focus if win.IsWindow(renderer.prev_focus) else renderer.parent_hwnd)
+	} else {
+		if win.GetFocus() == renderer.hwnd {
+			win.SetFocus(renderer.prev_focus if win.IsWindow(renderer.prev_focus) else renderer.parent_hwnd)
+		}
 		renderer.prev_focus = nil
 	}
 }
@@ -620,8 +623,8 @@ renderer_resize :: proc(r: bridge.Renderer, width, height: i32) {
 
 	dpi := win.GetDpiForWindow(renderer.hwnd)
 	scale_factor := f32(dpi) / 96.0
-	physical_width := i32(f32(width) * scale_factor)
-	physical_height := i32(f32(height) * scale_factor)
+	physical_width := i32(math.round(f32(width) * scale_factor))
+	physical_height := i32(math.round(f32(height) * scale_factor))
 
 	win.SetWindowPos(renderer.hwnd, nil, 0, 0, physical_width, physical_height, win.SWP_NOZORDER | win.SWP_NOMOVE)
 	renderer.device_context->OMSetRenderTargets(0, nil, nil)
@@ -643,8 +646,8 @@ resize_internal :: proc(renderer: ^DX11Renderer, logical_width, logical_height: 
 	renderer.logical_width = logical_width
 	renderer.logical_height = logical_height
 	renderer.scale_factor = scale_factor
-	renderer.physical_width = i32(f32(logical_width) * scale_factor)
-	renderer.physical_height = i32(f32(logical_height) * scale_factor)
+	renderer.physical_width = i32(math.round(f32(logical_width) * scale_factor))
+	renderer.physical_height = i32(math.round(f32(logical_height) * scale_factor))
 
 	renderer.uniforms.proj_matrix = linalg.matrix_ortho3d_f32(0, f32(logical_width), f32(logical_height), 0, -1, 1)
 	renderer.uniforms.dims = {f32(logical_width), f32(logical_height)}
@@ -805,9 +808,11 @@ renderer_poll :: proc(r: bridge.Renderer) {
 			renderer.swap_chain->ResizeBuffers(0, u32(parent_width), u32(parent_height), .UNKNOWN, {})
 			create_render_target_view(renderer)
 
-			logical_width := i32(f32(parent_width) / scale_factor)
-			logical_height := i32(f32(parent_height) / scale_factor)
+			logical_width := i32(math.round(f32(parent_width) / scale_factor))
+			logical_height := i32(math.round(f32(parent_height) / scale_factor))
 			resize_internal(renderer, logical_width, logical_height, scale_factor)
+			renderer.physical_width = parent_width
+			renderer.physical_height = parent_height
 		}
 	}
 }
