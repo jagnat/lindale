@@ -12,6 +12,8 @@ import "core:log"
 import "core:os"
 import "core:testing"
 
+// Any thread may log to any source, but the caller can block on the lock.
+
 // Logging enabled for debug and disabled for release, but can be
 // enabled for release using -define:LINDALE_LOG=true
 LOG_ENABLED :: #config(LINDALE_LOG, ODIN_DEBUG)

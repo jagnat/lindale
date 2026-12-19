@@ -11,12 +11,15 @@ import "core:log"
 import "core:os"
 import "core:testing"
 
+// Never blocks the caller, for realtime threads
+// Only one thread may log to each source
+
 // Interface
 
-@(private="file") // temp disable
-log_init :: proc(log_folder: string) {
+
+_lockfree_log_init :: proc(log_folder: string) {
 	// automatically zeroed
-	ring_bufs := make([]LogRingBuffer, len(LogSource))
+	ctx.ring_buffers = make([]LogRingBuffer, len(LogSource))
 	intrinsics.atomic_store_explicit(&ctx.logger_running, true, .Release)
 
 	// Timestamp file prefix
@@ -40,10 +43,10 @@ log_init :: proc(log_folder: string) {
 		log_data.output_filename = strings.string_from_null_terminated_ptr(
 			&log_data.output_filename_buf[0],
 			len(log_data.output_filename_buf))
-		log_data.ring_buffer = &ring_bufs[source]
+		log_data.ring_buffer = &ctx.ring_buffers[source]
 	}
 
-	t := thread.create(log_reader_thread_proc)
+	t := thread.create(log_lockfree_reader_thread_proc)
 	if t != nil {
 		t.init_context = context
 		ctx.reader_thread = t
@@ -52,18 +55,21 @@ log_init :: proc(log_folder: string) {
 }
 
 @(private="file") // temp disable
-log_exit :: proc() {
+lockfree_log_exit :: proc() {
 	if intrinsics.atomic_load_explicit(&ctx.logger_running, .Acquire) {
 		intrinsics.atomic_store_explicit(&ctx.logger_running, false, .Release)
 		thread.join(ctx.reader_thread)
 		thread.destroy(ctx.reader_thread)
+		for &log_data in ctx.log_pools do log_data.ring_buffer = nil
+		delete(ctx.ring_buffers)
+		ctx.ring_buffers = nil
 	}
 }
 
 @(private="file") // temp disable
-get_logger :: proc(source: LogSource) -> runtime.Logger {
+get_lockfree_logger :: proc(source: LogSource) -> runtime.Logger {
 	return runtime.Logger{
-		logger_proc,
+		lockfree_logger_proc,
 		&ctx.log_pools[source],
 		runtime.Logger_Level.Debug,
 		nil,
@@ -87,7 +93,7 @@ LogSource :: enum int {
 }
 
 // One per thread
-LoggerData :: struct {
+LockfreeLoggerData :: struct {
 	ring_buffer: ^LogRingBuffer,
 	output_filename_buf: [128]u8,
 	output_filename: string,
@@ -95,14 +101,15 @@ LoggerData :: struct {
 	log_write_pos: int,
 }
 
-LoggerContext :: struct {
+LockfreeLoggerContext :: struct {
 	reader_thread: ^thread.Thread,
-	log_pools: [LogSource]LoggerData,
+	log_pools: [LogSource]LockfreeLoggerData,
+	ring_buffers: []LogRingBuffer,
 	logger_running : bool,
 }
 
 @(private="file")
-ctx: LoggerContext
+ctx: LockfreeLoggerContext
 
 // Single producer, single consumer ring buffer
 LogRingBuffer :: struct {
@@ -129,7 +136,7 @@ log_filename_from_source :: proc(source: LogSource) -> string {
 }
 
 @(private)
-log_write :: proc(ring_buffer: ^LogRingBuffer, msg: string) {
+lockfree_log_write :: proc(ring_buffer: ^LogRingBuffer, msg: string) {
 	if ring_buffer == nil do return
 
 	index := ring_buffer.write_index
@@ -149,7 +156,7 @@ log_write :: proc(ring_buffer: ^LogRingBuffer, msg: string) {
 }
 
 @(private)
-log_try_read :: proc(ring_buffer: ^LogRingBuffer, msg: ^Log) -> bool {
+lockfree_log_try_read :: proc(ring_buffer: ^LogRingBuffer, msg: ^Log) -> bool {
 	if ring_buffer == nil do return false
 
 	if ring_buffer.read_index != intrinsics.atomic_load_explicit(&ring_buffer.write_index, .Acquire) {
@@ -166,8 +173,17 @@ log_try_read :: proc(ring_buffer: ^LogRingBuffer, msg: ^Log) -> bool {
 
 LOG_FLUSH_TIME :: time.Millisecond * 1000
 
+_lockfree_log_flush :: proc(logger: ^LockfreeLoggerData) {
+	if logger.log_write_pos == 0 do return
+	handle, err := os.open(logger.output_filename, {.Write, .Append, .Create})
+	if err != nil do return
+	os.write(handle, logger.log_write_buffer[:logger.log_write_pos])
+	os.close(handle)
+	logger.log_write_pos = 0
+}
+
 @(private)
-log_reader_thread_proc :: proc(t: ^thread.Thread) {
+log_lockfree_reader_thread_proc :: proc(t: ^thread.Thread) {
 	last_flush := time.now()
 
 	for intrinsics.atomic_load_explicit(&ctx.logger_running, .Acquire) {
@@ -176,28 +192,14 @@ log_reader_thread_proc :: proc(t: ^thread.Thread) {
 		should_flush := time.since(last_flush) > LOG_FLUSH_TIME
 
 		for &logger in ctx.log_pools {
-			if logger.ring_buffer != nil {
-				msg = {}
-				has_log := log_try_read(logger.ring_buffer, &msg)
-
+			// bounded so one busy source can't starve the others
+			for _ in 0 ..< LOG_BUFFER_COUNT {
+				lockfree_log_try_read(logger.ring_buffer, &msg) or_break
 				log_str := strings.string_from_null_terminated_ptr(&msg[0], MAX_LOG_LENGTH)
-
-				if (has_log && len(log_str) + logger.log_write_pos >= FILE_BUFFER_SIZE) || (should_flush && logger.log_write_pos > 0) {
-					// Flush buffer to file
-					handle, err := os.open(logger.output_filename, {.Write, .Append, .Create})
-					if err == nil {
-						os.write(handle, logger.log_write_buffer[:logger.log_write_pos])
-						os.close(handle)
-						logger.log_write_pos = 0
-					}
-				}
-
-				if has_log {
-					// Write to buffer
-					copy(logger.log_write_buffer[logger.log_write_pos:], log_str)
-					logger.log_write_pos += len(log_str)
-				}
+				if len(log_str) + logger.log_write_pos >= FILE_BUFFER_SIZE do _lockfree_log_flush(&logger)
+				logger.log_write_pos += copy(logger.log_write_buffer[logger.log_write_pos:], log_str)
 			}
+			if should_flush do _lockfree_log_flush(&logger)
 		}
 
 		if should_flush {
@@ -209,26 +211,17 @@ log_reader_thread_proc :: proc(t: ^thread.Thread) {
 	}
 
 	// Flush remaining buffer to file
-	for &logger in ctx.log_pools {
-		if logger.log_write_pos > 0 {
-			handle, err := os.open(logger.output_filename, {.Write, .Create, .Append})
-			if err == nil {
-				os.write(handle, logger.log_write_buffer[:logger.log_write_pos])
-				os.close(handle)
-				logger.log_write_pos = 0
-			}
-		}
-	}
+	for &logger in ctx.log_pools do _lockfree_log_flush(&logger)
 }
 
-logger_proc :: proc(
+lockfree_logger_proc :: proc(
 	logger_data: rawptr,
 	level: runtime.Logger_Level,
 	text: string,
 	options: runtime.Logger_Options,
 	location := #caller_location
 ) {
-	data := cast(^LoggerData)logger_data
+	data := cast(^LockfreeLoggerData)logger_data
 
 	if data == nil || data.ring_buffer == nil {
 		return
@@ -238,42 +231,46 @@ logger_proc :: proc(
 	// Construct log
 	logstr := fmt.bprintln(newlog[:], "[", level, "] ", text, sep="")
 
-	log_write(data.ring_buffer, logstr)
+	lockfree_log_write(data.ring_buffer, logstr)
 }
 
 @(private)
-test_stop_thread :: proc() {
+test_stop_lockfree_thread :: proc() {
 	intrinsics.atomic_store_explicit(&ctx.logger_running, false, .Release)
 	thread.join(ctx.reader_thread)
 	thread.destroy(ctx.reader_thread)
-	ctx.reader_thread = thread.create(log_reader_thread_proc)
+	ctx.reader_thread = thread.create(log_lockfree_reader_thread_proc)
 	ctx.reader_thread.init_context = context
 }
 
 @(private)
-test_start_thread :: proc() {
+test_start_lockfree_thread :: proc() {
 	intrinsics.atomic_store_explicit(&ctx.logger_running, true, .Release)
 	thread.start(ctx.reader_thread)
 }
 
 @(test)
-test_logger :: proc(t: ^testing.T) {
+test_lockfree_logger :: proc(t: ^testing.T) {
 
-	log_init("")
+	_lockfree_log_init("")
 	defer {
-		log_exit()
+		lockfree_log_exit()
 		for &logger in ctx.log_pools {
 			os.remove(logger.output_filename)
 		}
 		free_all(context.temp_allocator)
 	}
 
-	context.logger = get_logger(.Processor)
+	// failed expects go to context.logger, so only swap it around log calls
+	file_logger := get_lockfree_logger(.Processor)
 
 	// Test 1: Basic logging
 	{
 		test_msg := "Hello, logger"
-		log.info(test_msg)
+		{
+			context.logger = file_logger
+			log.info(test_msg)
+		}
 
 		time.sleep(2 * LOG_FLUSH_TIME)
 
@@ -284,19 +281,24 @@ test_logger :: proc(t: ^testing.T) {
 
 	// Test 2: Buffer full handling
 	{
-		test_stop_thread()
+		test_stop_lockfree_thread()
 		// Ring buffer stores (buffer size - 1) messages - so we can write LOG_BUFFER_COUNT - 1 messages
-		for i in 0 ..< LOG_BUFFER_COUNT - 1 {
-			log.debug("Message", i)
-		}
-
 		dropped_str := "This should be dropped"
-
-		log.error(dropped_str)
-		test_start_thread()
+		{
+			context.logger = file_logger
+			for i in 0 ..< LOG_BUFFER_COUNT - 1 {
+				log.debug("Message", i)
+			}
+			log.error(dropped_str)
+		}
+		test_start_lockfree_thread()
 
 		time.sleep(2 * LOG_FLUSH_TIME)
-		log.info("This should not be dropped")
+		{
+			context.logger = file_logger
+			log.info("This should not be dropped")
+		}
+		time.sleep(2 * LOG_FLUSH_TIME)
 
 		content, err := os.read_entire_file(ctx.log_pools[.Processor].output_filename, allocator = context.temp_allocator)
 		testing.expect(t, err == nil, "Failed to read log file")
@@ -324,7 +326,7 @@ test_logger :: proc(t: ^testing.T) {
 		for src in LogSource {
 			threads[src] = thread.create(proc(th: ^thread.Thread) {
 				p := cast(^Producer)th.data
-				context.logger = get_logger(p.source)
+				context.logger = get_lockfree_logger(p.source)
 				for i in 0 ..< p.count {
 					log.info("TSAN_MARKER", p.source, i)
 				}
