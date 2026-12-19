@@ -42,6 +42,7 @@ WidgetState :: enum { Hover, Active, Open, Selected, Disabled }
 PaintArgs :: struct {
 	size: Vec2f,
 	value: f32, // normalized
+	value2: f32, // normalized, a scrollbar thumb's end or a meter's peak
 	text: string,
 	text_size: f32,
 	text_align: AlignX,
@@ -95,6 +96,7 @@ Theme :: struct {
 
 	panel, popup, label, button, knob, slider, toggle, drop_down, menu_item, number_box: Painter,
 	selectable, momentary, segmented, segment, radio, separator, section: Painter,
+	tab, scrollbar, meter, led: Painter,
 }
 
 KNOB_ARC_DEFAULT :: KnobArc{
@@ -146,6 +148,8 @@ DEFAULT_THEME :: Theme{
 	},
 	separator = {colors = #partial {.Border = ColorU8{0x50, 0x50, 0x50, 0xff}}},
 	section = {colors = #partial {.Border = ColorU8{0x50, 0x50, 0x50, 0xff}}},
+	scrollbar = {size = {6, 0}},
+	meter = {size = {8, 0}},
 }
 
 // keeps base alpha
@@ -235,6 +239,7 @@ Id :: u64
 
 RETAINED_SIZE :: 1024 // power of two
 RETAINED_PAYLOAD_SIZE :: 64
+_RETAINED_KEEP_FRAMES :: 300 // a hidden tab page keeps its state this long, unless the store is half full
 
 Retained :: struct #align(16) {
 	payload: [RETAINED_PAYLOAD_SIZE]u8, // 16 byte aligned
@@ -368,7 +373,7 @@ UIContext :: struct {
 	dup_key_warned: bool,
 	retained_full_warned: bool,
 
-	// Kept across frames by key, swept when not touched for a frame
+	// Kept across frames by key, swept when not touched for a while
 	retained: [RETAINED_SIZE]Retained,
 	retained_count: int,
 	retained_scratch: Retained, // handed out when the store is full
@@ -391,6 +396,11 @@ _ui_make_key :: proc(ctx: ^UIContext, parent: Id, loc: runtime.Source_Code_Locat
 	ctx.site_counts[site] = n + 1
 	key := _key_mix(site, u64(n))
 	return key if key != 0 else 1
+}
+
+_ui_salted_key :: proc(id: Id, salt: u64) -> Id {
+	k := _key_mix(id, salt)
+	return k if k != 0 else 1
 }
 
 _ui_push_key_raw :: proc(ctx: ^UIContext, value: u64) {
@@ -805,9 +815,10 @@ _ui_update_retained :: proc(ctx: ^UIContext) {
 // Backward shift deletion, so probe chains stay intact without tombstones
 _ui_sweep_retained :: proc(ctx: ^UIContext) {
 	mask := RETAINED_SIZE - 1
+	keep := u32(_RETAINED_KEEP_FRAMES) if ctx.retained_count < RETAINED_SIZE / 2 else 1
 	i := 0
 	for i < RETAINED_SIZE {
-		if ctx.retained[i].key == 0 || ctx.retained[i].touched == ctx.frame_counter {
+		if ctx.retained[i].key == 0 || ctx.frame_counter - ctx.retained[i].touched < keep {
 			i += 1
 			continue
 		}
@@ -1104,6 +1115,9 @@ test_retained_payload_and_sweep :: proc(t: ^testing.T) {
 	_ui_retained_get(&ctx, 1 + RETAINED_SIZE)
 	_ui_retained_get(&ctx, 1 + 2 * RETAINED_SIZE).hover_t = 0.5
 	ctx.frame_counter = 2
+	_ui_sweep_retained(&ctx)
+	testing.expect_value(t, ctx.retained_count, 3)
+	ctx.frame_counter = 1 + _RETAINED_KEEP_FRAMES
 	_ui_retained_get(&ctx, 1 + 2 * RETAINED_SIZE)
 	_ui_sweep_retained(&ctx)
 	testing.expect_value(t, ctx.retained_count, 1)

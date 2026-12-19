@@ -13,6 +13,9 @@ TOGGLE_LED :: Painter{paint = paint_toggle_led, size = {16, 16}}
 TOGGLE_POWER :: Painter{paint = paint_toggle_power, size = {30, 30}}
 
 _SEGMENT_INSET :: 2
+_SCROLL_MIN_THUMB :: 24
+_METER_HOLD :: 1.5 // seconds
+_METER_FALL_DB :: 24 // per second
 
 FloatBinding :: struct {
 	val: ^f32,
@@ -159,6 +162,132 @@ ui_section :: proc(ctx: ^UIContext, title: string, layout: Layout, loc := #calle
 _ui_section_close :: proc(ctx: ^UIContext, title: string, layout: Layout, loc: runtime.Source_Code_Location) {
 	ui_close_component(ctx)
 	ui_close_component(ctx)
+}
+
+// a tab bar over a box, w and h size both and the rest lays out the page
+@(deferred_in = _ui_tabs_close)
+ui_tabs :: proc(ctx: ^UIContext, page: ^int, labels: []string, layout: Layout = {}, loc := #caller_location) -> bool {
+	col := ui_open_component(ctx, loc)
+	t := ui_theme(ctx)
+	col.layout = {dir = .Vertical, w = layout.w, h = layout.h}
+	bar := ui_open_component(ctx)
+	bar.layout = {w = ui_grow(), gap = t.gap}
+	size := t.text_size[t.text_role]
+	for label, i in labels {
+		tab := ui_open_component(ctx)
+		if ui_signal(ctx, tab).clicked do page^ = i
+		tab.layout.w = ui_fixed(draw_measure_text(ctx.plugin.draw, label, size).x + t.pad * 2)
+		tab.layout.h = ui_fixed(t.control_h)
+		tab.paint_args = {text = label, text_size = size}
+		_ui_set_painter(tab, &t.tab, paint_tab)
+		ui_close_component(ctx)
+	}
+	_ui_mark_selected(bar, page^)
+	ui_close_component(ctx)
+	box := ui_open_component(ctx)
+	l := layout
+	l.w, l.h = ui_grow(), ui_grow()
+	l.padding = {l.padding.left + t.pad, l.padding.top + t.pad, l.padding.right + t.pad, l.padding.bottom + t.pad}
+	_ui_set_layout(ctx, box, l)
+	_ui_set_painter(box, &t.panel, paint_panel)
+	return true
+}
+_ui_tabs_close :: proc(ctx: ^UIContext, page: ^int, labels: []string, layout: Layout, loc: runtime.Source_Code_Location) {
+	ui_close_component(ctx)
+	ui_close_component(ctx)
+}
+
+// w and h size the area, the rest lays out the content. Scrolls Y when layout.scroll is empty
+// A fit axis grows with the content up to its max, then scrolls
+@(deferred_in = _ui_scroll_area_close)
+ui_scroll_area :: proc(ctx: ^UIContext, layout: Layout, loc := #caller_location) -> bool {
+	area := ui_open_component(ctx, loc)
+	area.layout = {dir = .Stack, w = layout.w, h = layout.h}
+	content := ui_open_component(ctx)
+	l := layout
+	if l.scroll == {} do l.scroll = {.Y}
+	if l.w.type != .Fit do l.w = ui_grow()
+	if l.h.type != .Fit do l.h = ui_grow()
+	_ui_set_layout(ctx, content, l)
+	// before the content, so a list builds the rows the bar scrolled to
+	s := _ui_scroll_state(ctx, content.id)
+	disabled := _comp_theme(ctx, area).disabled
+	for a in l.scroll do _ui_scrollbar_drag(ctx, _ui_salted_key(area.id, 0x7f4a7c159e3779b9 + u64(a)), s, a, disabled)
+	return true
+}
+_ui_scroll_area_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Source_Code_Location) {
+	content := ctx.current_component
+	ui_close_component(ctx)
+	area := ctx.current_component
+	s := _ui_scroll_state(ctx, content.id)
+	t := ui_theme(ctx)
+	thick := ui_fixed(_painter_size(&t.scrollbar, DEFAULT_THEME.scrollbar.size).x)
+	for a in content.layout.scroll {
+		i := int(a)
+		if s.content[i] <= s.view[i] do continue
+		bar := ui_open_component(ctx)
+		bar.id = _ui_salted_key(area.id, 0x7f4a7c159e3779b9 + u64(a))
+		bar.interactive = true
+		bar.retained = _ui_retained_get(ctx, bar.id)
+		if a == .Y {
+			bar.layout.w, bar.layout.h = thick, ui_grow()
+			bar.align_self_x = .Right
+		} else {
+			bar.layout.w, bar.layout.h = ui_grow(), thick
+			bar.align_self_y = .Bottom
+		}
+		bar.paint_args = {value = s.offset[i] / s.content[i], value2 = (s.offset[i] + s.view[i]) / s.content[i], vertical = a == .Y}
+		_ui_set_painter(bar, &t.scrollbar, paint_scrollbar)
+		ui_close_component(ctx)
+	}
+	ui_close_component(ctx)
+}
+
+// key is the bar's, which the area adds after its content when it overflows
+_ui_scrollbar_drag :: proc(ctx: ^UIContext, key: Id, s: ^_ScrollState, a: Axis, disabled: bool) {
+	r := _ui_retained_get(ctx, key).rect
+	sig := _ui_signal_rect(ctx, key, r, disabled)
+	i := int(a)
+	range := s.content[i] - s.view[i]
+	if range <= 0 do return
+	track := r.w if a == .X else r.h
+	pos, length := _scroll_thumb(track, s.offset[i] / s.content[i], (s.offset[i] + s.view[i]) / s.content[i])
+	travel := track - length
+	if travel <= 0 do return
+	if sig.pressed {
+		at := sig.local[i]
+		if at < pos || at > pos + length do s.offset[i] = clamp((at - length / 2) / travel, 0, 1) * range
+		ctx.drag_anchor_pos[i] = s.offset[i]
+	}
+	if sig.dragging do s.offset[i] = clamp(ctx.drag_anchor_pos[i] + sig.drag_delta[i] * range / travel, 0, range)
+}
+
+// thumb covering lo..hi of the content
+_scroll_thumb :: proc(track, lo, hi: f32) -> (pos, length: f32) {
+	length = math.max((hi - lo) * track, math.min(_SCROLL_MIN_THUMB, track))
+	if hi - lo < 1 do pos = lo / (1 - (hi - lo)) * (track - length)
+	return
+}
+
+// Rows to build in the open vertical scroll area, each row_h tall. Rows outside become padding
+ui_list_visible :: proc(ctx: ^UIContext, count: int, row_h: f32) -> (first, last: int) {
+	c := ctx.current_component
+	assert(.Y in c.layout.scroll, "ui_list_visible needs a vertical scroll area")
+	pitch := row_h + c.layout.gap
+	if count <= 0 || pitch <= 0 do return 0, 0
+	s := _ui_scroll_state(ctx, c.id)
+	view := s.view.y if s.view.y > 0 else ctx.root.calc_bounds.h
+	pad := c.layout.padding.top
+	// layout applies this frame's wheel, so build for it now
+	offset := s.offset.y
+	if ctx.scroll_target[.Y] == c.id do offset -= ctx.mouse.scroll_delta.y
+	content := pad + f32(count) * pitch - c.layout.gap + c.layout.padding.bottom
+	offset = clamp(offset, 0, math.max(content - view, 0))
+	first = clamp(int((offset - pad) / pitch), 0, count)
+	last = clamp(int(math.ceil((offset + view - pad) / pitch)), first, count)
+	c.layout.padding.top += f32(first) * pitch
+	c.layout.padding.bottom += f32(count - last) * pitch
+	return
 }
 
 // grows on both axes by default, paint gets user as p.user
@@ -497,6 +626,62 @@ ui_image :: proc(ctx: ^UIContext, img: ImageId, size := Vec2f{}, loc := #caller_
 
 _paint_image :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	draw_icon(d, p.icon, {0, 0, p.size.x, p.size.y}, {255, 255, 255, 255})
+}
+
+_MeterState :: struct {
+	bar, peak, hold: f32,
+}
+
+// level is linear amplitude, drawn on a dB scale with a held peak
+ui_meter :: proc(ctx: ^UIContext, level: f32, min_db: f32 = -60, max_db: f32 = 0, orientation: SliderOrientation = .Vertical, loc := #caller_location) {
+	comp := ui_open_component(ctx, loc)
+	t := ui_theme(ctx)
+	db := 20 * math.log10(math.max(level, 1e-9))
+	s, _ := ui_retained(ctx, comp.id, _MeterState)
+	_meter_update(s, clamp((db - min_db) / (max_db - min_db), 0, 1), ctx.plugin.frame_dt, _METER_FALL_DB / (max_db - min_db))
+	thick := _painter_size(&t.meter, DEFAULT_THEME.meter.size).x
+	if orientation == .Vertical {
+		comp.layout.w = ui_fixed(thick)
+		comp.layout.h = ui_grow(min = 100)
+	} else {
+		comp.layout.w = ui_grow(min = 100)
+		comp.layout.h = ui_fixed(thick)
+	}
+	comp.paint_args = {value = s.bar, value2 = s.peak, vertical = orientation == .Vertical}
+	_ui_set_painter(comp, &t.meter, paint_meter)
+	ui_close_component(ctx)
+}
+
+// the bar falls right away, the peak after the hold
+_meter_update :: proc(s: ^_MeterState, norm, dt, fall: f32) {
+	s.bar = math.max(norm, s.bar - fall * dt)
+	if norm >= s.peak {
+		s.peak = norm
+		s.hold = _METER_HOLD
+	} else if s.hold > 0 {
+		s.hold -= dt
+	} else {
+		s.peak = math.max(norm, s.peak - fall * dt)
+	}
+}
+
+// lights at once, fades when off
+ui_led :: proc(ctx: ^UIContext, on: bool, loc := #caller_location) {
+	comp := ui_open_component(ctx, loc)
+	t := ui_theme(ctx)
+	v, _ := ui_retained(ctx, comp.id, f32)
+	if on {
+		v^ = 1
+	} else {
+		_approach(v, 0, 10, ctx.plugin.frame_dt)
+	}
+	size := _painter_size(&t.led, TOGGLE_LED.size)
+	comp.layout.w = ui_fixed(size.x)
+	comp.layout.h = ui_fixed(size.y)
+	comp.paint_args.value = 1 if on else 0
+	comp.paint_args.value_t = v^
+	_ui_set_painter(comp, &t.led, paint_toggle_led)
+	ui_close_component(ctx)
 }
 
 ui_toggle :: proc(ctx: ^UIContext, binding: ToggleBinding, loc := #caller_location) {
@@ -1059,6 +1244,43 @@ paint_section :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	draw_text(d, p.text, {t.pad, t.pad * 0.5}, color, p.text_size)
 }
 
+paint_tab :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	t, pt := p.theme, p.painter
+	hover := paint_color(t, pt, .FillHover, t.overlay)
+	hover.a = u8(f32(hover.a) * p.hover_t)
+	if hover.a > 0 do draw_rect(d, {0, 0, p.size.x, p.size.y}, {fill = hover}, t.radius * 0.5)
+	text := paint_color(t, pt, .Text, t.overlay)
+	if .Selected in p.state {
+		draw_rect(d, {0, p.size.y - 2, p.size.x, 2}, {fill = paint_color(t, pt, .Fill, t.accent)})
+	} else {
+		text = color_u8_lerp(t.text_dim, text, p.hover_t)
+	}
+	text_size := draw_measure_text(d, p.text, p.text_size)
+	draw_text(d, p.text, (p.size - text_size) * 0.5, text, p.text_size)
+}
+
+// thumb from value to value2 of the track
+paint_scrollbar :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	length := p.size.y if p.vertical else p.size.x
+	thick := p.size.x if p.vertical else p.size.y
+	pos, thumb := _scroll_thumb(length, p.value, p.value2)
+	r := RectF32{0, pos, thick, thumb} if p.vertical else RectF32{pos, 0, thumb, thick}
+	draw_rect(d, r, {fill = _paint_state_fill(p, p.theme.text_dim)}, thick / 2)
+}
+
+// bar up to value, a line at the value2 peak. Track is the overlay unless pinned
+paint_meter :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	t, pt := p.theme, p.painter
+	length := p.size.y if p.vertical else p.size.x
+	thick := p.size.x if p.vertical else p.size.y
+	fill := paint_color(t, pt, .Fill, t.accent)
+	track := t.overlay
+	if pt != nil do track = pt.colors[.Track].? or_else track
+	draw_rect(d, _slider_rect(p, 0, length, thick), {fill = track, border = paint_color(t, pt, .Border, t.overlay), border_width = 0.5}, 2)
+	if p.value > 0 do draw_rect(d, _slider_rect(p, 0, p.value * length, thick), {fill = fill}, 2)
+	if p.value2 > 0 do draw_rect(d, _slider_rect(p, math.max(p.value2 * length - 2, 0), 2, thick), {fill = fill})
+}
+
 // Tests
 
 @(test)
@@ -1097,6 +1319,46 @@ test_section_pads_its_content :: proc(t: ^testing.T) {
 	box := content.parent.calc_bounds
 	testing.expect(t, _approx(box.w, 200) && _approx(box.h, 50), "fixed width, fit height")
 	testing.expect(t, _approx(content.calc_bounds.x - box.x, 10) && _approx(content.calc_bounds.w, 180), "content fills the box inside its padding")
+}
+
+@(test)
+test_list_builds_only_visible_rows :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	ctx: UIContext
+	_test_init_ctx(&ctx)
+	list := _test_open_comp(&ctx, ui_fixed(100), ui_fixed(100), .Vertical)
+	list.layout.scroll = {.Y}
+	s := _ui_scroll_state(&ctx, list.id)
+	s.offset.y, s.view.y = 250, 100
+	first, last := ui_list_visible(&ctx, 100, 20)
+	rows: [dynamic]^Component
+	defer delete(rows)
+	for _ in first ..< last do append(&rows, _test_leaf(&ctx, ui_fixed(100), ui_fixed(20)))
+	_test_close_comp(&ctx)
+
+	ui_layout_components(&ctx)
+
+	testing.expect(t, first == 12 && last == 18, "rows 12 to 17 cover 250 to 350")
+	testing.expect_value(t, s.content.y, 2000)
+	testing.expect_value(t, rows[0].calc_bounds.y, -10)
+}
+
+@(test)
+test_scroll_thumb_keeps_a_minimum :: proc(t: ^testing.T) {
+	pos, length := _scroll_thumb(100, 0.5, 0.75)
+	testing.expect(t, _approx(pos, 50) && _approx(length, 25), "a quarter of the content halfway down")
+	pos, length = _scroll_thumb(100, 0.99, 1)
+	testing.expect(t, _approx(pos, 100 - _SCROLL_MIN_THUMB) && _approx(length, _SCROLL_MIN_THUMB), "short thumbs grow and still reach the end")
+}
+
+@(test)
+test_meter_holds_its_peak :: proc(t: ^testing.T) {
+	s: _MeterState
+	_meter_update(&s, 1, 0.1, 0.5)
+	for _ in 0 ..< 10 do _meter_update(&s, 0, 0.1, 0.5)
+	testing.expect(t, _approx(s.bar, 0.5) && s.peak == 1, "bar falls, peak holds")
+	for _ in 0 ..< 10 do _meter_update(&s, 0, 0.1, 0.5)
+	testing.expect(t, s.bar == 0 && s.peak < 1, "peak falls after the hold")
 }
 
 @(test)

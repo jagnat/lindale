@@ -339,15 +339,28 @@ _ui_size_grid_children :: proc(ctx: ^UIContext, comp: ^Component, horiz: bool) {
 	}
 }
 
+_ScrollState :: struct {
+	offset: Vec2f,
+	content, view: Vec2f, // last layout
+}
+
+// salted, so ui_retained on the component's own key can't clobber it
+_ui_scroll_state :: proc(ctx: ^UIContext, id: Id) -> ^_ScrollState {
+	s, _ := ui_retained(ctx, _ui_salted_key(id, 0x2545f4914f6cdd1d), _ScrollState)
+	return s
+}
+
 // Wheel applied and clamped to the content, kept across frames
 _ui_scroll :: proc(ctx: ^UIContext, c: ^Component) {
-	offset, _ := ui_retained(ctx, c.id, Vec2f)
+	s := _ui_scroll_state(ctx, c.id)
 	for a in c.layout.scroll {
 		i, horiz := int(a), a == .X
-		if ctx.scroll_target[a] == c.id do offset[i] -= ctx.mouse.scroll_delta[i]
-		offset[i] = clamp(offset[i], 0, math.max(ui_content_size(c, horiz) - axis_size(c, horiz)^, 0))
+		if ctx.scroll_target[a] == c.id do s.offset[i] -= ctx.mouse.scroll_delta[i]
+		s.content[i] = ui_content_size(c, horiz)
+		s.view[i] = axis_size(c, horiz)^
+		s.offset[i] = clamp(s.offset[i], 0, math.max(s.content[i] - s.view[i], 0))
 	}
-	c.scroll = offset^
+	c.scroll = s.offset
 }
 
 // Each child aligned within its cell
