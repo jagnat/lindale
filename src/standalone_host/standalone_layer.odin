@@ -66,7 +66,9 @@ run :: proc() {
 	host.block_size = i32(opts.block_size)
 	init_host(&host)
 
-	host.window = window_create(sdk.PLUGIN_NAME, sdk.zoom_view_config(host.ctrl_rt.view_config, sdk.ui_zoom(&host.ctrl_rt.plugin)))
+	cfg := sdk.zoom_view_config(host.ctrl_rt.view_config, sdk.ui_zoom(&host.ctrl_rt.plugin))
+	host.window = window_create(sdk.PLUGIN_NAME, cfg)
+	window_set_constraints(&host.window, cfg)
 	attach_view(&host, host.window.parent_view)
 
 	if !opts.no_audio {
@@ -163,6 +165,7 @@ sa_state_get :: proc(ctx: bridge.HostHandle, key: string) -> []u8 {
 
 sa_request_resize :: proc(ctx: bridge.HostHandle, width, height: i32) -> bool {
 	host := cast(^StandaloneHost)ctx
+	window_set_constraints(&host.window, sdk.zoom_view_config(host.ctrl_rt.view_config, sdk.ui_zoom(&host.ctrl_rt.plugin)))
 	window_set_size(&host.window, width, height)
 	plat.renderer_resize(host.ctrl_rt.renderer, width, height)
 	return true

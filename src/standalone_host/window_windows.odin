@@ -1,5 +1,6 @@
 package standalone_host
 
+import "base:runtime"
 import "core:math"
 import win "core:sys/windows"
 
@@ -12,10 +13,24 @@ PlatformWindow :: struct {
 
 WINDOW_CLASS_NAME :: "LindaleStandaloneWindow"
 
+_window_min, _window_max: [2]i32
+
 standalone_wndproc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM, lparam: win.LPARAM) -> win.LRESULT {
 	switch msg {
 	case win.WM_DESTROY:
 		win.PostQuitMessage(0)
+		return 0
+	case win.WM_GETMINMAXINFO:
+		context = runtime.default_context()
+		info := (^win.MINMAXINFO)(uintptr(lparam))
+		style := u32(win.GetWindowLongW(hwnd, win.GWL_STYLE))
+		dpi := win.GetDpiForWindow(hwnd)
+		lo := _window_rect(_window_min.x, _window_min.y, style, dpi)
+		info.ptMinTrackSize.x = max(info.ptMinTrackSize.x, lo.right - lo.left)
+		info.ptMinTrackSize.y = max(info.ptMinTrackSize.y, lo.bottom - lo.top)
+		hi := _window_rect(_window_max.x, _window_max.y, style, dpi)
+		if _window_max.x > 0 do info.ptMaxTrackSize.x = hi.right - hi.left
+		if _window_max.y > 0 do info.ptMaxTrackSize.y = hi.bottom - hi.top
 		return 0
 	}
 	return win.DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -61,6 +76,13 @@ window_set_size :: proc(w: ^PlatformWindow, width, height: i32) {
 	if w.hwnd == nil do return
 	rect := _window_rect(width, height, u32(win.GetWindowLongW(w.hwnd, win.GWL_STYLE)), win.GetDpiForWindow(w.hwnd))
 	win.SetWindowPos(w.hwnd, nil, 0, 0, rect.right - rect.left, rect.bottom - rect.top, win.SWP_NOMOVE | win.SWP_NOZORDER)
+}
+
+window_set_constraints :: proc(w: ^PlatformWindow, cfg: sdk.ViewConfig) {
+	_window_min, _window_max = {}, {}
+	if !cfg.resizable do return
+	_window_min = {cfg.min_width, cfg.min_height}
+	_window_max = {cfg.max_width, cfg.max_height}
 }
 
 // the renderer divides by the same dpi

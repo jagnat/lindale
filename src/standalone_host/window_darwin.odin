@@ -73,6 +73,15 @@ window_set_size :: proc(w: ^PlatformWindow, width, height: i32) {
 	w.window->setContentSize({F.Float(width), F.Float(height)})
 }
 
+window_set_constraints :: proc(w: ^PlatformWindow, cfg: sdk.ViewConfig) {
+	if w.window == nil || !cfg.resizable do return
+	w.window->setContentMinSize({F.Float(cfg.min_width), F.Float(cfg.min_height)})
+	w.window->setContentMaxSize({
+		F.Float(cfg.max_width) if cfg.max_width > 0 else F.Float(max(f32)),
+		F.Float(cfg.max_height) if cfg.max_height > 0 else F.Float(max(f32)),
+	})
+}
+
 window_run_event_loop :: proc(host: ^StandaloneHost) {
 	F.Application.sharedApplication()->run()
 }

@@ -27,6 +27,7 @@ foreign glx {
 	glXSwapBuffers :: proc(display: ^xlib.Display, drawable: xlib.XID) ---
 	glXDestroyContext :: proc(display: ^xlib.Display, ctx: GLXContext) ---
 	glXGetProcAddressARB :: proc(name: cstring) -> rawptr ---
+	glXQueryExtensionsString :: proc(display: ^xlib.Display, screen: i32) -> cstring ---
 }
 
 GLXCreateContextAttribsARBProc :: #type proc "c" (display: ^xlib.Display, config: GLXFBConfig, share: GLXContext, direct: b32, attribs: [^]i32) -> GLXContext
@@ -235,6 +236,8 @@ renderer_create :: proc(parent: rawptr, width, height: i32) -> bridge.Renderer {
 		gl_loaded = true
 	}
 
+	_disable_vsync(renderer)
+
 	if !create_pipeline(renderer) {
 		renderer_destroy(bridge.Renderer(renderer))
 		return nil
@@ -274,6 +277,21 @@ renderer_destroy :: proc(r: bridge.Renderer) {
 	xlib.CloseDisplay(renderer.display)
 
 	free(renderer)
+}
+
+_disable_vsync :: proc(renderer: ^GLRenderer) {
+	exts := string(glXQueryExtensionsString(renderer.display, xlib.DefaultScreen(renderer.display)))
+	if strings.contains(exts, "GLX_EXT_swap_control") {
+		swap_interval := cast(proc "c" (display: ^xlib.Display, drawable: xlib.XID, interval: i32))glXGetProcAddressARB("glXSwapIntervalEXT")
+		if swap_interval != nil {
+			swap_interval(renderer.display, renderer.window, 0)
+			return
+		}
+	}
+	if strings.contains(exts, "GLX_MESA_swap_control") {
+		swap_interval := cast(proc "c" (interval: u32) -> i32)glXGetProcAddressARB("glXSwapIntervalMESA")
+		if swap_interval != nil do swap_interval(0)
+	}
 }
 
 @(private="file")

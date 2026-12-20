@@ -63,6 +63,24 @@ window_set_size :: proc(w: ^PlatformWindow, width, height: i32) {
 	xlib.Flush(w.display)
 }
 
+window_set_constraints :: proc(w: ^PlatformWindow, cfg: sdk.ViewConfig) {
+	if w.display == nil || w.fixed_size do return
+	hints := xlib.AllocSizeHints()
+	if cfg.min_width > 0 || cfg.min_height > 0 {
+		hints.flags += {.PMinSize}
+		hints.min_width, hints.min_height = _physical_size(w.display, cfg.min_width, cfg.min_height)
+	}
+	if cfg.max_width > 0 || cfg.max_height > 0 {
+		hints.flags += {.PMaxSize}
+		hints.max_width, hints.max_height = _physical_size(w.display, cfg.max_width, cfg.max_height)
+		if cfg.max_width <= 0 do hints.max_width = max(i32)
+		if cfg.max_height <= 0 do hints.max_height = max(i32)
+	}
+	xlib.SetWMNormalHints(w.display, w.window, hints)
+	xlib.Free(hints)
+	xlib.Flush(w.display)
+}
+
 // the renderer divides the window size by the same scale
 _physical_size :: proc(display: ^xlib.Display, width, height: i32) -> (i32, i32) {
 	s := plat.get_scale_factor(display)
