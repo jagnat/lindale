@@ -113,6 +113,7 @@ PluginController :: struct {
 	ui: ^UIContext,
 	mouse: b.MouseState,
 	keys: b.KeyState,
+	input: b.InputQueue, // drained into mouse and keys by ui_frame_begin
 	view_bounds: RectI32,
 	zoom: f32, // 0 means 1, read through ui_zoom
 	pending_zoom: f32, // applied before the next draw
@@ -241,6 +242,7 @@ framework_view_removed :: proc(plug: ^PluginController) {
 	}
 	plug.mouse = {}
 	plug.keys = {}
+	plug.input = {}
 	if plug.draw != nil {
 		font_invalidate_texture(&plug.draw.font_state)
 	}

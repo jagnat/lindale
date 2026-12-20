@@ -679,7 +679,85 @@ ui_close_component :: proc(ctx: ^UIContext) {
 	ctx.current_component = comp.parent
 }
 
+_SHORTCUT_KEYS :: bit_set[Key]{.A, .C, .V, .X, .Y, .Z}
+
+// Merges queued events into this frame's state.
+// Stops at the first event that would lose its order within one frame, the rest wait for the next.
+_ui_drain_input :: proc(q: ^b.InputQueue, mouse: ^MouseState, keys: ^KeyState) {
+	buttons := mouse.pressed + mouse.released // changed this frame
+	keys_changed := keys.pressed
+	edit_key := keys.pressed != {}
+	typed := keys.text_len > 0
+	wheeled := mouse.scroll_delta != {}
+
+	drain: for q.count > 0 {
+		e := q.events[q.head]
+		pos, mods := mouse.pos, mouse.modifiers
+		#partial switch v in e {
+		case b.MouseButtonEvent: pos, mods = v.pos, v.mods
+		case b.MouseMoveEvent: pos, mods = v.pos, v.mods
+		case b.MouseWheelEvent: pos, mods = v.pos, v.mods
+		case b.KeyEvent: mods = v.mods
+		}
+		// clicks keep their position, and clicks, wheel and keys keep their modifiers
+		if buttons != {} && pos != mouse.pos do break drain
+		if (buttons != {} || wheeled || edit_key) && mods != mouse.modifiers do break drain
+
+		switch v in e {
+		case b.MouseButtonEvent:
+			if v.button in buttons || (v.down && (typed || edit_key)) do break drain
+			if v.down {
+				mouse.down += {v.button}
+				mouse.pressed += {v.button}
+				if v.double do mouse.double_clicked += {v.button}
+				buttons += {v.button}
+			} else if v.button in mouse.down {
+				mouse.down -= {v.button}
+				mouse.released += {v.button}
+				buttons += {v.button}
+			}
+		case b.MouseMoveEvent:
+		case b.MouseWheelEvent:
+			mouse.scroll_delta += v.delta
+			wheeled = true
+		case b.KeyEvent:
+			if v.key in keys_changed do break drain
+			if v.down {
+				// plain letters come with their text, so they don't conflict with it
+				edits := v.key not_in _SHORTCUT_KEYS || v.mods & {.Ctrl, .Super} != {}
+				if edits && (typed || edit_key) do break drain
+				edit_key ||= edits
+				keys.down += {v.key}
+				keys.pressed += {v.key}
+			} else {
+				keys.down -= {v.key}
+			}
+			keys_changed += {v.key}
+		case b.TextEvent:
+			if edit_key || keys.text_len + 4 > len(keys.text) do break drain
+			b.key_state_add_text(keys, v.r)
+			typed = true
+		case b.FocusLostEvent:
+			if typed || edit_key || mouse.pressed != {} do break drain
+			mouse.down = {}
+			keys.down = {}
+			keys.focus_lost = true
+		}
+		mouse.pos = pos
+		mouse.modifiers = mods
+		q.head = (q.head + 1) % len(q.events)
+		q.count -= 1
+	}
+
+	// a lost event may have been a release, so let go of everything
+	if q.count == 0 && q.dropped > 0 {
+		q.dropped = 0
+		b.input_push(q, b.FocusLostEvent{})
+	}
+}
+
 ui_frame_begin :: proc(ctx: ^UIContext) {
+	_ui_drain_input(&ctx.plugin.input, &ctx.plugin.mouse, &ctx.plugin.keys)
 	zoom := ui_zoom(ctx.plugin)
 	ctx.mouse = ctx.plugin.mouse
 	ctx.mouse.pos /= zoom
@@ -1297,4 +1375,118 @@ test_detached_component_clears_hitbox_immediately :: proc(t: ^testing.T) {
 	frame(&ctx, true)
 	_ui_hit_test(&ctx)
 	testing.expect_value(t, ctx.hovered_id, behind_id)
+}
+
+_TestInput :: struct {
+	q: b.InputQueue,
+	mouse: MouseState,
+	keys: KeyState,
+}
+
+_test_input_push :: proc(s: ^_TestInput, events: ..b.InputEvent) {
+	for e in events do b.input_push(&s.q, e)
+}
+
+_test_input_frame :: proc(s: ^_TestInput) -> (text: string) {
+	s.mouse = {pos = s.mouse.pos, down = s.mouse.down, modifiers = s.mouse.modifiers}
+	s.keys = {down = s.keys.down, editing = s.keys.editing}
+	_ui_drain_input(&s.q, &s.mouse, &s.keys)
+	return string(s.keys.text[:s.keys.text_len])
+}
+
+@(test)
+test_drain_input_mouse :: proc(t: ^testing.T) {
+	s: _TestInput
+	_test_input_push(&s,
+		b.MouseMoveEvent{pos = {1, 1}},
+		b.MouseButtonEvent{button = .Left, down = true, double = true, pos = {2, 2}, mods = {.Shift}},
+		b.MouseButtonEvent{button = .Left, pos = {2, 2}},
+		b.MouseMoveEvent{pos = {9, 9}},
+		b.MouseWheelEvent{delta = {0, 40}, pos = {9, 9}},
+	)
+	_test_input_frame(&s)
+	testing.expect(t, s.mouse.pressed == {.Left} && s.mouse.double_clicked == {.Left} && s.mouse.down == {.Left}, "press")
+	testing.expect(t, s.mouse.pos == {2, 2} && s.mouse.modifiers == {.Shift}, "press keeps its position and modifiers")
+	_test_input_frame(&s)
+	testing.expect(t, s.mouse.pressed == {} && s.mouse.released == {.Left} && s.mouse.down == {} && s.mouse.pos == {2, 2}, "release waits a frame")
+	_test_input_frame(&s)
+	testing.expect(t, s.mouse.pos == {9, 9} && s.mouse.scroll_delta == {0, 40} && s.q.count == 0, "then the move and wheel")
+
+	_test_input_push(&s, b.MouseButtonEvent{button = .Left, pos = {9, 9}})
+	_test_input_frame(&s)
+	testing.expect(t, s.mouse.released == {}, "a release without a press is ignored")
+}
+
+@(test)
+test_drain_input_text_order :: proc(t: ^testing.T) {
+	s: _TestInput
+	_test_input_push(&s,
+		b.KeyEvent{key = .A, down = true}, b.TextEvent{'a'}, b.KeyEvent{key = .A}, b.TextEvent{'b'},
+		b.KeyEvent{key = .Backspace, down = true},
+		b.KeyEvent{key = .Backspace, down = true, repeat = true},
+		b.KeyEvent{key = .Left, down = true},
+		b.TextEvent{'c'},
+		b.KeyEvent{key = .V, down = true, mods = {.Ctrl}},
+	)
+	testing.expect_value(t, _test_input_frame(&s), "a")
+	testing.expect_value(t, _test_input_frame(&s), "b")
+	for k in ([?]Key{.Backspace, .Backspace, .Left}) {
+		testing.expect_value(t, _test_input_frame(&s), "")
+		testing.expect_value(t, s.keys.pressed, bit_set[Key]{k})
+	}
+	testing.expect_value(t, _test_input_frame(&s), "c")
+	testing.expect_value(t, _test_input_frame(&s), "")
+	testing.expect(t, s.keys.pressed == {.V} && s.mouse.modifiers == {.Ctrl}, "shortcut waits for text")
+
+	for _ in 0 ..< 20 do _test_input_push(&s, b.TextEvent{0xe9})
+	n := len(_test_input_frame(&s))
+	n += len(_test_input_frame(&s))
+	testing.expect(t, n == 40 && s.q.count == 0, "long text is split, not cut")
+}
+
+@(test)
+test_drain_input_focus_loss :: proc(t: ^testing.T) {
+	s: _TestInput
+	_test_input_push(&s,
+		b.TextEvent{'a'},
+		b.MouseButtonEvent{button = .Left, down = true},
+		b.FocusLostEvent{},
+	)
+	testing.expect(t, _test_input_frame(&s) == "a" && s.mouse.pressed == {}, "text lands before the click away")
+	_test_input_frame(&s)
+	testing.expect(t, s.mouse.pressed == {.Left} && !s.keys.focus_lost, "press")
+	_test_input_frame(&s)
+	testing.expect(t, s.mouse.down == {} && s.keys.focus_lost, "focus loss lets go")
+
+	_test_input_push(&s, b.MouseButtonEvent{button = .Left, down = true})
+	for s.q.dropped == 0 do _test_input_push(&s, b.TextEvent{'a'})
+	for s.q.count > 0 do _test_input_frame(&s)
+	testing.expect(t, s.mouse.down == {} && s.keys.focus_lost && s.q.dropped == 0, "dropped events let go too")
+}
+
+@(test)
+test_drain_input_keeps_direct_writes :: proc(t: ^testing.T) {
+	s: _TestInput
+	s.mouse = {pos = {5, 5}, down = {.Left}, pressed = {.Left}, scroll_delta = {0, 3}}
+	s.keys.pressed = {.Enter}
+	mouse, keys := s.mouse, s.keys
+	_ui_drain_input(&s.q, &s.mouse, &s.keys)
+	testing.expect(t, s.mouse == mouse && s.keys == keys, "an empty queue changes nothing")
+
+	_test_input_push(&s, b.MouseButtonEvent{button = .Left, pos = {5, 5}})
+	_ui_drain_input(&s.q, &s.mouse, &s.keys)
+	testing.expect(t, s.mouse == mouse && s.q.count == 1, "a direct press holds back its release")
+}
+
+@(test)
+test_frame_begin_drains_input :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	platform := b.PlatformApi{get_size = proc(r: b.Renderer) -> b.RendererSize { return {logical_width = 100, logical_height = 100} }}
+	host := b.HostContext{platform = &platform, frame_allocator = context.temp_allocator}
+	plug := PluginController{host = &host, zoom = 2}
+	ctx := new(UIContext, context.temp_allocator)
+	ctx.plugin = &plug
+	b.input_push(&plug.input, b.MouseButtonEvent{button = .Left, down = true, pos = {20, 10}})
+	ui_frame_begin(ctx)
+	testing.expect(t, ctx.mouse.pos == {10, 5} && ctx.mouse.pressed == {.Left} && plug.input.count == 0)
 }
