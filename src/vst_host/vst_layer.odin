@@ -1197,7 +1197,7 @@ create_lindale_controller :: proc () -> ^LindaleController {
 
 		utf16.encode_string(info.title[:], desc.name)
 		utf16.encode_string(info.shortTitle[:], desc.short_name)
-		utf16.encode_string(info.units[:], bridge.param_unit_strings[desc.unit])
+		utf16.encode_string(info.units[:], bridge.param_unit_text(desc))
 
 		return vst3.kResultOk
 	}

@@ -56,6 +56,22 @@ ParamDescriptor :: struct {
 	flags: ParamFlagSet,
 	smooth_ms: f32,
 	labels: []string, // discrete display labels shared by DAW and UI
+	precision: Maybe(u8), // decimal places
+	unit_text: string, // overrides unit, e.g. "st"
+	display_offset: f64, // 1 shows 0..15 as 1..16
+	description: string,
+}
+
+param_desc_merge_hot :: proc(host, hot: ParamDescriptor) -> ParamDescriptor {
+	d := host
+	d.name, d.short_name, d.labels = hot.name, hot.short_name, hot.labels
+	d.precision, d.unit_text = hot.precision, hot.unit_text
+	d.display_offset, d.description = hot.display_offset, hot.description
+	return d
+}
+
+param_unit_text :: proc(desc: ParamDescriptor) -> string {
+	return desc.unit_text if desc.unit_text != "" else param_unit_strings[desc.unit]
 }
 
 // reserved prefix that framework param ids and state keys start with
@@ -138,29 +154,22 @@ param_format_value :: proc(value: f64, desc: ParamDescriptor, buf: []u8) -> stri
 	if label, ok := param_label_for_value(value, desc); ok {
 		return fmt.bprintf(buf, "%s", label)
 	}
-	switch desc.unit {
-	case .Decibel, .Normalized, .None:
-		return fmt.bprintf(buf, "{:.2f}", value)
-	case .Hertz, .Percentage, .Milliseconds:
-		return fmt.bprintf(buf, "{:.0f}", value)
-	}
-	return fmt.bprintf(buf, "{:.2f}", value)
+	return fmt.bprintf(buf, "%.*f", _param_precision(desc), value + desc.display_offset)
 }
 
 param_format_value_with_unit :: proc(value: f64, desc: ParamDescriptor, buf: []u8) -> string {
-	if label, ok := param_label_for_value(value, desc); ok {
-		return fmt.bprintf(buf, "%s", label)
-	}
-	unit_str := param_unit_strings[desc.unit]
+	unit := param_unit_text(desc)
+	if len(desc.labels) > 0 || unit == "" do return param_format_value(value, desc, buf)
+	return fmt.bprintf(buf, "%.*f %s", _param_precision(desc), value + desc.display_offset, unit)
+}
+
+_param_precision :: proc(desc: ParamDescriptor) -> int {
+	if p, ok := desc.precision.?; ok do return int(p)
 	switch desc.unit {
-	case .Decibel, .Normalized, .None:
-		if len(unit_str) > 0 do return fmt.bprintf(buf, "{:.2f} {}", value, unit_str)
-		return fmt.bprintf(buf, "{:.2f}", value)
-	case .Hertz, .Percentage, .Milliseconds:
-		if len(unit_str) > 0 do return fmt.bprintf(buf, "{:.0f} {}", value, unit_str)
-		return fmt.bprintf(buf, "{:.0f}", value)
+	case .Decibel, .Normalized, .None: return 2
+	case .Hertz, .Percentage, .Milliseconds: return 0
 	}
-	return fmt.bprintf(buf, "{:.2f}", value)
+	return 2
 }
 
 param_parse_value :: proc(str: string, desc: ParamDescriptor) -> (f64, bool) {
@@ -177,7 +186,7 @@ param_parse_value :: proc(str: string, desc: ParamDescriptor) -> (f64, bool) {
 	}
 	n, _, ok := strconv.parse_f64_prefix(trimmed)
 	if !ok do return 0, false
-	return clamp(n, desc.min, desc.max), true
+	return clamp(n - desc.display_offset, desc.min, desc.max), true
 }
 
 @test
@@ -269,4 +278,43 @@ test_param_labels_format_and_parse :: proc(t: ^testing.T) {
 	val, ok := param_parse_value("1/8t", desc)
 	testing.expect(t, ok)
 	testing.expect_value(t, val, 2.0)
+}
+
+@test
+test_param_display_fields :: proc(t: ^testing.T) {
+	buf: [64]u8
+	db := ParamDescriptor{min = -60, max = 12, unit = .Decibel}
+	testing.expect_value(t, param_format_value(-6.5, db, buf[:]), "-6.50")
+	testing.expect_value(t, param_format_value_with_unit(-6.5, db, buf[:]), "-6.50 dB")
+	hz := ParamDescriptor{min = 20, max = 20000, unit = .Hertz}
+	testing.expect_value(t, param_format_value_with_unit(440.4, hz, buf[:]), "440 Hz")
+	hz.precision = 1
+	testing.expect_value(t, param_format_value_with_unit(440.4, hz, buf[:]), "440.4 Hz")
+
+	tune := ParamDescriptor{min = -24, max = 24, unit = .None, precision = 0, unit_text = "st"}
+	testing.expect_value(t, param_format_value(7, tune, buf[:]), "7")
+	testing.expect_value(t, param_format_value_with_unit(7, tune, buf[:]), "7 st")
+	val, ok := param_parse_value("-12 st", tune)
+	testing.expect(t, ok && val == -12)
+
+	channel := ParamDescriptor{min = 0, max = 15, step_count = 15, unit = .None, precision = 0, display_offset = 1}
+	testing.expect_value(t, param_format_value_with_unit(0, channel, buf[:]), "1")
+	for shown in ([?][2]f64{{16, 15}, {1, 0}, {0, 0}, {99, 15}}) {
+		val, ok = param_parse_value(fmt.bprintf(buf[:], "%v", shown[0]), channel)
+		testing.expect(t, ok)
+		testing.expect_value(t, val, shown[1])
+	}
+
+	labels := [?]string{"Off", "On"}
+	toggle := ParamDescriptor{max = 1, step_count = 1, labels = labels[:], unit_text = "x", display_offset = 1}
+	testing.expect_value(t, param_format_value_with_unit(1, toggle, buf[:]), "On")
+}
+
+@test
+test_param_desc_merge_hot :: proc(t: ^testing.T) {
+	host := ParamDescriptor{id = "a", name = "Old", max = 1, unit = .None}
+	hot := ParamDescriptor{id = "b", name = "New", short_name = "N", max = 5, unit = .Hertz, precision = 3, unit_text = "st", display_offset = 1, description = "help"}
+	d := param_desc_merge_hot(host, hot)
+	testing.expect(t, d.id == "a" && d.max == 1 && d.unit == .None, "host fields kept")
+	testing.expect(t, d.name == "New" && d.short_name == "N" && d.precision == 3 && d.unit_text == "st" && d.display_offset == 1 && d.description == "help", "display fields from hot")
 }

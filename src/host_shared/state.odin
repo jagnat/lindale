@@ -32,6 +32,8 @@ param_table_init :: proc(t: ^ParamTable, plugin_descs, framework_descs: []bridge
 		d.id = strings.clone(d.id, allocator)
 		d.name = strings.clone(d.name, allocator)
 		d.short_name = strings.clone(d.short_name, allocator)
+		d.unit_text = strings.clone(d.unit_text, allocator)
+		d.description = strings.clone(d.description, allocator)
 		if len(d.labels) > 0 {
 			cloned := make([]string, len(d.labels), allocator)
 			for lbl, j in d.labels {
@@ -77,6 +79,8 @@ param_table_destroy :: proc(t: ^ParamTable, allocator := context.allocator) {
 		delete(d.id, allocator)
 		delete(d.name, allocator)
 		delete(d.short_name, allocator)
+		delete(d.unit_text, allocator)
+		delete(d.description, allocator)
 		for lbl in d.labels {
 			delete(lbl, allocator)
 		}
@@ -88,15 +92,12 @@ param_table_destroy :: proc(t: ^ParamTable, allocator := context.allocator) {
 	t^ = {}
 }
 
-// name, short_name and labels point into the live DLL, valid for this call only
+// Strings and labels point into the live DLL, valid for this call only
 param_desc_live :: proc(t: ^ParamTable, idx: int) -> bridge.ParamDescriptor {
 	d := t.descs[idx]
 	if idx >= t.plugin_count do return d
 	live := hotload_current().api.get_plugin_descriptor().params
-	if idx < len(live) {
-		d.name, d.short_name, d.labels = live[idx].name, live[idx].short_name, live[idx].labels
-	}
-	return d
+	return bridge.param_desc_merge_hot(d, live[idx]) if idx < len(live) else d
 }
 
 param_index_by_host_id :: proc(t: ^ParamTable, host_id: u32) -> (int, bool) {
@@ -115,7 +116,7 @@ param_descs_compatible :: proc(old, new: []bridge.ParamDescriptor) -> bool {
 	if len(old) != len(new) do return false
 	for o, i in old {
 		n := new[i]
-		// display names, labels, and smoothing can change live
+		// display fields and smoothing can change live
 		if o.id != n.id ||
 		   o.min != n.min ||
 		   o.max != n.max ||
@@ -476,11 +477,13 @@ test_param_descs_compatible_allows_label_and_name_edits :: proc(t: ^testing.T) {
 		id = "mode", name = "Mode", short_name = "M",
 		min = 0, max = 1, default_value = 0, step_count = 1,
 		unit = .None, flags = {.List}, smooth_ms = -1, labels = old_labels[:],
+		unit_text = "x", description = "Old help",
 	}}
 	new_ok := []bridge.ParamDescriptor{{
 		id = "mode", name = "Mode Renamed", short_name = "Md",
 		min = 0, max = 1, default_value = 0, step_count = 1,
 		unit = .None, flags = {.List}, smooth_ms = 5, labels = new_labels[:],
+		precision = 1, unit_text = "st", display_offset = 1, description = "New help",
 	}}
 	new_bad_curve := [1]bridge.ParamDescriptor{new_ok[0]}
 	new_bad_curve[0].curve = .Skew
@@ -496,5 +499,6 @@ test_param_descs_compatible_allows_label_and_name_edits :: proc(t: ^testing.T) {
 	testing.expect(t, param_table_init(&table, old, nil))
 	testing.expect_value(t, len(table.descs[0].labels), 2)
 	testing.expect_value(t, table.descs[0].labels[1], "B")
+	testing.expect(t, table.descs[0].description == "Old help" && raw_data(table.descs[0].description) != raw_data(old[0].description), "cloned")
 	param_table_destroy(&table)
 }

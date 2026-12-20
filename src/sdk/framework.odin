@@ -371,10 +371,7 @@ param_desc :: proc(plug: ^PluginController, param: $P) -> b.ParamDescriptor wher
 	live := plugin_api().get_plugin_descriptor().params
 	if plug == nil || plug.host == nil || len(plug.host.param_descs) == 0 do return live[idx]
 	d := plug.host.param_descs[idx]
-	if int(idx) < len(live) {
-		d.name, d.short_name, d.labels = live[idx].name, live[idx].short_name, live[idx].labels
-	}
-	return d
+	return b.param_desc_merge_hot(d, live[idx]) if int(idx) < len(live) else d
 }
 
 param_get :: proc(plug: ^PluginController, param: $P) -> f64 where intrinsics.type_is_enum(P) || P == ParamIndex {
