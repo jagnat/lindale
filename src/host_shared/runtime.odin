@@ -228,6 +228,7 @@ controller_runtime_init :: proc(
 	rt.host_ctx.generation = mod.generation
 
 	rt.plugin.host = &rt.host_ctx
+	rt.plugin.image_textures = make([dynamic]sdk.ImageTexture, alloc)
 	rt.view_config = sdk.resolve_view_config(desc.view)
 	rt.plugin.view_bounds = {0, 0, rt.view_config.default_width, rt.view_config.default_height}
 
@@ -254,6 +255,7 @@ controller_runtime_sync :: proc(rt: ^ControllerRuntime, has_state: bool) -> HotM
 controller_runtime_destroy :: proc(rt: ^ControllerRuntime) {
 	runtime.default_temp_allocator_destroy(&rt.frame_temp)
 	vm.arena_destroy(&rt.session_arena)
+	delete(rt.plugin.image_textures)
 	delete(rt.param_values.values, rt.alloc)
 	param_table_destroy(&rt.params, rt.alloc)
 }

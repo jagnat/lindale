@@ -231,7 +231,7 @@ DrawCommand :: struct {
 
 // 4MB, renderers double it when a frame needs more
 INITIAL_INSTANCE_CAPACITY :: 4 * 1024 * 1024 / size_of(DrawInstance)
-MAX_TEXTURES :: 64
+MAX_TEXTURES :: 1024
 
 Renderer :: distinct rawptr
 

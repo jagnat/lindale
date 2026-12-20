@@ -52,8 +52,6 @@ DrawTransform :: struct {
 	alpha: f32,
 }
 
-MAX_IMAGES :: 32
-
 ImageId :: distinct u32 // 0 is none
 
 // on the plugin so reloads reuse the texture
@@ -88,8 +86,7 @@ DrawContext :: struct {
 	transform: DrawTransform,
 	transform_stack: [TRANSFORM_STACK_DEPTH]DrawTransform,
 	transform_depth: int,
-	images: [MAX_IMAGES]_Image,
-	image_count: int,
+	images: [dynamic]_Image,
 }
 
 _draw_push_transform :: proc(ctx: ^DrawContext, t: DrawTransform) {
@@ -423,13 +420,9 @@ draw_text :: proc(ctx: ^DrawContext, text: string, pos: Vec2f, color: ColorU8 = 
 // Call in setup_controller. The 2x variant is drawn when OS scale x zoom is above 1
 image_embedded :: proc(plug: ^PluginController, key: string, png_1x: []u8, png_2x: []u8 = nil) -> ImageId {
 	d := plug.draw
-	if d.image_count == MAX_IMAGES {
-		log.errorf("image %q: more than %d images", key, MAX_IMAGES)
-		return 0
-	}
 	hash := string_hash_u64(key)
 	hash = hash if hash != 0 else 1
-	for other, i in d.images[:d.image_count] {
+	for other, i in d.images {
 		if plug.image_textures[other.slot].key == hash {
 			log.errorf("image %q: key used twice", key)
 			return ImageId(i + 1)
@@ -451,13 +444,12 @@ image_embedded :: proc(plug: ^PluginController, key: string, png_1x: []u8, png_2
 		if t.key == 0 && img.slot < 0 do img.slot = i
 	}
 	if img.slot < 0 {
-		log.errorf("image %q: no free texture slot", key)
-		return 0
+		img.slot = len(plug.image_textures)
+		append(&plug.image_textures, ImageTexture{})
 	}
 	plug.image_textures[img.slot].key = hash
-	d.images[d.image_count] = img
-	d.image_count += 1
-	return ImageId(d.image_count)
+	append(&d.images, img)
+	return ImageId(len(d.images))
 }
 
 // only the pixels outlive the frame
@@ -472,12 +464,12 @@ _image_decode :: proc(plug: ^PluginController, key: string, data: []u8) -> (_Ima
 
 // design units
 image_size :: proc(plug: ^PluginController, id: ImageId) -> Vec2f {
-	if id == 0 || int(id) > plug.draw.image_count do return {}
+	if id == 0 || int(id) > len(plug.draw.images) do return {}
 	return plug.draw.images[id - 1].size
 }
 
 _image_texture :: proc(ctx: ^DrawContext, id: ImageId) -> TextureHandle {
-	if id == 0 || int(id) > ctx.image_count do return INVALID_TEXTURE
+	if id == 0 || int(id) > len(ctx.images) do return INVALID_TEXTURE
 	plug := ctx.plugin
 	p, r := plug.host.platform, plug.host.renderer
 	img := &ctx.images[id - 1]

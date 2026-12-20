@@ -1,6 +1,7 @@
 package sdk
 
 import "base:intrinsics"
+import "core:fmt"
 import "core:mem"
 import "core:log"
 import "core:math"
@@ -117,7 +118,7 @@ PluginController :: struct {
 	view_bounds: RectI32,
 	zoom: f32, // 0 means 1, read through ui_zoom
 	pending_zoom: f32, // applied before the next draw
-	image_textures: [MAX_IMAGES]ImageTexture,
+	image_textures: [dynamic]ImageTexture,
 	in_draw: bool,
 	last_draw_time: time.Tick,
 	frame_dt: f32, // seconds since previous draw
@@ -189,6 +190,7 @@ framework_setup_controller :: proc(plug: ^PluginController) -> rawptr {
 	plug.draw = new(DrawContext, plug.host.session_allocator)
 	plug.draw.plugin = plug
 	plug.draw.clear_color = {0, 0, 0, 1}
+	plug.draw.images.allocator = plug.host.session_allocator
 	font_init(&plug.draw.font_state, font_ttf, plug.host.session_allocator)
 	plug.draw.initialized = true
 
@@ -208,10 +210,10 @@ framework_setup_controller :: proc(plug: ^PluginController) -> rawptr {
 }
 
 _sweep_image_textures :: proc(plug: ^PluginController) {
-	used: [MAX_IMAGES]bool
+	used := make([]bool, len(plug.image_textures), plug.host.frame_allocator)
 	if plug.draw != nil {
-		for img in plug.draw.images[:plug.draw.image_count] {
-			if img.slot >= 0 && img.slot < MAX_IMAGES do used[img.slot] = true
+		for img in plug.draw.images {
+			if img.slot >= 0 && img.slot < len(used) do used[img.slot] = true
 		}
 	}
 	p := plug.host.platform if plug.host != nil else nil
@@ -591,4 +593,26 @@ test_zoom_resizes_from_design_size :: proc(t: ^testing.T) {
 	testing.expect_value(t, ui_zoom(&plug), 1.25)
 	testing.expect(t, !_zoom_apply(&plug, math.nan_f32()) && !_zoom_apply(&plug, math.inf_f32(1)) && !_zoom_apply(&plug, 1e30) && !_zoom_apply(&plug, 1e-30), "invalid zooms rejected")
 	testing.expect_value(t, plug.view_bounds, RectI32{0, 0, 1000, 750})
+}
+
+@(test)
+test_image_slots_grow_and_survive_reload :: proc(t: ^testing.T) {
+	png := [?]u8{0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82}
+	host := b.HostContext{frame_allocator = context.temp_allocator, session_allocator = context.temp_allocator}
+	draw := DrawContext{images = make([dynamic]_Image, context.temp_allocator)}
+	plug := PluginController{host = &host, draw = &draw}
+	defer delete(plug.image_textures)
+	defer free_all(context.temp_allocator)
+
+	for i in 0 ..< 40 do testing.expect(t, image_embedded(&plug, fmt.tprint(i), png[:]) != 0)
+	testing.expect_value(t, len(plug.image_textures), 40)
+
+	draw = {images = make([dynamic]_Image, context.temp_allocator)}
+	kept := image_embedded(&plug, "39", png[:])
+	testing.expect_value(t, draw.images[kept - 1].slot, 39)
+	_sweep_image_textures(&plug)
+	testing.expect_value(t, plug.image_textures[0].key, 0)
+	added := image_embedded(&plug, "new", png[:])
+	testing.expect_value(t, draw.images[added - 1].slot, 0)
+	testing.expect_value(t, len(plug.image_textures), 40)
 }
