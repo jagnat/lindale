@@ -89,8 +89,9 @@ GLRenderer :: struct {
 
 	white_texture: bridge.TextureHandle,
 
-	mouse: ^bridge.MouseState,
-	keys: ^bridge.KeyState,
+	input: ^bridge.InputQueue,
+	editing: bool, // keys go to the host otherwise
+	held_keys: bit_set[bridge.Key], // pushed as down
 	prev_focus: xlib.Window,
 	focus_serial: uint,
 	last_click_time: xlib.Time,
@@ -132,6 +133,8 @@ renderer_create :: proc(parent: rawptr, width, height: i32) -> bridge.Renderer {
 	renderer.display = display
 	renderer.parent_window = xlib.Window(uintptr(parent))
 	renderer.ctx = context
+	// held keys repeat without fake releases
+	xlib.XkbSetDetectableAutoRepeat(display, true, nil)
 
 	renderer.scale_factor = get_scale_factor(display)
 	renderer.logical_width = width
@@ -278,34 +281,61 @@ make_current :: proc(renderer: ^GLRenderer) {
 	glXMakeCurrent(renderer.display, renderer.window, renderer.gl_context)
 }
 
-renderer_set_mouse_state :: proc(r: bridge.Renderer, mouse: ^bridge.MouseState) {
+renderer_set_input :: proc(r: bridge.Renderer, input: ^bridge.InputQueue) {
 	renderer := cast(^GLRenderer)r
 	if renderer == nil do return
-	renderer.mouse = mouse
+	renderer.input = input
 }
 
-renderer_set_key_state :: proc(r: bridge.Renderer, keys: ^bridge.KeyState) {
+renderer_has_keyboard_focus :: proc(r: bridge.Renderer) -> bool {
 	renderer := cast(^GLRenderer)r
-	if renderer == nil do return
-	renderer.keys = keys
+	if renderer == nil do return false
+	focus: xlib.Window
+	revert: xlib.FocusRevert
+	xlib.GetInputFocus(renderer.display, &focus, &revert)
+	return focus == renderer.window
+}
+
+@(private="file")
+guarded_display: ^xlib.Display
+@(private="file")
+guarded_failed: bool
+@(private="file")
+host_error_handler: proc "c" (display: ^xlib.Display, event: ^xlib.XErrorEvent) -> i32
+
+// Focusing a destroyed or hidden window is an X error, and the default handler exits the host
+@(private="file")
+try_set_focus :: proc(display: ^xlib.Display, window: xlib.Window) -> (serial: uint, ok: bool) {
+	xlib.Sync(display, false) // earlier errors are not ours to hide
+	guarded_display = display
+	guarded_failed = false
+	host_error_handler = xlib.SetErrorHandler(proc "c" (display: ^xlib.Display, event: ^xlib.XErrorEvent) -> i32 {
+		if display != guarded_display do return host_error_handler(display, event) if host_error_handler != nil else 0
+		guarded_failed = true
+		return 0
+	})
+	serial = xlib.NextRequest(display)
+	xlib.SetInputFocus(display, window, .RevertToParent, xlib.CurrentTime)
+	xlib.Sync(display, false)
+	xlib.SetErrorHandler(host_error_handler)
+	return serial, !guarded_failed
 }
 
 renderer_set_keyboard_focus :: proc(r: bridge.Renderer, focus: bool) {
 	renderer := cast(^GLRenderer)r
 	if renderer == nil do return
+	renderer.editing = focus
 	if focus {
 		if renderer.prev_focus == 0 {
 			revert: xlib.FocusRevert
 			xlib.GetInputFocus(renderer.display, &renderer.prev_focus, &revert)
 			if renderer.prev_focus == renderer.window do renderer.prev_focus = renderer.parent_window
 		}
-		renderer.focus_serial = xlib.NextRequest(renderer.display)
-		xlib.SetInputFocus(renderer.display, renderer.window, .RevertToParent, xlib.CurrentTime)
+		renderer.focus_serial, _ = try_set_focus(renderer.display, renderer.window)
 	} else if renderer.prev_focus != 0 {
-		xlib.SetInputFocus(renderer.display, renderer.prev_focus, .RevertToParent, xlib.CurrentTime)
+		if _, ok := try_set_focus(renderer.display, renderer.prev_focus); !ok do try_set_focus(renderer.display, renderer.parent_window)
 		renderer.prev_focus = 0
 	}
-	xlib.Flush(renderer.display)
 }
 
 // Readable on input, hosts draw a frame then
@@ -355,15 +385,18 @@ _x_keysym_to_key :: proc(sym: xlib.KeySym) -> (bridge.Key, bool) {
 	case .XK_Return, .XK_KP_Enter: return .Enter, true
 	case .XK_Tab, .XK_ISO_Left_Tab: return .Tab, true
 	case .XK_BackSpace: return .Backspace, true
-	case .XK_Delete: return .Delete, true
-	case .XK_Left: return .Left, true
-	case .XK_Right: return .Right, true
-	case .XK_Up: return .Up, true
-	case .XK_Down: return .Down, true
-	case .XK_Home: return .Home, true
-	case .XK_End: return .End, true
+	// KP ones are the numpad with num lock off
+	case .XK_Delete, .XK_KP_Delete: return .Delete, true
+	case .XK_Left, .XK_KP_Left: return .Left, true
+	case .XK_Right, .XK_KP_Right: return .Right, true
+	case .XK_Up, .XK_KP_Up: return .Up, true
+	case .XK_Down, .XK_KP_Down: return .Down, true
+	case .XK_Home, .XK_KP_Home: return .Home, true
+	case .XK_End, .XK_KP_End: return .End, true
+	case .XK_Page_Up, .XK_KP_Page_Up: return .PageUp, true
+	case .XK_Page_Down, .XK_KP_Page_Down: return .PageDown, true
 	}
-	return {}, false
+	return bridge.letter_key(rune(sym))
 }
 
 @(private="file")
@@ -371,74 +404,74 @@ process_events :: proc(renderer: ^GLRenderer) {
 	for xlib.Pending(renderer.display) > 0 {
 		event: xlib.XEvent
 		xlib.NextEvent(renderer.display, &event)
-		if renderer.mouse == nil do continue
+		input := renderer.input
+		if input == nil do continue
 
 		#partial switch event.type {
 		case .MotionNotify:
-			renderer.mouse.pos = get_mouse_pos(renderer, event.xmotion.x, event.xmotion.y)
-			renderer.mouse.modifiers = x_state_to_modifiers(event.xmotion.state)
+			ev := &event.xmotion
+			bridge.input_push(input, bridge.MouseMoveEvent{get_mouse_pos(renderer, ev.x, ev.y), x_state_to_modifiers(ev.state)})
 
-		case .ButtonPress:
+		case .ButtonPress, .ButtonRelease:
 			ev := &event.xbutton
-			renderer.mouse.pos = get_mouse_pos(renderer, ev.x, ev.y)
-			renderer.mouse.modifiers = x_state_to_modifiers(ev.state)
-			switch i32(ev.button) {
-			case 4: renderer.mouse.scroll_delta.y += bridge.SCROLL_LINE_PIXELS
-			case 5: renderer.mouse.scroll_delta.y -= bridge.SCROLL_LINE_PIXELS
-			case 6: renderer.mouse.scroll_delta.x += bridge.SCROLL_LINE_PIXELS
-			case 7: renderer.mouse.scroll_delta.x -= bridge.SCROLL_LINE_PIXELS
-			}
+			pos := get_mouse_pos(renderer, ev.x, ev.y)
+			mods := x_state_to_modifiers(ev.state)
+			down := event.type == .ButtonPress
 			button, ok := x_button_to_mouse(ev.button)
-			if !ok do continue
-			renderer.mouse.down += {button}
-			renderer.mouse.pressed += {button}
-			if button == renderer.last_click_button && ev.time - renderer.last_click_time < DOUBLE_CLICK_MS {
-				renderer.mouse.double_clicked += {button}
-				renderer.last_click_time = 0
-			} else {
+			if !ok {
+				delta: bridge.Vec2f
+				switch i32(ev.button) {
+				case 4: delta.y = bridge.SCROLL_LINE_PIXELS
+				case 5: delta.y = -bridge.SCROLL_LINE_PIXELS
+				case 6: delta.x = bridge.SCROLL_LINE_PIXELS
+				case 7: delta.x = -bridge.SCROLL_LINE_PIXELS
+				}
+				if down && delta != {} do bridge.input_push(input, bridge.MouseWheelEvent{delta, pos, mods})
+				continue
+			}
+			double := down && button == renderer.last_click_button && ev.time - renderer.last_click_time < DOUBLE_CLICK_MS
+			if down {
 				renderer.last_click_button = button
-				renderer.last_click_time = ev.time
+				renderer.last_click_time = 0 if double else ev.time
 			}
-
-		case .ButtonRelease:
-			ev := &event.xbutton
-			button, ok := x_button_to_mouse(ev.button)
-			if !ok do continue
-			renderer.mouse.pos = get_mouse_pos(renderer, ev.x, ev.y)
-			renderer.mouse.modifiers = x_state_to_modifiers(ev.state)
-			renderer.mouse.down -= {button}
-			renderer.mouse.released += {button}
+			bridge.input_push(input, bridge.MouseButtonEvent{button, down, double, pos, mods})
 
 		case .KeyPress, .KeyRelease:
-			if renderer.keys == nil do continue
 			ev := &event.xkey
-			renderer.mouse.modifiers = x_state_to_modifiers(ev.state)
+			mods := x_state_to_modifiers(ev.state)
 			buf: [8]u8
 			sym: xlib.KeySym
 			n := xlib.LookupString(ev, &buf[0], len(buf), &sym, nil)
 			key, is_key := _x_keysym_to_key(sym)
 			if event.type == .KeyRelease {
-				if is_key do renderer.keys.down -= {key}
+				if is_key && key in renderer.held_keys {
+					renderer.held_keys -= {key}
+					bridge.input_push(input, bridge.KeyEvent{key = key, mods = mods})
+				}
 				continue
 			}
-			if !renderer.keys.editing do continue
+			if !renderer.editing do continue
 			if is_key {
-				renderer.keys.down += {key}
-				renderer.keys.pressed += {key}
+				bridge.input_push(input, bridge.KeyEvent{key, true, key in renderer.held_keys, mods})
+				renderer.held_keys += {key}
 			}
 			// TODO: input method, Latin-1 only
 			if ev.state & {.ControlMask, .Mod1Mask, .Mod4Mask} == {} {
-				for c in buf[:n] do bridge.key_state_add_text(renderer.keys, rune(c))
+				for c in buf[:n] do bridge.input_push(input, bridge.TextEvent{rune(c)})
 			}
 
 		case .FocusOut:
 			// NotifyPointer comes from taking focus, older serials predate SetInputFocus
-			if renderer.keys == nil || event.xfocus.detail == .NotifyPointer || event.xfocus.serial < renderer.focus_serial do continue
-			renderer.keys.down = {}
+			if event.xfocus.detail == .NotifyPointer || event.xfocus.serial < renderer.focus_serial do continue
+			// their releases go elsewhere
+			for key in renderer.held_keys do bridge.input_push(input, bridge.KeyEvent{key = key})
+			renderer.held_keys = {}
 			if event.xfocus.mode == .NotifyGrab || event.xfocus.mode == .NotifyUngrab do continue
+			// editing is already off when we gave focus away ourselves
+			if !renderer.editing do continue
 			// focus went elsewhere, so ending the edit must not take it back
 			renderer.prev_focus = 0
-			renderer.keys.focus_lost = true
+			bridge.input_push(input, bridge.FocusLostEvent{})
 		}
 	}
 }

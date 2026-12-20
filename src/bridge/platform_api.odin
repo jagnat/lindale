@@ -55,6 +55,18 @@ Key :: enum {
 	A, C, V, X, Y, Z,
 }
 
+letter_key :: proc "contextless" (r: rune) -> (Key, bool) {
+	switch r {
+	case 'a', 'A': return .A, true
+	case 'c', 'C': return .C, true
+	case 'v', 'V': return .V, true
+	case 'x', 'X': return .X, true
+	case 'y', 'Y': return .Y, true
+	case 'z', 'Z': return .Z, true
+	}
+	return {}, false
+}
+
 KeyState :: struct {
 	down: bit_set[Key],
 	pressed: bit_set[Key], // includes key repeat
@@ -64,9 +76,8 @@ KeyState :: struct {
 	focus_lost: bool,
 }
 
-// drops control chars and overflow
+// drops overflow
 key_state_add_text :: proc(k: ^KeyState, r: rune) {
-	if r < 0x20 || r == 0x7f do return
 	bytes, n := utf8.encode_rune(r)
 	if k.text_len + n > len(k.text) do return
 	copy(k.text[k.text_len:], bytes[:n])
@@ -122,6 +133,8 @@ InputQueue :: struct {
 
 // merges runs of moves and wheels so fast mice don't fill the queue
 input_push :: proc "contextless" (q: ^InputQueue, e: InputEvent) {
+	// skip control chars below 0x20 (space), and 0x7f (delete)
+	if v, ok := e.(TextEvent); ok && (v.r < 0x20 || v.r == 0x7f) do return
 	if q.count > 0 {
 		tail := &q.events[(q.head + q.count - 1) % len(q.events)]
 		#partial switch v in e {
@@ -276,6 +289,7 @@ test_input_push_order :: proc(t: ^testing.T) {
 		FocusLostEvent{},
 	}
 	for e in events do input_push(&q, e)
+	for r in ([?]rune{'\r', 0x03, 0x7f}) do input_push(&q, TextEvent{r})
 	testing.expect_value(t, q.count, len(events))
 	for e, i in events do testing.expect_value(t, q.events[i], e)
 }

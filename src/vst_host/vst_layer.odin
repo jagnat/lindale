@@ -1409,7 +1409,7 @@ _vst_modifiers :: proc "contextless" (m: i16) -> bridge.KeyModifierSet {
 	return mods
 }
 
-_vst_key :: proc "contextless" (code: i16) -> (bridge.Key, bool) {
+_vst_key :: proc "contextless" (char: u16, code: i16) -> (bridge.Key, bool) {
 	#partial switch vst3.VirtualKeyCodes(code) {
 	case .Back: return .Backspace, true
 	case .Tab: return .Tab, true
@@ -1422,8 +1422,11 @@ _vst_key :: proc "contextless" (code: i16) -> (bridge.Key, bool) {
 	case .Right: return .Right, true
 	case .Down: return .Down, true
 	case .Delete: return .Delete, true
+	case .PageUp: return .PageUp, true
+	case .PageDown, .Next: return .PageDown, true
 	}
-	return {}, false
+	FIRST_ASCII :: i16(vst3.VirtualKeyCodes.FirstAscii)
+	return bridge.letter_key(rune(code - FIRST_ASCII) if code >= FIRST_ASCII else rune(char))
 }
 
 LindaleView :: struct {
@@ -1639,15 +1642,14 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 	lv_onKeyDown :: proc "system" (this: rawptr, key: u16, keyCode: i16, modifiers: i16) -> vst3.TResult {
 		view := container_of(cast(^vst3.IPlugView)this, LindaleView, "plugin_view")
 		context = view.ctx
-		keys := &view.plugin.keys
-		if !keys.editing do return vst3.kResultFalse
+		// the native view gets the same key when it has focus
+		if !view.plugin.keys.editing || plat.renderer_has_keyboard_focus(view.controller.rt.renderer) do return vst3.kResultFalse
 		when ODIN_OS == .Darwin {
 			if modifiers & 4 != 0 do return vst3.kResultFalse
 		}
-		view.plugin.mouse.modifiers = _vst_modifiers(modifiers)
-		if k, ok := _vst_key(keyCode); ok {
-			keys.down += {k}
-			keys.pressed += {k}
+		input := &view.plugin.input
+		if k, ok := _vst_key(key, keyCode); ok {
+			bridge.input_push(input, bridge.KeyEvent{key = k, down = true, mods = _vst_modifiers(modifiers)})
 		}
 		// Windows AltGr arrives as Ctrl+Alt (bits 4|2)
 		when ODIN_OS == .Darwin {
@@ -1658,16 +1660,18 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 			shortcut := modifiers & (2 | 4 | 8) != 0
 		}
 		// TODO: surrogate pairs
-		if !shortcut && (key < 0xD800 || key >= 0xE000) do bridge.key_state_add_text(keys, rune(key))
+		if !shortcut && (key < 0xD800 || key >= 0xE000) do bridge.input_push(input, bridge.TextEvent{rune(key)})
 		repaint_callback(view)
 		return vst3.kResultTrue
 	}
 	lv_onKeyUp :: proc "system" (this: rawptr, key: u16, keyCode: i16, modifiers: i16) -> vst3.TResult {
 		view := container_of(cast(^vst3.IPlugView)this, LindaleView, "plugin_view")
 		context = view.ctx
-		keys := &view.plugin.keys
-		if k, ok := _vst_key(keyCode); ok do keys.down -= {k}
-		return vst3.kResultTrue if keys.editing else vst3.kResultFalse
+		if !view.plugin.keys.editing || plat.renderer_has_keyboard_focus(view.controller.rt.renderer) do return vst3.kResultFalse
+		if k, ok := _vst_key(key, keyCode); ok {
+			bridge.input_push(&view.plugin.input, bridge.KeyEvent{key = k, mods = _vst_modifiers(modifiers)})
+		}
+		return vst3.kResultTrue
 	}
 	lv_getSize :: proc "system" (this: rawptr, size: ^vst3.ViewRect) -> vst3.TResult {
 		view := container_of(cast(^vst3.IPlugView)this, LindaleView, "plugin_view")
@@ -1697,9 +1701,9 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 		view := container_of(cast(^vst3.IPlugView)this, LindaleView, "plugin_view")
 		context = view.ctx
 		log.info("lv_onFocus")
-		if state == 0 {
-			view.plugin.keys.down = {}
-			view.plugin.keys.focus_lost = true
+		// hosts also send this when our own view takes focus
+		if state == 0 && view.plugin.keys.editing && !plat.renderer_has_keyboard_focus(view.controller.rt.renderer) {
+			bridge.input_push(&view.plugin.input, bridge.FocusLostEvent{})
 		}
 		return vst3.kResultOk
 	}

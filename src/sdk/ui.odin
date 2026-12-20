@@ -569,6 +569,7 @@ ui_last :: proc(ctx: ^UIContext) -> Signal {
 _ui_set_editing :: proc(ctx: ^UIContext, on: bool) {
 	if ctx.plugin == nil do return
 	ctx.plugin.keys.editing = on
+	ctx.plugin.keys.down = {} // releases go to the DAW once focus moves
 	host := ctx.plugin.host
 	if host != nil && host.platform != nil && host.platform.set_keyboard_focus != nil do host.platform.set_keyboard_focus(host.renderer, on)
 }
@@ -684,11 +685,10 @@ _SHORTCUT_KEYS :: bit_set[Key]{.A, .C, .V, .X, .Y, .Z}
 // Merges queued events into this frame's state.
 // Stops at the first event that would lose its order within one frame, the rest wait for the next.
 _ui_drain_input :: proc(q: ^b.InputQueue, mouse: ^MouseState, keys: ^KeyState) {
-	buttons := mouse.pressed + mouse.released // changed this frame
-	keys_changed := keys.pressed
-	edit_key := keys.pressed != {}
-	typed := keys.text_len > 0
-	wheeled := mouse.scroll_delta != {}
+	// changed this frame
+	buttons: bit_set[MouseButton]
+	keys_changed: bit_set[Key]
+	edit_key, typed, wheeled: bool
 
 	drain: for q.count > 0 {
 		e := q.events[q.head]
@@ -1462,20 +1462,6 @@ test_drain_input_focus_loss :: proc(t: ^testing.T) {
 	for s.q.dropped == 0 do _test_input_push(&s, b.TextEvent{'a'})
 	for s.q.count > 0 do _test_input_frame(&s)
 	testing.expect(t, s.mouse.down == {} && s.keys.focus_lost && s.q.dropped == 0, "dropped events let go too")
-}
-
-@(test)
-test_drain_input_keeps_direct_writes :: proc(t: ^testing.T) {
-	s: _TestInput
-	s.mouse = {pos = {5, 5}, down = {.Left}, pressed = {.Left}, scroll_delta = {0, 3}}
-	s.keys.pressed = {.Enter}
-	mouse, keys := s.mouse, s.keys
-	_ui_drain_input(&s.q, &s.mouse, &s.keys)
-	testing.expect(t, s.mouse == mouse && s.keys == keys, "an empty queue changes nothing")
-
-	_test_input_push(&s, b.MouseButtonEvent{button = .Left, pos = {5, 5}})
-	_ui_drain_input(&s.q, &s.mouse, &s.keys)
-	testing.expect(t, s.mouse == mouse && s.q.count == 1, "a direct press holds back its release")
 }
 
 @(test)

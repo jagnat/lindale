@@ -286,8 +286,7 @@ controller_runtime_attach_view :: proc(
 	}
 	rt.host_ctx.platform = &rt.platform_api
 	rt.host_ctx.renderer = rt.renderer
-	plat.renderer_set_mouse_state(rt.renderer, &rt.plugin.mouse)
-	plat.renderer_set_key_state(rt.renderer, &rt.plugin.keys)
+	plat.renderer_set_input(rt.renderer, &rt.plugin.input)
 	plat.renderer_set_repaint_callback(rt.renderer, repaint_cb, repaint_data)
 	rt.host_ctx.font_atlas = plat.renderer_create_texture(rt.renderer, sdk.FONT_ATLAS_SIZE, sdk.FONT_ATLAS_SIZE, .R8)
 

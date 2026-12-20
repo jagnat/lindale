@@ -77,8 +77,9 @@ DX11Renderer :: struct {
 
 	white_texture: bridge.TextureHandle,
 
-	mouse: ^bridge.MouseState,
-	keys: ^bridge.KeyState,
+	input: ^bridge.InputQueue,
+	buttons: bit_set[bridge.MouseButton], // held, for capture
+	editing: bool, // keys go to the parent otherwise
 	prev_focus: win.HWND,
 	high_surrogate: u16,
 	on_repaint: proc "c" (rawptr),
@@ -403,23 +404,21 @@ renderer_destroy :: proc(r: bridge.Renderer) {
 	free(renderer)
 }
 
-renderer_set_mouse_state :: proc(r: bridge.Renderer, mouse: ^bridge.MouseState) {
+renderer_set_input :: proc(r: bridge.Renderer, input: ^bridge.InputQueue) {
 	renderer := cast(^DX11Renderer)r
 	if renderer == nil do return
-
-	renderer.mouse = mouse
-	log.infof("renderer_set_mouse_state: renderer=%p, hwnd=%p, mouse=%p", renderer, renderer.hwnd, mouse)
+	renderer.input = input
 }
 
-renderer_set_key_state :: proc(r: bridge.Renderer, keys: ^bridge.KeyState) {
+renderer_has_keyboard_focus :: proc(r: bridge.Renderer) -> bool {
 	renderer := cast(^DX11Renderer)r
-	if renderer == nil do return
-	renderer.keys = keys
+	return renderer != nil && win.GetFocus() == renderer.hwnd
 }
 
 renderer_set_keyboard_focus :: proc(r: bridge.Renderer, focus: bool) {
 	renderer := cast(^DX11Renderer)r
 	if renderer == nil do return
+	renderer.editing = focus // before focus moves, WM_KILLFOCUS checks it
 	if focus {
 		prev := win.SetFocus(renderer.hwnd)
 		if prev != renderer.hwnd do renderer.prev_focus = prev
@@ -469,8 +468,44 @@ _vk_to_key :: proc "contextless" (vk: win.WPARAM) -> (bridge.Key, bool) {
 	case win.VK_DOWN: return .Down, true
 	case win.VK_HOME: return .Home, true
 	case win.VK_END: return .End, true
+	case win.VK_PRIOR: return .PageUp, true
+	case win.VK_NEXT: return .PageDown, true
 	}
+	// lowercase letters are other keys here, 0x61 is numpad 1
+	if vk >= 'A' && vk <= 'Z' do return bridge.letter_key(rune(vk))
 	return {}, false
+}
+
+_send_input :: proc "contextless" (renderer: ^DX11Renderer, e: bridge.InputEvent) {
+	bridge.input_push(renderer.input, e)
+	if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data)
+}
+
+_send_button :: proc "contextless" (renderer: ^DX11Renderer, lParam: win.LPARAM, button: bridge.MouseButton, down: bool, double := false) {
+	if down {
+		renderer.buttons += {button}
+		win.SetCapture(renderer.hwnd)
+	} else {
+		renderer.buttons -= {button}
+		if renderer.buttons == {} do win.ReleaseCapture()
+	}
+	_send_input(renderer, bridge.MouseButtonEvent{button, down, double, get_mouse_pos(renderer, lParam), get_modifiers()})
+}
+
+// wheel messages carry screen coordinates
+_wheel_pos :: proc "contextless" (renderer: ^DX11Renderer, lParam: win.LPARAM) -> bridge.Vec2f {
+	pt := win.POINT{win.GET_X_LPARAM(lParam), win.GET_Y_LPARAM(lParam)}
+	win.ScreenToClient(renderer.hwnd, &pt)
+	return {f32(pt.x), f32(pt.y)} / renderer.scale_factor
+}
+
+_wheel_pixels :: proc "contextless" (wParam: win.WPARAM, setting: win.UINT) -> f32 {
+	DEFAULT_LINES :: 3
+	lines: win.UINT = DEFAULT_LINES
+	win.SystemParametersInfoW(setting, 0, &lines, 0)
+	// set to a page per notch, but the panel height isn't known here
+	if lines == win.WHEEL_PAGESCROLL do lines = 4 * DEFAULT_LINES
+	return f32(win.GET_WHEEL_DELTA_WPARAM(wParam)) / 120.0 * bridge.SCROLL_LINE_PIXELS * f32(lines) / DEFAULT_LINES
 }
 
 DLGC_WANTALLKEYS :: 0x0004
@@ -481,110 +516,56 @@ WM_MOUSEHWHEEL :: 0x020E
 @(private)
 lindale_wndproc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wParam: win.WPARAM, lParam: win.LPARAM) -> win.LRESULT {
 	renderer := transmute(^DX11Renderer)win.GetWindowLongPtrW(hwnd, win.GWLP_USERDATA)
-	if renderer == nil || renderer.mouse == nil {
+	if renderer == nil || renderer.input == nil {
 		return win.DefWindowProcW(hwnd, msg, wParam, lParam)
 	}
 
-	renderer.mouse.modifiers = get_modifiers()
-
 	switch msg {
 	case win.WM_MOUSEMOVE:
-		renderer.mouse.pos = get_mouse_pos(renderer, lParam)
-		if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data)
+		_send_input(renderer, bridge.MouseMoveEvent{get_mouse_pos(renderer, lParam), get_modifiers()})
 
 	// with CS_DBLCLKS the second press arrives as DBLCLK instead of BUTTONDOWN
-	case win.WM_LBUTTONDBLCLK:
-		renderer.mouse.double_clicked += {.Left}
-		fallthrough
-	case win.WM_LBUTTONDOWN:
-		renderer.mouse.pos = get_mouse_pos(renderer, lParam)
-		renderer.mouse.down += {.Left}
-		renderer.mouse.pressed += {.Left}
-		win.SetCapture(hwnd)
-		if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data)
-
-	case win.WM_LBUTTONUP:
-		renderer.mouse.pos = get_mouse_pos(renderer, lParam)
-		renderer.mouse.down -= {.Left}
-		renderer.mouse.released += {.Left}
-		if renderer.mouse.down == {} do win.ReleaseCapture()
-		if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data)
-
-	case win.WM_RBUTTONDBLCLK:
-		renderer.mouse.double_clicked += {.Right}
-		fallthrough
-	case win.WM_RBUTTONDOWN:
-		renderer.mouse.pos = get_mouse_pos(renderer, lParam)
-		renderer.mouse.down += {.Right}
-		renderer.mouse.pressed += {.Right}
-		win.SetCapture(hwnd)
-		if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data)
-
-	case win.WM_RBUTTONUP:
-		renderer.mouse.pos = get_mouse_pos(renderer, lParam)
-		renderer.mouse.down -= {.Right}
-		renderer.mouse.released += {.Right}
-		if renderer.mouse.down == {} do win.ReleaseCapture()
-		if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data)
-
-	case win.WM_MBUTTONDBLCLK:
-		renderer.mouse.double_clicked += {.Middle}
-		fallthrough
-	case win.WM_MBUTTONDOWN:
-		renderer.mouse.pos = get_mouse_pos(renderer, lParam)
-		renderer.mouse.down += {.Middle}
-		renderer.mouse.pressed += {.Middle}
-		win.SetCapture(hwnd)
-		if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data)
-
-	case win.WM_MBUTTONUP:
-		renderer.mouse.pos = get_mouse_pos(renderer, lParam)
-		renderer.mouse.down -= {.Middle}
-		renderer.mouse.released += {.Middle}
-		if renderer.mouse.down == {} do win.ReleaseCapture()
-		if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data)
+	case win.WM_LBUTTONDOWN, win.WM_LBUTTONDBLCLK: _send_button(renderer, lParam, .Left, true, msg == win.WM_LBUTTONDBLCLK)
+	case win.WM_RBUTTONDOWN, win.WM_RBUTTONDBLCLK: _send_button(renderer, lParam, .Right, true, msg == win.WM_RBUTTONDBLCLK)
+	case win.WM_MBUTTONDOWN, win.WM_MBUTTONDBLCLK: _send_button(renderer, lParam, .Middle, true, msg == win.WM_MBUTTONDBLCLK)
+	case win.WM_LBUTTONUP: _send_button(renderer, lParam, .Left, false)
+	case win.WM_RBUTTONUP: _send_button(renderer, lParam, .Right, false)
+	case win.WM_MBUTTONUP: _send_button(renderer, lParam, .Middle, false)
 
 	case win.WM_MOUSEWHEEL:
-		delta := win.GET_WHEEL_DELTA_WPARAM(wParam)
-		renderer.mouse.scroll_delta.y += f32(delta) / 120.0 * bridge.SCROLL_LINE_PIXELS
-		if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data)
+		delta := bridge.Vec2f{0, _wheel_pixels(wParam, win.SPI_GETWHEELSCROLLLINES)}
+		_send_input(renderer, bridge.MouseWheelEvent{delta, _wheel_pos(renderer, lParam), get_modifiers()})
 
 	case WM_MOUSEHWHEEL:
-		delta := win.GET_WHEEL_DELTA_WPARAM(wParam)
-		renderer.mouse.scroll_delta.x -= f32(delta) / 120.0 * bridge.SCROLL_LINE_PIXELS
-		if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data)
+		delta := bridge.Vec2f{-_wheel_pixels(wParam, win.SPI_GETWHEELSCROLLCHARS), 0}
+		_send_input(renderer, bridge.MouseWheelEvent{delta, _wheel_pos(renderer, lParam), get_modifiers()})
 
 	// capture lost mid-drag, so no button up will arrive
+	// no repaint here or on focus loss, both can arrive while the window is destroyed
 	case win.WM_CAPTURECHANGED:
-		if transmute(win.HWND)lParam != hwnd && renderer.mouse.down != {} {
-			renderer.mouse.down = {}
-			if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data)
+		if transmute(win.HWND)lParam != hwnd && renderer.buttons != {} {
+			renderer.buttons = {}
+			bridge.input_push(renderer.input, bridge.FocusLostEvent{})
 		}
 
 	// hosts that use dialog navigation would take arrows and tab
 	case win.WM_GETDLGCODE:
-		if renderer.keys != nil && renderer.keys.editing do return DLGC_WANTALLKEYS
+		if renderer.editing do return DLGC_WANTALLKEYS
 
 	// key up always, or keys stick
 	case win.WM_KEYDOWN, win.WM_SYSKEYDOWN, win.WM_KEYUP, win.WM_SYSKEYUP:
-		if renderer.keys == nil do break
+		editing := renderer.editing
 		down := msg == win.WM_KEYDOWN || msg == win.WM_SYSKEYDOWN
-		if down && !renderer.keys.editing do break
+		if down && !editing do break
 		key, ok := _vk_to_key(wParam)
-		if ok {
-			if down {
-				renderer.keys.down += {key}
-				renderer.keys.pressed += {key}
-			} else {
-				renderer.keys.down -= {key}
-			}
-			if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data)
-		}
-		if renderer.keys.editing && (ok || msg == win.WM_KEYDOWN || msg == win.WM_KEYUP) do return 0
+		// Alt and a letter is a menu shortcut
+		if msg == win.WM_SYSKEYDOWN && wParam >= 'A' && wParam <= 'Z' do ok = false
+		if ok do _send_input(renderer, bridge.KeyEvent{key, down, down && lParam & (1 << 30) != 0, get_modifiers()})
+		if editing && (ok || msg == win.WM_KEYDOWN || msg == win.WM_KEYUP) do return 0
 
 	// surrogate pairs arrive as two messages
 	case win.WM_CHAR:
-		if renderer.keys == nil || !renderer.keys.editing do break
+		if !renderer.editing do break
 		c := u16(wParam)
 		if c >= 0xD800 && c < 0xDC00 {
 			renderer.high_surrogate = c
@@ -596,16 +577,13 @@ lindale_wndproc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wParam: win.WPA
 			r = 0x10000 + (rune(renderer.high_surrogate) - 0xD800) << 10 + (r - 0xDC00)
 		}
 		renderer.high_surrogate = 0
-		context = renderer.ctx
-		bridge.key_state_add_text(renderer.keys, r)
-		if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data)
+		_send_input(renderer, bridge.TextEvent{r})
 		return 0
 
 	case win.WM_KILLFOCUS:
 		renderer.high_surrogate = 0
-		if renderer.keys == nil do break
-		renderer.keys.down = {}
-		renderer.keys.focus_lost = true
+		// editing is already off when we gave focus away ourselves
+		if renderer.editing do bridge.input_push(renderer.input, bridge.FocusLostEvent{})
 
 	case win.WM_SETCURSOR:
 		if win.LOWORD(u32(lParam)) == win.HTCLIENT {
