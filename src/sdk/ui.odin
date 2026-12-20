@@ -191,6 +191,10 @@ _ui_frame_alloc :: proc(ctx: ^UIContext) -> mem.Allocator {
 	return ctx.plugin.host.frame_allocator if (ctx.plugin != nil && ctx.plugin.host != nil) else context.temp_allocator
 }
 
+_ui_session_alloc :: proc(ctx: ^UIContext) -> mem.Allocator {
+	return ctx.plugin.host.session_allocator if (ctx.plugin != nil && ctx.plugin.host != nil) else context.temp_allocator
+}
+
 _ui_push_theme_ptr :: proc(ctx: ^UIContext, t: ^Theme) {
 	assert(ctx.theme_depth < UI_MAX_DEPTH)
 	ctx.theme_stack[ctx.theme_depth] = ctx.active_theme
@@ -237,14 +241,14 @@ ui_next_widget_theme :: proc(ctx: ^UIContext) -> ^Theme {
 
 Id :: u64
 
-RETAINED_SIZE :: 1024 // power of two
 RETAINED_PAYLOAD_SIZE :: 64
-_RETAINED_KEEP_FRAMES :: 300 // a hidden tab page keeps its state this long, unless the store is half full
+_RETAINED_CHUNK_SIZE :: 256
+_RETAINED_MAX :: 16384
 
 Retained :: struct #align(16) {
 	payload: [RETAINED_PAYLOAD_SIZE]u8, // 16 byte aligned
 	payload_type: typeid,
-	key: Id, // zero = empty slot
+	key: Id,
 	parent: Id,
 	rect: RectF32, // last frame
 	clip: RectF32,
@@ -369,14 +373,14 @@ UIContext :: struct {
 	key_stack: [UI_MAX_DEPTH]Id,
 	key_depth: int,
 	site_counts: map[Id]u32, // frame memory
-	key_sites: map[Id]runtime.Source_Code_Location, // debug only, frame memory
-	dup_key_warned: bool,
+	key_scope_unchecked: bool,
 	retained_full_warned: bool,
 
-	// Kept across frames by key, swept when not touched for a while
-	retained: [RETAINED_SIZE]Retained,
+	// entries never move, so components can hold pointers to them
+	retained_map: map[Id]^Retained,
+	retained_chunks: ^_RetainedChunk,
 	retained_count: int,
-	retained_scratch: Retained, // handed out when the store is full
+	retained_scratch: Retained, // handed out when every entry is in use this frame
 	frame_counter: u32,
 
 	plugin: ^PluginController
@@ -394,75 +398,106 @@ _ui_make_key :: proc(ctx: ^UIContext, parent: Id, loc: runtime.Source_Code_Locat
 	site = _key_mix(parent, site)
 	n := ctx.site_counts[site]
 	ctx.site_counts[site] = n + 1
+	if ctx.key_scope_unchecked && n > 0 do log.warnf("ui key used twice under one parent, at %v", loc)
+	ctx.key_scope_unchecked = false
 	key := _key_mix(site, u64(n))
 	return key if key != 0 else 1
 }
 
-_ui_salted_key :: proc(id: Id, salt: u64) -> Id {
-	k := _key_mix(id, salt)
+ui_salt_key :: proc(key: Id, salt: u64) -> Id {
+	k := _key_mix(key, salt)
 	return k if k != 0 else 1
 }
+
+_SALT_SCROLL :: 0x2545f4914f6cdd1d
+_SALT_SCROLLBAR :: 0x7f4a7c159e3779b9
+_SALT_VALUE_ANIM :: 0x39c5df57e16e8b05
+_SALT_METER :: 0xe4b2f5a294e58a4f
+_SALT_LED :: 0xa6f1e3ed1e7c7e09
 
 _ui_push_key_raw :: proc(ctx: ^UIContext, value: u64) {
 	assert(ctx.key_depth < UI_MAX_DEPTH)
 	seed := ctx.key_stack[ctx.key_depth - 1] if ctx.key_depth > 0 else 0
 	ctx.key_stack[ctx.key_depth] = _key_mix(seed, value)
 	ctx.key_depth += 1
+	ctx.key_scope_unchecked = ODIN_DEBUG
 }
 
 // Keys what is built until ui_pop_key by value. Use it for lists that filter or reorder
-ui_push_key :: proc(ctx: ^UIContext, value: $T, loc := #caller_location) where intrinsics.type_is_integer(T) || T == string {
+ui_push_key :: proc(ctx: ^UIContext, value: $T) where intrinsics.type_is_integer(T) || T == string {
 	when T == string {
 		_ui_push_key_raw(ctx, string_hash_u64(value))
 	} else {
 		_ui_push_key_raw(ctx, u64(value))
-	}
-	when ODIN_DEBUG {
-		k := _key_mix(ctx.current_component.id, ctx.key_stack[ctx.key_depth - 1])
-		if prev, dup := ctx.key_sites[k]; dup && !ctx.dup_key_warned {
-			log.warnf("ui_key %v used twice under one parent, at %v and %v", value, prev, loc)
-			ctx.dup_key_warned = true
-		}
-		ctx.key_sites[k] = loc
 	}
 }
 
 ui_pop_key :: proc(ctx: ^UIContext) {
 	assert(ctx.key_depth > 0)
 	ctx.key_depth -= 1
+	ctx.key_scope_unchecked = false
 }
 
 @(deferred_in = _ui_key_end)
-ui_key :: proc(ctx: ^UIContext, value: $T, loc := #caller_location) -> bool where intrinsics.type_is_integer(T) || T == string {
-	ui_push_key(ctx, value, loc)
+ui_key :: proc(ctx: ^UIContext, value: $T) -> bool where intrinsics.type_is_integer(T) || T == string {
+	ui_push_key(ctx, value)
 	return true
 }
-_ui_key_end :: proc(ctx: ^UIContext, value: $T, loc: runtime.Source_Code_Location) {
+_ui_key_end :: proc(ctx: ^UIContext, value: $T) {
 	ui_pop_key(ctx)
 }
 
 ui_push_id :: ui_push_key
 ui_pop_id :: ui_pop_key
 
+_RetainedChunk :: struct {
+	next: ^_RetainedChunk,
+	count: int,
+	pool: [_RETAINED_CHUNK_SIZE]Retained,
+}
+
 _ui_retained_get :: proc(ctx: ^UIContext, key: Id) -> ^Retained {
-	mask := Id(RETAINED_SIZE - 1)
-	i := key & mask
-	for ctx.retained[i].key != 0 {
-		if ctx.retained[i].key == key {
-			ctx.retained[i].touched = ctx.frame_counter
-			return &ctx.retained[i]
-		}
-		i = (i + 1) & mask
+	if r, ok := ctx.retained_map[key]; ok {
+		r.touched = ctx.frame_counter
+		return r
 	}
-	if ctx.retained_count >= RETAINED_SIZE * 3 / 4 {
+	r := _ui_retained_alloc(ctx)
+	if r == nil {
 		if !ctx.retained_full_warned do log.warnf("ui retained store full at %d entries, widget state is lost", ctx.retained_count)
 		ctx.retained_full_warned = true
 		ctx.retained_scratch = {key = key}
 		return &ctx.retained_scratch
 	}
+	r^ = {key = key, touched = ctx.frame_counter}
+	ctx.retained_map[key] = r
+	return r
+}
+
+_ui_retained_alloc :: proc(ctx: ^UIContext) -> ^Retained {
+	ch := ctx.retained_chunks
+	if ch == nil || ch.count == _RETAINED_CHUNK_SIZE {
+		if ctx.retained_count >= _RETAINED_MAX do return _ui_retained_recycle_oldest(ctx)
+		alloc := _ui_session_alloc(ctx)
+		if ch == nil do ctx.retained_map = make(map[Id]^Retained, 256, alloc)
+		ch = new(_RetainedChunk, alloc)
+		ch.next = ctx.retained_chunks
+		ctx.retained_chunks = ch
+	}
+	ch.count += 1
 	ctx.retained_count += 1
-	ctx.retained[i] = {key = key, touched = ctx.frame_counter}
-	return &ctx.retained[i]
+	return &ch.pool[ch.count - 1]
+}
+
+_ui_retained_recycle_oldest :: proc(ctx: ^UIContext) -> ^Retained {
+	oldest: ^Retained
+	for ch := ctx.retained_chunks; ch != nil; ch = ch.next {
+		for &r in ch.pool[:ch.count] {
+			age := ctx.frame_counter - r.touched
+			if age > 0 && (oldest == nil || age > ctx.frame_counter - oldest.touched) do oldest = &r
+		}
+	}
+	if oldest != nil do delete_key(&ctx.retained_map, oldest.key)
+	return oldest
 }
 
 // fresh = new entry, or the key came back holding a different type
@@ -775,7 +810,6 @@ ui_frame_begin :: proc(ctx: ^UIContext) {
 	ctx.component_count = 0
 	ctx.key_depth = 0
 	ctx.site_counts = make(map[Id]u32, 256, _ui_frame_alloc(ctx))
-	when ODIN_DEBUG do ctx.key_sites = make(map[Id]runtime.Source_Code_Location, 64, _ui_frame_alloc(ctx))
 	ctx.override_count = 0
 	ctx.theme_depth = 0
 	ctx.active_theme = nil
@@ -806,7 +840,6 @@ ui_frame_end :: proc(ctx: ^UIContext) {
 	_ui_resolve_clips(ctx)
 	_ui_update_retained(ctx)
 	ui_generate_draw_calls(ctx)
-	_ui_sweep_retained(ctx)
 }
 
 // Last frame's rects against this frame's mouse, topmost wins
@@ -816,7 +849,7 @@ _ui_hit_test :: proc(ctx: ^UIContext) {
 	ctx.popup_blocks_mouse = false
 	top, block_z: u32
 	scroll_z: [Axis]u32
-	for &r in ctx.retained {
+	for ch := ctx.retained_chunks; ch != nil; ch = ch.next do for &r in ch.pool[:ch.count] {
 		if r.z == 0 || r.clip.w <= 0 || r.clip.h <= 0 do continue
 		if !collide_vec2_rect(ctx.mouse.pos, r.rect) || !collide_vec2_rect(ctx.mouse.pos, r.clip) do continue
 		for a in r.scroll {
@@ -848,7 +881,7 @@ _comp_theme :: proc(ctx: ^UIContext, c: ^Component) -> ^Theme {
 
 // Rects and draw order for next frame's hit test, plus hover and active animation
 _ui_update_retained :: proc(ctx: ^UIContext) {
-	for &r in ctx.retained do r.z = 0
+	for ch := ctx.retained_chunks; ch != nil; ch = ch.next do for &r in ch.pool[:ch.count] do r.z = 0
 	z: u32
 	active_seen := false
 	it := ui_iterate_draw_order(ctx)
@@ -887,33 +920,6 @@ _ui_update_retained :: proc(ctx: ^UIContext) {
 	if !active_seen {
 		_ui_end_drag_param(ctx)
 		ctx.active_id = 0
-	}
-}
-
-// Backward shift deletion, so probe chains stay intact without tombstones
-_ui_sweep_retained :: proc(ctx: ^UIContext) {
-	mask := RETAINED_SIZE - 1
-	keep := u32(_RETAINED_KEEP_FRAMES) if ctx.retained_count < RETAINED_SIZE / 2 else 1
-	i := 0
-	for i < RETAINED_SIZE {
-		if ctx.retained[i].key == 0 || ctx.frame_counter - ctx.retained[i].touched < keep {
-			i += 1
-			continue
-		}
-		hole := i
-		j := i
-		for {
-			j = (j + 1) & mask
-			k := ctx.retained[j].key
-			if k == 0 do break
-			home := int(k) & mask
-			stays := (hole < home && home <= j) if hole <= j else (hole < home || home <= j)
-			if stays do continue
-			ctx.retained[hole] = ctx.retained[j]
-			hole = j
-		}
-		ctx.retained[hole] = {}
-		ctx.retained_count -= 1
 	}
 }
 
@@ -1054,7 +1060,6 @@ _test_init_ctx :: proc(ctx: ^UIContext) {
 	ctx.component_count = 0
 	ctx.key_depth = 0
 	ctx.site_counts = make(map[Id]u32, allocator = context.temp_allocator)
-	ctx.key_sites = make(map[Id]runtime.Source_Code_Location, allocator = context.temp_allocator)
 	ctx.root = ui_alloc_component(ctx)
 	ui_set_root_size(ctx, 400, 300)
 	ctx.current_component = ctx.root
@@ -1177,8 +1182,33 @@ test_keys_follow_site_count_and_key_scope :: proc(t: ^testing.T) {
 	testing.expect_value(t, _test_row(&ctx, []int{1, 3}, true)[1], keyed[2])
 }
 
+when ODIN_DEBUG {
+	@(test)
+	test_duplicate_key_warns_every_time :: proc(t: ^testing.T) {
+		defer free_all(context.temp_allocator)
+		ctx: UIContext
+		_test_init_ctx(&ctx)
+		warnings := 0
+		test_logger := context.logger
+		context.logger = {procedure = proc(data: rawptr, level: log.Level, text: string, options: log.Options, location := #caller_location) {
+			(^int)(data)^ += 1
+		}, data = &warnings, lowest_level = .Warning}
+		for v in ([?]int{1, 2, 1, 1}) {
+			if ui_key(&ctx, v) {
+				for _ in 0 ..< 2 do _test_leaf(&ctx, ui_fixed(1), ui_fixed(1))
+			}
+		}
+		_ui_push_key_raw(&ctx, 7)
+		ui_pop_key(&ctx)
+		_test_leaf(&ctx, ui_fixed(1), ui_fixed(1))
+		context.logger = test_logger
+		testing.expect_value(t, warnings, 2)
+	}
+}
+
 @(test)
-test_retained_payload_and_sweep :: proc(t: ^testing.T) {
+test_retained_payload_and_recycling :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
 	ctx: UIContext
 	ctx.frame_counter = 1
 	s, fresh := ui_retained(&ctx, 1, [2]f32)
@@ -1189,18 +1219,37 @@ test_retained_payload_and_sweep :: proc(t: ^testing.T) {
 	_, fresh = ui_retained(&ctx, 1, f32)
 	testing.expect(t, fresh, "type change resets the payload")
 
-	// same home slot, so the survivor has to shift back over the swept ones
-	_ui_retained_get(&ctx, 1 + RETAINED_SIZE)
-	_ui_retained_get(&ctx, 1 + 2 * RETAINED_SIZE).hover_t = 0.5
-	ctx.frame_counter = 2
-	_ui_sweep_retained(&ctx)
-	testing.expect_value(t, ctx.retained_count, 3)
-	ctx.frame_counter = 1 + _RETAINED_KEEP_FRAMES
-	_ui_retained_get(&ctx, 1 + 2 * RETAINED_SIZE)
-	_ui_sweep_retained(&ctx)
-	testing.expect_value(t, ctx.retained_count, 1)
-	testing.expect_value(t, ctx.retained[1].key, 1 + 2 * RETAINED_SIZE)
-	testing.expect_value(t, _ui_retained_get(&ctx, 1 + 2 * RETAINED_SIZE).hover_t, 0.5)
+	first := _ui_retained_get(&ctx, 1)
+	first.hover_t = 0.5
+	for k in 2 ..= _RETAINED_MAX {
+		ctx.frame_counter += 1
+		_ui_retained_get(&ctx, Id(k))
+	}
+	testing.expect_value(t, ctx.retained_count, _RETAINED_MAX)
+	testing.expect(t, ctx.retained_map[1] == first && first.hover_t == 0.5, "entries never move and stay until the store is full")
+
+	ctx.frame_counter += 1
+	testing.expect(t, _ui_retained_get(&ctx, _RETAINED_MAX + 1) == first, "the oldest entry is recycled")
+	testing.expect(t, 1 not_in ctx.retained_map, "recycled key is gone")
+	testing.expect_value(t, ctx.retained_count, _RETAINED_MAX)
+
+	for k in 2 ..= _RETAINED_MAX + 1 do _ui_retained_get(&ctx, Id(k))
+	testing.expect(t, _ui_retained_get(&ctx, 1) == &ctx.retained_scratch, "entries in use this frame are never recycled")
+}
+
+@(test)
+test_salted_keys_keep_internal_state :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	plug: PluginController
+	ctx := UIContext{plugin = &plug}
+	_test_init_ctx(&ctx)
+	ui_led(&ctx, true)
+	id := ctx.root.last_child.id
+	user, _ := ui_retained(&ctx, id, [4]u64)
+	user^ = max(u64)
+	v, fresh := ui_retained(&ctx, ui_salt_key(id, _SALT_LED), f32)
+	testing.expect(t, !fresh && v^ == 1, "led state survives ui_retained on its own key")
+	testing.expect(t, ui_salt_key(id, 1) != ui_salt_key(id, 2) && ui_salt_key(id, 1) != id, "salts give distinct keys")
 }
 
 _test_signal_frame :: proc(ctx: ^UIContext, mouse: MouseState) -> Signal {
@@ -1365,7 +1414,6 @@ test_detached_component_clears_hitbox_immediately :: proc(t: ^testing.T) {
 		ui_layout_components(ctx)
 		_ui_resolve_clips(ctx)
 		_ui_update_retained(ctx)
-		_ui_sweep_retained(ctx)
 		return
 	}
 	behind_id, overlay_id := frame(&ctx, false)

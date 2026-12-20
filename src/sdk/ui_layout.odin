@@ -344,9 +344,8 @@ _ScrollState :: struct {
 	content, view: Vec2f, // last layout
 }
 
-// salted, so ui_retained on the component's own key can't clobber it
 _ui_scroll_state :: proc(ctx: ^UIContext, id: Id) -> ^_ScrollState {
-	s, _ := ui_retained(ctx, _ui_salted_key(id, 0x2545f4914f6cdd1d), _ScrollState)
+	s, _ := ui_retained(ctx, ui_salt_key(id, _SALT_SCROLL), _ScrollState)
 	return s
 }
 

@@ -212,7 +212,7 @@ ui_scroll_area :: proc(ctx: ^UIContext, layout: Layout, loc := #caller_location)
 	// before the content, so a list builds the rows the bar scrolled to
 	s := _ui_scroll_state(ctx, content.id)
 	disabled := _comp_theme(ctx, area).disabled
-	for a in l.scroll do _ui_scrollbar_drag(ctx, _ui_salted_key(area.id, 0x7f4a7c159e3779b9 + u64(a)), s, a, disabled)
+	for a in l.scroll do _ui_scrollbar_drag(ctx, ui_salt_key(area.id, _SALT_SCROLLBAR + u64(a)), s, a, disabled)
 	return true
 }
 _ui_scroll_area_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Source_Code_Location) {
@@ -226,7 +226,7 @@ _ui_scroll_area_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Sour
 		i := int(a)
 		if s.content[i] <= s.view[i] do continue
 		bar := ui_open_component(ctx)
-		bar.id = _ui_salted_key(area.id, 0x7f4a7c159e3779b9 + u64(a))
+		bar.id = ui_salt_key(area.id, _SALT_SCROLLBAR + u64(a))
 		bar.interactive = true
 		bar.retained = _ui_retained_get(ctx, bar.id)
 		if a == .Y {
@@ -360,7 +360,7 @@ ui_momentary :: proc(ctx: ^UIContext, label: string, binding: ToggleBinding = ni
 	}
 	_ui_button_content(ctx, comp, label, icon)
 	comp.paint_args.value = 1 if held else 0
-	comp.paint_args.value_t = ui_animate(ctx, comp.id, comp.paint_args.value, 18)
+	comp.paint_args.value_t = ui_animate(ctx, ui_salt_key(comp.id, _SALT_VALUE_ANIM), comp.paint_args.value, 18)
 	_ui_set_painter(comp, &ui_theme(ctx).momentary, paint_momentary)
 	ui_close_component(ctx)
 	return
@@ -637,7 +637,7 @@ ui_meter :: proc(ctx: ^UIContext, level: f32, min_db: f32 = -60, max_db: f32 = 0
 	comp := ui_open_component(ctx, loc)
 	t := ui_theme(ctx)
 	db := 20 * math.log10(math.max(level, 1e-9))
-	s, _ := ui_retained(ctx, comp.id, _MeterState)
+	s, _ := ui_retained(ctx, ui_salt_key(comp.id, _SALT_METER), _MeterState)
 	_meter_update(s, clamp((db - min_db) / (max_db - min_db), 0, 1), ctx.plugin.frame_dt, _METER_FALL_DB / (max_db - min_db))
 	thick := _painter_size(&t.meter, DEFAULT_THEME.meter.size).x
 	if orientation == .Vertical {
@@ -669,7 +669,7 @@ _meter_update :: proc(s: ^_MeterState, norm, dt, fall: f32) {
 ui_led :: proc(ctx: ^UIContext, on: bool, loc := #caller_location) {
 	comp := ui_open_component(ctx, loc)
 	t := ui_theme(ctx)
-	v, _ := ui_retained(ctx, comp.id, f32)
+	v, _ := ui_retained(ctx, ui_salt_key(comp.id, _SALT_LED), f32)
 	if on {
 		v^ = 1
 	} else {
@@ -707,7 +707,7 @@ ui_toggle :: proc(ctx: ^UIContext, binding: ToggleBinding, loc := #caller_locati
 	comp.layout.w = ui_fixed(size.x)
 	comp.layout.h = ui_fixed(size.y)
 	comp.paint_args.value = 1 if on else 0
-	comp.paint_args.value_t = ui_animate(ctx, comp.id, comp.paint_args.value, 18)
+	comp.paint_args.value_t = ui_animate(ctx, ui_salt_key(comp.id, _SALT_VALUE_ANIM), comp.paint_args.value, 18)
 	_ui_set_painter(comp, &t.toggle, paint_toggle)
 	ui_close_component(ctx)
 }
