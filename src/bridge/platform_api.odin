@@ -2,6 +2,7 @@ package bridge
 
 import "core:math/linalg"
 import "core:mem"
+import "core:testing"
 import "core:unicode/utf8"
 
 BUILD_ID :: #config(BUILD_ID, "a8e15a84")
@@ -47,8 +48,12 @@ MouseState :: struct {
 
 SCROLL_LINE_PIXELS :: 40 // one wheel notch
 
-// typed characters arrive as text
-Key :: enum { Escape, Enter, Tab, Backspace, Delete, Left, Right, Up, Down, Home, End }
+// letters are for shortcuts, typed characters arrive as text
+Key :: enum {
+	Escape, Enter, Tab, Backspace, Delete,
+	Left, Right, Up, Down, Home, End, PageUp, PageDown,
+	A, C, V, X, Y, Z,
+}
 
 KeyState :: struct {
 	down: bit_set[Key],
@@ -66,6 +71,79 @@ key_state_add_text :: proc(k: ^KeyState, r: rune) {
 	if k.text_len + n > len(k.text) do return
 	copy(k.text[k.text_len:], bytes[:n])
 	k.text_len += n
+}
+
+MouseButtonEvent :: struct {
+	button: MouseButton,
+	down, double: bool,
+	pos: Vec2f,
+	mods: KeyModifierSet,
+}
+
+MouseMoveEvent :: struct {
+	pos: Vec2f,
+	mods: KeyModifierSet,
+}
+
+MouseWheelEvent :: struct {
+	delta: Vec2f, // same units as MouseState.scroll_delta
+	pos: Vec2f,
+	mods: KeyModifierSet,
+}
+
+KeyEvent :: struct {
+	key: Key,
+	down, repeat: bool,
+	mods: KeyModifierSet,
+}
+
+TextEvent :: struct {
+	r: rune,
+}
+
+FocusLostEvent :: struct {}
+
+// plain data only, the queue crosses the hot reload boundary
+InputEvent :: union {
+	MouseButtonEvent,
+	MouseMoveEvent,
+	MouseWheelEvent,
+	KeyEvent,
+	TextEvent,
+	FocusLostEvent,
+}
+
+// UI thread only
+InputQueue :: struct {
+	events: [128]InputEvent, // ring
+	head, count: int,
+	dropped: int, // events lost to a full queue, may include releases
+}
+
+// merges runs of moves and wheels so fast mice don't fill the queue
+input_push :: proc "contextless" (q: ^InputQueue, e: InputEvent) {
+	if q.count > 0 {
+		tail := &q.events[(q.head + q.count - 1) % len(q.events)]
+		#partial switch v in e {
+		case MouseMoveEvent:
+			if _, ok := tail.(MouseMoveEvent); ok {
+				tail^ = v
+				return
+			}
+		case MouseWheelEvent:
+			if prev, ok := &tail.(MouseWheelEvent); ok && prev.mods == v.mods {
+				prev.delta += v.delta
+				prev.pos = v.pos
+				return
+			}
+		}
+	}
+	if q.count == len(q.events) {
+		q.dropped += 1
+		return
+	}
+	q.events[(q.head + q.count) % len(q.events)] = e
+	q.count += 1
 }
 
 ShaderMode :: enum u8 {
@@ -183,4 +261,68 @@ PlatformApi :: struct {
 	end_pass:          proc(r: Renderer),
 	draw:              proc(r: Renderer, cmd: DrawCommand),
 	set_keyboard_focus: proc(r: Renderer, focus: bool),
+}
+
+@(test)
+test_input_push_order :: proc(t: ^testing.T) {
+	q: InputQueue
+	events := [?]InputEvent{
+		MouseButtonEvent{button = .Left, down = true, pos = {1, 2}},
+		MouseButtonEvent{button = .Left, pos = {1, 2}},
+		TextEvent{'a'},
+		TextEvent{'a'},
+		KeyEvent{key = .Backspace, down = true},
+		KeyEvent{key = .Backspace, down = true, repeat = true},
+		FocusLostEvent{},
+	}
+	for e in events do input_push(&q, e)
+	testing.expect_value(t, q.count, len(events))
+	for e, i in events do testing.expect_value(t, q.events[i], e)
+}
+
+@(test)
+test_input_push_coalesce :: proc(t: ^testing.T) {
+	q: InputQueue
+	for i in 0 ..< 1000 do input_push(&q, MouseMoveEvent{pos = {f32(i), 0}})
+	input_push(&q, MouseMoveEvent{pos = {5, 6}, mods = {.Shift}})
+	testing.expect_value(t, q.count, 1)
+	testing.expect_value(t, q.events[0], InputEvent(MouseMoveEvent{pos = {5, 6}, mods = {.Shift}}))
+
+	input_push(&q, MouseWheelEvent{delta = {0, 40}, pos = {1, 1}})
+	input_push(&q, MouseWheelEvent{delta = {3, -10}, pos = {2, 2}})
+	testing.expect_value(t, q.count, 2)
+	testing.expect_value(t, q.events[1], InputEvent(MouseWheelEvent{delta = {3, 30}, pos = {2, 2}}))
+
+	input_push(&q, MouseWheelEvent{delta = {0, 40}, mods = {.Ctrl}})
+	testing.expect(t, q.count == 3, "wheel with other modifiers stays separate")
+
+	input_push(&q, MouseMoveEvent{pos = {7, 7}})
+	input_push(&q, MouseButtonEvent{button = .Left, down = true, pos = {7, 7}})
+	input_push(&q, MouseMoveEvent{pos = {8, 8}})
+	testing.expect(t, q.count == 6, "moves don't merge across a press")
+}
+
+@(test)
+test_input_push_wrap_and_full :: proc(t: ^testing.T) {
+	q: InputQueue
+	last := len(q.events) - 1
+	q.head = last
+	input_push(&q, MouseMoveEvent{pos = {1, 1}})
+	input_push(&q, TextEvent{'a'})
+	testing.expect_value(t, q.events[last], InputEvent(MouseMoveEvent{pos = {1, 1}}))
+	testing.expect_value(t, q.events[0], InputEvent(TextEvent{'a'}))
+
+	for q.count < len(q.events) - 1 do input_push(&q, TextEvent{'b'})
+	input_push(&q, MouseWheelEvent{delta = {0, 1}})
+	testing.expect_value(t, q.count, len(q.events))
+	testing.expect_value(t, q.dropped, 0)
+
+	input_push(&q, MouseWheelEvent{delta = {0, 1}})
+	testing.expect(t, q.dropped == 0, "a full queue still merges")
+	testing.expect_value(t, q.events[last - 1], InputEvent(MouseWheelEvent{delta = {0, 2}}))
+
+	input_push(&q, TextEvent{'c'})
+	testing.expect_value(t, q.count, len(q.events))
+	testing.expect_value(t, q.dropped, 1)
+	testing.expect(t, q.events[last] == InputEvent(MouseMoveEvent{pos = {1, 1}}), "oldest event is kept")
 }
