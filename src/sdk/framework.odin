@@ -118,6 +118,7 @@ PluginController :: struct {
 	view_bounds: RectI32,
 	zoom: f32, // 0 means 1, read through ui_zoom
 	pending_zoom: f32, // applied before the next draw
+	design_size: [2]i32,
 	image_textures: [dynamic]ImageTexture,
 	in_draw: bool,
 	last_draw_time: time.Tick,
@@ -279,8 +280,9 @@ ui_set_zoom :: proc(plug: ^PluginController, zoom: f32) {
 _zoom_apply :: proc(plug: ^PluginController, zoom: f32) -> bool {
 	old := ui_zoom(plug)
 	if !(zoom > 0) || zoom == old do return false
-	wf := math.round(f32(plug.view_bounds.w) / old * zoom)
-	hf := math.round(f32(plug.view_bounds.h) / old * zoom)
+	design := _design_size(plug)
+	wf := math.round(f32(design.x) * zoom)
+	hf := math.round(f32(design.y) * zoom)
 	if !(wf >= 1 && wf <= _MAX_VIEW_SIZE && hf >= 1 && hf <= _MAX_VIEW_SIZE) do return false
 	old_bounds := plug.view_bounds
 	w, h := i32(wf), i32(hf)
@@ -292,7 +294,15 @@ _zoom_apply :: proc(plug: ^PluginController, zoom: f32) -> bool {
 		plug.view_bounds = old_bounds
 		return false
 	}
+	plug.design_size = design
 	return true
+}
+
+_design_size :: proc(plug: ^PluginController) -> [2]i32 {
+	z := ui_zoom(plug)
+	d := plug.design_size
+	if i32(math.round(f32(d.x) * z)) == plug.view_bounds.w && i32(math.round(f32(d.y) * z)) == plug.view_bounds.h do return d
+	return {i32(math.round(f32(plug.view_bounds.w) / z)), i32(math.round(f32(plug.view_bounds.h) / z))}
 }
 
 framework_setup_processor :: proc(plug: ^PluginProcessor) -> rawptr {
@@ -593,6 +603,14 @@ test_zoom_resizes_from_design_size :: proc(t: ^testing.T) {
 	testing.expect_value(t, ui_zoom(&plug), 1.25)
 	testing.expect(t, !_zoom_apply(&plug, math.nan_f32()) && !_zoom_apply(&plug, math.inf_f32(1)) && !_zoom_apply(&plug, 1e30) && !_zoom_apply(&plug, 1e-30), "invalid zooms rejected")
 	testing.expect_value(t, plug.view_bounds, RectI32{0, 0, 1000, 750})
+
+	odd := PluginController{host = &host, view_bounds = {0, 0, 801, 601}}
+	for z in ([?]f32{1.5, 1.25, 1}) do _zoom_apply(&odd, z)
+	testing.expect_value(t, odd.view_bounds, RectI32{0, 0, 801, 601})
+	_zoom_apply(&odd, 1.5)
+	odd.view_bounds = {0, 0, 1500, 900}
+	_zoom_apply(&odd, 1)
+	testing.expect_value(t, odd.view_bounds, RectI32{0, 0, 1000, 600})
 }
 
 @(test)
