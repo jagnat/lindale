@@ -120,6 +120,7 @@ PluginController :: struct {
 	pending_zoom: f32, // applied before the next draw
 	design_size: [2]i32,
 	image_textures: [dynamic]ImageTexture,
+	display_mod: [dynamic]f32, // per-param normalized modulation offset for UI display
 	in_draw: bool,
 	last_draw_time: time.Tick,
 	frame_dt: f32, // seconds since previous draw
@@ -239,7 +240,7 @@ framework_view_attached :: proc(plug: ^PluginController) {
 framework_view_removed :: proc(plug: ^PluginController) {
 	if plug.ui != nil {
 		ui_edit_end(plug.ui)
-		_ui_end_drag_param(plug.ui)
+		_ui_param_edit_end_all(plug.ui)
 		plug.ui.active_id = 0
 		plug.ui.open_popup_count = 0
 	}
@@ -426,6 +427,22 @@ param_commit :: proc(plug: ^PluginController, param: $P, value: f64) where intri
 	param_begin_edit(plug, param)
 	param_set(plug, param, value)
 	param_end_edit(plug, param)
+}
+
+param_set_display_mod :: proc(plug: ^PluginController, param: $P, norm_offset: f32) where intrinsics.type_is_enum(P) || P == ParamIndex {
+	idx := int(ParamIndex(param))
+	if idx < 0 do return
+	if plug.display_mod.allocator.procedure == nil {
+		plug.display_mod.allocator = plug.host.session_allocator if plug.host != nil else context.temp_allocator
+	}
+	if idx >= len(plug.display_mod) do resize(&plug.display_mod, idx + 1)
+	plug.display_mod[idx] = norm_offset
+}
+
+_param_display_mod :: proc(plug: ^PluginController, idx: ParamIndex) -> f32 {
+	i := int(idx)
+	if plug == nil || i < 0 || i >= len(plug.display_mod) do return 0
+	return plug.display_mod[i]
 }
 
 // default_* falls back to min_*, then DEFAULT_VIEW_*. min_*/max_* stay zero

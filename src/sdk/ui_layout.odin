@@ -347,7 +347,13 @@ _ui_scroll :: proc(ctx: ^UIContext, c: ^Component) {
 	s := _ui_scroll_state(ctx, c.id)
 	for a in c.layout.scroll {
 		i, horiz := int(a), a == .X
-		if ctx.scroll_target[a] == c.id do s.offset[i] -= ctx.mouse.scroll_delta[i]
+		can_scroll := !ctx.wheel_consumed && (ctx.wheel_scroll_id == 0 || ctx.wheel_scroll_id == c.id)
+		if can_scroll && ctx.scroll_target[a] == c.id && ctx.mouse.scroll_delta[i] != 0 {
+			s.offset[i] -= ctx.mouse.scroll_delta[i]
+			ctx.wheel_scroll_id = c.id
+			ctx.wheel_scroll_pos = ctx.mouse.pos
+			ctx.wheel_scroll_until = ctx.now + _WHEEL_SCROLL_LOCK_S
+		}
 		s.content[i] = _ui_content_size(c, horiz)
 		s.view[i] = _axis_size(c, horiz)^
 		s.offset[i] = clamp(s.offset[i], 0, math.max(s.content[i] - s.view[i], 0))

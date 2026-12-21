@@ -578,7 +578,7 @@ ui_list_visible :: proc(ctx: ^UIContext, count: int, row_h: f32) -> (first, last
 	pad := c.layout.padding.top
 	// layout applies this frame's wheel, so build for it now
 	offset := s.offset.y
-	if ctx.scroll_target[.Y] == c.id do offset -= ctx.mouse.scroll_delta.y
+	if !ctx.wheel_consumed && ctx.scroll_target[.Y] == c.id do offset -= ctx.mouse.scroll_delta.y
 	content := pad + f32(count) * pitch - c.layout.gap + c.layout.padding.bottom
 	offset = clamp(offset, 0, math.max(content - view, 0))
 	first = clamp(int((offset - pad) / pitch), 0, count)
@@ -650,12 +650,10 @@ ui_momentary :: proc(ctx: ^UIContext, label: string, binding: ToggleBinding = ni
 		v.val^ = held
 	case ParamBinding:
 		if sig.pressed {
-			param_begin_edit(ctx.plugin, v.param_idx)
+			_ui_param_edit_begin(ctx, v.param_idx, sig.key, reset_to_zero = true)
 			param_set_normalized(ctx.plugin, v.param_idx, 1)
-			ctx.drag_param = v.param_idx
-			ctx.drag_param_off = true
 		}
-		if sig.released do _ui_end_drag_param(ctx)
+		if sig.released do _ui_param_edit_end_owner(ctx, sig.key)
 	}
 	_ui_button_content(ctx, comp, label, icon)
 	comp.paint_args.value = 1 if held else 0
@@ -840,6 +838,152 @@ ui_menu_separator :: proc(ctx: ^UIContext, loc := #caller_location) {
 	comp.layout = {w = ui_grow(), h = ui_fixed(math.max(t.stroke, 1) + t.gap * 2), padding = {0, t.gap, 0, t.gap}}
 	ui_separator(ctx)
 	ui_close_component(ctx)
+}
+
+ui_param_menu_items :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) || P == ParamIndex {
+	idx := ParamIndex(param)
+	desc := param_desc(ctx.plugin, idx)
+	if .ReadOnly in desc.flags do return
+	if ui_menu_item(ctx, "Reset", loc = loc) {
+		param_commit(ctx.plugin, idx, desc.default_value)
+	}
+}
+
+_RESET_MOD :: b.KeyModifiers.Super when ODIN_OS == .Darwin else b.KeyModifiers.Ctrl
+
+_ui_value_bubble :: proc(ctx: ^UIContext, anchor: ^Component, bind: ^Binding) {
+	if bind.format == nil do return
+	buf: [64]u8
+	text := bind.format(bind, bind.get(bind), buf[:])
+	if text == "" do return
+	t := ui_theme(ctx)
+	size := _text_size(t, .Value)
+	str := ui_fmt(ctx, "%s", text)
+	pop := ui_open_component(ctx)
+	ui_set_painter(pop, &t.popup, paint_popup)
+	pop.layout = {padding = ui_pad(t.pad * 0.5, t.gap)}
+	pop.floating = true
+	pop.float = {anchor = .OutsideTop, align_x = .Center, flip = true, offset = {0, t.gap}}
+	pop.float_anchor = anchor
+	lbl := ui_open_component(ctx)
+	ts := draw_measure_text(ctx.plugin.draw, str, size)
+	lbl.layout.w = ui_fixed(ts.x)
+	lbl.layout.h = ui_fixed(ts.y)
+	lbl.paint_args = {text = str, text_size = size, text_role = .Value}
+	ui_set_painter(lbl, &t.label, paint_label)
+	ui_close_component(ctx)
+	ui_close_component(ctx)
+}
+
+ui_edit_value :: proc(ctx: ^UIContext, sig: Signal, bind: ^Binding, opts := WidgetEditArgs{}) -> (changed: bool) {
+	t := ui_theme(ctx)
+	ed := _edit_settings(t)
+
+	if sig.hovered || sig.dragging {
+		if p, ok := bind.param.?; ok && ctx.plugin != nil {
+			if desc := param_desc(ctx.plugin, p); desc.description != "" do ctx.hover_help = desc.description
+		}
+	}
+
+	if !bind.read_only {
+		mod_click := .ModClick in ed.reset && sig.pressed && _RESET_MOD in sig.mods
+		dbl_click := .DoubleClick in ed.reset && sig.double_clicked
+		if mod_click || dbl_click {
+			before := bind.get(bind)
+			if p, ok := bind.param.?; ok {
+				_ui_param_edit_begin(ctx, p, sig.key)
+				bind.set(bind, bind.default_value)
+				_ui_param_edit_end_owner(ctx, sig.key)
+			} else {
+				if bind.begin != nil do bind.begin(bind)
+				bind.set(bind, bind.default_value)
+				if bind.end != nil do bind.end(bind)
+			}
+			ctx.active_id = 0
+			changed = bind.get(bind) != before
+		} else {
+			mode := opts.mode.? or_else ed.drag
+			if sig.pressed {
+				if p, ok := bind.param.?; ok {
+					_ui_param_edit_begin(ctx, p, sig.key)
+				} else if bind.begin != nil {
+					bind.begin(bind)
+				}
+				ctx.drag_anchor_norm = bind.get(bind)
+				ctx.drag_accum_norm = ctx.drag_anchor_norm
+				ctx.drag_last_pos = ctx.mouse.pos
+			}
+			if sig.dragging {
+				before := bind.get(bind)
+				target := before
+				if mode == .Absolute {
+					r_len := sig.size.y if opts.orientation == .Vertical else sig.size.x
+					if range := r_len - opts.inset * 2; range > 0 {
+						pos := (1 - (sig.local.y - opts.inset) / range) if opts.orientation == .Vertical else ((sig.local.x - opts.inset) / range)
+						target = clamp(pos, 0, 1)
+					}
+				} else {
+					dp := ctx.mouse.pos - ctx.drag_last_pos
+					ctx.drag_last_pos = ctx.mouse.pos
+					delta_px := -dp.y if opts.orientation == .Vertical else dp.x
+					scale := ed.fine_scale if (ed.fine_mod != {} && ed.fine_mod <= sig.mods) else 1
+					ctx.drag_accum_norm = clamp(ctx.drag_accum_norm + delta_px * scale / ed.drag_pixels, 0, 1)
+					target = ctx.drag_accum_norm
+				}
+				if bind.steps > 0 do target = math.round(target * f32(bind.steps)) / f32(bind.steps)
+				if target != before {
+					bind.set(bind, target)
+					changed = true
+				}
+			}
+			if sig.released {
+				if _, ok := bind.param.?; ok {
+					_ui_param_edit_end_owner(ctx, sig.key)
+				} else if bind.end != nil {
+					bind.end(bind)
+				}
+			}
+		}
+
+		// Wheel editing: hovered control takes the wheel even at its limit, unless a scroll container holds the wheel lock or a mouse button is down
+		if sig.hovered && ctx.mouse.down == {} && ctx.wheel_scroll_id == 0 && ctx.mouse.scroll_delta.y != 0 {
+			ctx.wheel_consumed = true
+			before := bind.get(bind)
+			dir := f32(1) if ctx.mouse.scroll_delta.y > 0 else -1
+			next := before
+			if bind.steps > 0 {
+				next = clamp(math.round(before * f32(bind.steps) + dir) / f32(bind.steps), 0, 1)
+			} else {
+				notches := math.max(abs(ctx.mouse.scroll_delta.y) / 40, 1) * dir
+				scale := ed.fine_scale if (ed.fine_mod != {} && ed.fine_mod <= sig.mods) else 1
+				next = clamp(before + notches * ed.wheel_step * scale, 0, 1)
+			}
+			if p, ok := bind.param.?; ok {
+				_ui_param_edit_begin(ctx, p, sig.key, false, ctx.now + f64(ed.gesture_idle_ms) * 0.001)
+				if next != before {
+					bind.set(bind, next)
+					changed = true
+				}
+			} else if next != before {
+				if bind.begin != nil do bind.begin(bind)
+				bind.set(bind, next)
+				if bind.end != nil do bind.end(bind)
+				changed = true
+			}
+		}
+	}
+
+	if c := ctx.last_comp; c != nil && c.id == sig.key {
+		if bind.read_only do c.paint_args.state += {.ReadOnly}
+		if bind.bipolar do c.paint_args.state += {.Bipolar}
+		if p, ok := bind.param.?; ok && ctx.plugin != nil {
+			if mod := _param_display_mod(ctx.plugin, p); mod != 0 {
+				c.paint_args.state += {.Modulated}
+				c.paint_args.mod_value = clamp(bind.get(bind) + mod, 0, 1)
+			}
+		}
+	}
+	return
 }
 
 ui_drop_down :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, loc := #caller_location) {
@@ -1254,7 +1398,7 @@ _binding_steps :: proc(ctx: ^UIContext, binding: ValueBinding) -> int {
 // From the value at press, so steps are reached by total distance
 _ui_vertical_drag :: proc(ctx: ^UIContext, sig: Signal, binding: ValueBinding, steps: int) {
 	if _ui_value_drag(ctx, sig, binding) {
-		n := clamp(ctx.drag_anchor_norm - sig.drag_delta.y / math.max(ui_theme(ctx).drag_pixels, 1), 0, 1)
+		n := clamp(ctx.drag_anchor_norm - sig.drag_delta.y / math.max(_edit_settings(ui_theme(ctx)).drag_pixels, 1), 0, 1)
 		if steps > 0 do n = math.round(n * f32(steps)) / f32(steps)
 		_binding_set_norm(ctx, binding, n)
 	}
@@ -1331,8 +1475,7 @@ _ui_value_drag :: proc(ctx: ^UIContext, sig: Signal, binding: ValueBinding) -> b
 		return false
 	}
 	if sig.pressed {
-		_binding_begin_edit(ctx, binding)
-		if pb, ok := binding.(ParamBinding); ok do ctx.drag_param = pb.param_idx
+		if pb, ok := binding.(ParamBinding); ok do _ui_param_edit_begin(ctx, pb.param_idx, sig.key)
 		ctx.drag_anchor_norm = _binding_get_norm(ctx, binding)
 	}
 	return sig.dragging || sig.pressed
@@ -1340,24 +1483,13 @@ _ui_value_drag :: proc(ctx: ^UIContext, sig: Signal, binding: ValueBinding) -> b
 
 _ui_value_drag_end :: proc(ctx: ^UIContext, sig: Signal, binding: ValueBinding) {
 	if !sig.released || sig.double_clicked do return
-	_binding_end_edit(ctx, binding)
-	ctx.drag_param = nil
+	if _, ok := binding.(ParamBinding); ok do _ui_param_edit_end_owner(ctx, sig.key)
 }
 
 _binding_pick :: proc(ctx: ^UIContext, binding: ValueBinding, index, count: int) {
 	_binding_begin_edit(ctx, binding)
 	_binding_set_norm(ctx, binding, _binding_index_to_norm(ctx, binding, index, count))
 	_binding_end_edit(ctx, binding)
-}
-
-// a momentary also turns its param off
-_ui_end_drag_param :: proc(ctx: ^UIContext) {
-	if p, ok := ctx.drag_param.?; ok {
-		if ctx.drag_param_off do param_set_normalized(ctx.plugin, p, 0)
-		param_end_edit(ctx.plugin, p)
-	}
-	ctx.drag_param = nil
-	ctx.drag_param_off = false
 }
 
 _painter_size :: proc(p: ^Painter, default: Vec2f) -> Vec2f {
@@ -2060,4 +2192,144 @@ test_bind_param :: proc(t: ^testing.T) {
 	testing.expect(t, bl.read_only, "read_only flag carried")
 	bl.set(&bl, 1)
 	testing.expect(t, _approx(f32(vals[TestParam.Locked]), 0.5), "read_only binding ignores set")
+}
+
+@(test)
+test_edit_value_relative_fine_stepped_and_reset :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	ctx := UIContext{theme = DEFAULT_THEME}
+	val: f32 = 0.5
+	bind := bind_f32(&val, 0, 1, default_val = 0.25)
+
+	// Relative drag up 100px of 200px -> +0.5
+	_test_signal_frame(&ctx, {pos = {15, 15}})
+	s := _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}, pressed = {.Left}})
+	ui_edit_value(&ctx, s, &bind)
+	s = _test_signal_frame(&ctx, {pos = {15, -85}, down = {.Left}})
+	testing.expect(t, ui_edit_value(&ctx, s, &bind) && _approx(val, 1.0), "relative drag moves value")
+
+	// Fine drag down 100px with Shift (0.1x) -> -0.05
+	s = _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}, modifiers = {.Shift}})
+	testing.expect(t, ui_edit_value(&ctx, s, &bind) && _approx(val, 0.95), "fine modifier scales delta")
+	s = _test_signal_frame(&ctx, {pos = {15, 15}, released = {.Left}})
+	ui_edit_value(&ctx, s, &bind)
+
+	// Double-click resets to default
+	s = _test_signal_frame(&ctx, {pos = {15, 15}, double_clicked = {.Left}})
+	testing.expect(t, ui_edit_value(&ctx, s, &bind) && _approx(val, 0.25), "double click resets")
+
+	// ModClick resets to default
+	val = 0.8
+	s = _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}, pressed = {.Left}, modifiers = {_RESET_MOD}})
+	testing.expect(t, ui_edit_value(&ctx, s, &bind) && _approx(val, 0.25), "mod click resets")
+
+	// Read-only ignores drag and reset
+	bind.read_only = true
+	val = 0.6
+	s = _test_signal_frame(&ctx, {pos = {15, 15}, double_clicked = {.Left}})
+	testing.expect(t, !ui_edit_value(&ctx, s, &bind) && _approx(val, 0.6), "read_only ignores edits")
+}
+
+@(test)
+test_edit_value_absolute_and_in_progress_edits_cleanup :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	TestParam :: enum { Mix }
+	descs := [TestParam]b.ParamDescriptor{
+		.Mix = {id = "mix", name = "Mix", min = 0, max = 1, default_value = 0.5, description = "Wet/dry mix"},
+	}
+	vals := [1]f64{0.5}
+	pv := b.ParamValues{values = vals[:]}
+	EditLog :: struct { begins, ends: int }
+	elog: EditLog
+	api := b.HostApi{
+		ctx = b.HostHandle(&elog),
+		param_edit_start = proc(h: b.HostHandle, id: i32) { (^EditLog)(h).begins += 1 },
+		param_edit_end = proc(h: b.HostHandle, id: i32) { (^EditLog)(h).ends += 1 },
+	}
+	host := b.HostContext{param_descs = param_table(&descs), params = &pv, host_api = &api, session_allocator = context.temp_allocator, frame_allocator = context.temp_allocator}
+	plug := PluginController{host = &host}
+	ctx := UIContext{plugin = &plug, theme = DEFAULT_THEME}
+	bind := bind_param(&plug, TestParam.Mix)
+
+	// Absolute horizontal slider over 10..110 (width 100, inset 10 -> travel 80)
+	_ui_retained_get(&ctx, 1)^ = {key = 1, rect = {10, 10, 100, 20}, clip = {0, 0, 200, 200}, z = 1, interactive = true}
+	ctx.mouse = {pos = {60, 15}, down = {.Left}, pressed = {.Left}}
+	_ui_hit_test(&ctx)
+	s := _ui_signal_rect(&ctx, 1, {10, 10, 100, 20}, false)
+	ui_edit_value(&ctx, s, &bind, {orientation = .Horizontal, mode = .Absolute, inset = 10})
+	testing.expect(t, elog.begins == 1 && elog.ends == 0 && _approx(f32(vals[0]), 0.5), "absolute press begins edit at midpoint")
+
+	// Move to right inset edge -> 1.0
+	ctx.mouse = {pos = {100, 15}, down = {.Left}}
+	_ui_hit_test(&ctx)
+	s = _ui_signal_rect(&ctx, 1, {10, 10, 100, 20}, false)
+	testing.expect(t, ui_edit_value(&ctx, s, &bind, {orientation = .Horizontal, mode = .Absolute, inset = 10}) && _approx(f32(vals[0]), 1.0), "absolute drag reaches 1")
+
+	// Owner disappears -> _ui_update_retained closes open edit
+	_test_init_ctx(&ctx)
+	_ui_layout_components(&ctx)
+	_ui_update_retained(&ctx)
+	testing.expect(t, elog.ends == 1 && len(ctx.in_progress_edits) == 0, "disappearing owner ends open edit")
+}
+
+@(test)
+test_edit_value_wheel_and_scroll_arbitration :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	TestParam :: enum { Gain }
+	descs := [TestParam]b.ParamDescriptor{
+		.Gain = {id = "gain", name = "Gain", min = -12, max = 12, default_value = 0, description = "Output gain"},
+	}
+	vals := [1]f64{12} // already at upper limit
+	pv := b.ParamValues{values = vals[:]}
+	EditLog :: struct { begins, ends: int }
+	elog: EditLog
+	api := b.HostApi{
+		ctx = b.HostHandle(&elog),
+		param_edit_start = proc(h: b.HostHandle, id: i32) { (^EditLog)(h).begins += 1 },
+		param_edit_end = proc(h: b.HostHandle, id: i32) { (^EditLog)(h).ends += 1 },
+	}
+	host := b.HostContext{param_descs = param_table(&descs), params = &pv, host_api = &api, session_allocator = context.temp_allocator, frame_allocator = context.temp_allocator}
+	plug := PluginController{host = &host}
+	ctx := UIContext{plugin = &plug, theme = DEFAULT_THEME}
+	bind := bind_param(&plug, TestParam.Gain)
+
+	// Hovered control at limit still consumes wheel
+	_test_signal_frame(&ctx, {pos = {15, 15}})
+	s := _test_signal_frame(&ctx, {pos = {15, 15}, scroll_delta = {0, 40}})
+	ui_edit_value(&ctx, s, &bind)
+	testing.expect(t, ctx.wheel_consumed && elog.begins == 1 && elog.ends == 0, "hovered control consumes wheel even at limit")
+	testing.expect_value(t, ui_hover_help(&ctx), "Output gain")
+
+	// Idle timeout closes wheel gesture
+	ctx.now += 0.6
+	_ui_param_edit_expire(&ctx)
+	testing.expect(t, elog.ends == 1 && len(ctx.in_progress_edits) == 0, "idle timeout ends wheel gesture")
+
+	// Wheel ignored while mouse button is held
+	ctx.wheel_consumed = false
+	vals[0] = 0
+	s = _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Right}, scroll_delta = {0, 40}})
+	testing.expect(t, !ui_edit_value(&ctx, s, &bind) && !ctx.wheel_consumed, "wheel ignored while mouse button held")
+
+	// Active scroll container holds wheel lock until pointer moves past threshold or 0.7s elapses
+	ctx.wheel_scroll_id = 99
+	ctx.wheel_scroll_pos = {15, 15}
+	ctx.wheel_scroll_until = ctx.now + _WHEEL_SCROLL_LOCK_S
+	s = _test_signal_frame(&ctx, {pos = {17, 15}, scroll_delta = {0, -40}})
+	_ui_update_wheel_lock(&ctx)
+	testing.expect(t, !ui_edit_value(&ctx, s, &bind) && !ctx.wheel_consumed, "scroll lock blocks control wheel")
+
+	ctx.mouse.pos = {30, 15} // moved > 6px
+	_ui_update_wheel_lock(&ctx)
+	testing.expect_value(t, ctx.wheel_scroll_id, 0)
+
+	// Auto paint wiring: Bipolar + Modulated + mod_value
+	param_set_display_mod(&plug, TestParam.Gain, 0.25)
+	_test_init_ctx(&ctx)
+	comp := _test_open_comp(&ctx, ui_fixed(40), ui_fixed(40))
+	cs := ui_signal(&ctx, comp)
+	ui_edit_value(&ctx, cs, &bind)
+	_test_close_comp(&ctx)
+	testing.expect(t, .Bipolar in comp.paint_args.state && .Modulated in comp.paint_args.state, "auto paint flags wired")
+	testing.expect(t, _approx(comp.paint_args.mod_value, 0.75), "mod_value = norm + offset")
 }
