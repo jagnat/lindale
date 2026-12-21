@@ -23,7 +23,7 @@ A plugin's identity lives in its `plugin.ini` (`id`, display `name`, `version`, 
 - Tabs, not spaces.
 - This is Odin, not C or Go.
 - Prefer extending existing files over creating new ones.
-- No `@(private)` or `@(private="file")`. Mark internal procs, types and globals with a `_` prefix instead, e.g. `_to_screen`.
+- No `@(private)` or `@(private="file")`. Mark internal procs and globals with a `_` prefix instead, e.g. `_to_screen` (do not `_`-prefix data types).
 - No space-padded vertical alignment anywhere. One space between tokens, even if surrounding code does otherwise. Vtable struct declarations are the only exception.
 - Route virtually all allocations through `HostContext`'s allocators. Don't fall back to the default. `persistent_allocator` survives hot-reloads (lives until component destruction), `session_allocator` is freed on hot-reload, `frame_allocator` is cleared per frame (controller) or per process call (processor).
 

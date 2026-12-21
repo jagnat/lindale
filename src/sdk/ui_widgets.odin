@@ -110,17 +110,16 @@ _ui_box_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Source_Code_
 
 // spacers run along the parent main axis
 ui_spacer_grow :: proc(ctx: ^UIContext) {
-	ui_spacer_on_main_axis(ctx, ui_grow())
+	_ui_spacer_on_main_axis(ctx, ui_grow())
 }
 
 ui_spacer_fixed :: proc(ctx: ^UIContext, pixels: f32) {
-	ui_spacer_on_main_axis(ctx, ui_fixed(pixels))
+	_ui_spacer_on_main_axis(ctx, ui_fixed(pixels))
 }
 
 ui_spacer :: proc {ui_spacer_grow, ui_spacer_fixed}
 
-@(private="file")
-ui_spacer_on_main_axis :: proc(ctx: ^UIContext, sizing: AxisSizing) {
+_ui_spacer_on_main_axis :: proc(ctx: ^UIContext, sizing: AxisSizing) {
 	comp := ui_open_component(ctx)
 	if comp.parent.layout.dir == .Horizontal {
 		comp.layout.w = sizing
@@ -244,7 +243,7 @@ _ui_scroll_area_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Sour
 }
 
 // key is the bar's, which the area adds after its content when it overflows
-_ui_scrollbar_drag :: proc(ctx: ^UIContext, key: Id, s: ^_ScrollState, a: Axis, disabled: bool) {
+_ui_scrollbar_drag :: proc(ctx: ^UIContext, key: Id, s: ^ScrollState, a: Axis, disabled: bool) {
 	r := _ui_retained_get(ctx, key).rect
 	sig := _ui_signal_rect(ctx, key, r, disabled)
 	i := int(a)
@@ -389,9 +388,9 @@ ui_slider :: proc(ctx: ^UIContext, binding: ValueBinding, orientation: SliderOri
 	if _ui_value_drag(ctx, sig, binding) {
 		r := comp.retained.rect
 		if orientation == .Vertical {
-			if range := r.h - thumb_w; range > 0 do binding_set_norm(ctx, binding, clamp(1 - (sig.local.y - thumb_w / 2) / range, 0, 1))
+			if range := r.h - thumb_w; range > 0 do _binding_set_norm(ctx, binding, clamp(1 - (sig.local.y - thumb_w / 2) / range, 0, 1))
 		} else {
-			if range := r.w - thumb_w; range > 0 do binding_set_norm(ctx, binding, clamp((sig.local.x - thumb_w / 2) / range, 0, 1))
+			if range := r.w - thumb_w; range > 0 do _binding_set_norm(ctx, binding, clamp((sig.local.x - thumb_w / 2) / range, 0, 1))
 		}
 	}
 	_ui_value_drag_end(ctx, sig, binding)
@@ -402,13 +401,12 @@ ui_slider :: proc(ctx: ^UIContext, binding: ValueBinding, orientation: SliderOri
 		comp.layout.w = ui_grow(min = 100, max = 500)
 		comp.layout.h = ui_fixed(thumb_w)
 	}
-	comp.paint_args = {value = binding_get_norm(ctx, binding), vertical = orientation == .Vertical}
+	comp.paint_args = {value = _binding_get_norm(ctx, binding), vertical = orientation == .Vertical}
 	_ui_set_painter(comp, &t.slider, paint_slider)
 	ui_close_component(ctx)
 }
 
-@(private="file")
-ui_open_composite :: proc(ctx: ^UIContext, layout: Layout) {
+_ui_open_composite :: proc(ctx: ^UIContext, layout: Layout) {
 	comp := ui_open_component(ctx)
 	comp.layout = layout
 }
@@ -418,7 +416,7 @@ ui_slider_param_labeled :: proc(ctx: ^UIContext, param: $P) where intrinsics.typ
 	desc := param_desc(ctx.plugin, param_idx)
 	_ui_push_key_raw(ctx, u64(param_idx))
 	defer ui_pop_key(ctx)
-	ui_open_composite(ctx, {dir = .Vertical, h = ui_grow(), gap = 5, align_x = .Center})
+	_ui_open_composite(ctx, {dir = .Vertical, h = ui_grow(), gap = 5, align_x = .Center})
 	ui_value_readout(ctx, ParamBinding{param_idx})
 	ui_slider(ctx, ParamBinding{param_idx})
 	ui_label(ctx, desc.name)
@@ -430,7 +428,7 @@ ui_slider_h_param_labeled :: proc(ctx: ^UIContext, param: $P) where intrinsics.t
 	desc := param_desc(ctx.plugin, param_idx)
 	_ui_push_key_raw(ctx, u64(param_idx))
 	defer ui_pop_key(ctx)
-	ui_open_composite(ctx, {w = ui_grow(), gap = 5, align_y = .Center})
+	_ui_open_composite(ctx, {w = ui_grow(), gap = 5, align_y = .Center})
 	ui_label(ctx, desc.name)
 	ui_slider(ctx, ParamBinding{param_idx}, orientation = .Horizontal)
 	ui_value_readout(ctx, ParamBinding{param_idx}, text_align = .Right)
@@ -459,7 +457,7 @@ ui_drop_down :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, 
 	item_w := widest + t.pad * 3
 	box.layout.w = ui_fixed(item_w + t.control_h / 3 + t.pad)
 	box.layout.h = ui_fixed(t.control_h)
-	selected := binding_norm_to_index(ctx, binding, len(choices))
+	selected := _binding_norm_to_index(ctx, binding, len(choices))
 	if open {
 		_ui_popup_keep(ctx, box.id)
 		popup := ui_open_component(ctx)
@@ -493,7 +491,7 @@ ui_drop_down :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, 
 			box.last_child = nil
 		}
 	}
-	selected = binding_norm_to_index(ctx, binding, len(choices))
+	selected = _binding_norm_to_index(ctx, binding, len(choices))
 	if len(choices) > 0 do box.paint_args.text = choices[clamp(selected, 0, len(choices) - 1)]
 	box.paint_args.text_size = t.text_size[t.text_role]
 	if _ui_popup_is_open(ctx, box.id) do box.paint_args.state += {.Open}
@@ -543,7 +541,7 @@ ui_segmented :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, 
 		_ui_set_painter(item, &t.segment, paint_segment)
 		ui_close_component(ctx)
 	}
-	_ui_mark_selected(row, binding_norm_to_index(ctx, binding, len(choices)))
+	_ui_mark_selected(row, _binding_norm_to_index(ctx, binding, len(choices)))
 	ui_close_component(ctx)
 	ctx.last_signal = sig
 	ctx.last_comp = row
@@ -571,7 +569,7 @@ ui_radio :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, loc 
 		_ui_set_painter(item, &t.radio, paint_radio)
 		ui_close_component(ctx)
 	}
-	_ui_mark_selected(col, binding_norm_to_index(ctx, binding, len(choices)))
+	_ui_mark_selected(col, _binding_norm_to_index(ctx, binding, len(choices)))
 	ui_close_component(ctx)
 	ctx.last_signal = sig
 	ctx.last_comp = col
@@ -586,8 +584,8 @@ ui_radio_param :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_is_enum
 
 _ui_mark_selected :: proc(parent: ^Component, index: int) {
 	i := 0
-	it := ui_iterate_children(parent)
-	for c in ui_next_child(&it) {
+	it := _ui_iterate_children(parent)
+	for c in _ui_next_child(&it) {
 		if i == index do c.paint_args.state += {.Selected}
 		i += 1
 	}
@@ -633,7 +631,7 @@ _paint_image :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	draw_icon(d, p.icon, {0, 0, p.size.x, p.size.y}, {255, 255, 255, 255})
 }
 
-_MeterState :: struct {
+MeterState :: struct {
 	bar, peak, hold: f32,
 }
 
@@ -642,7 +640,7 @@ ui_meter :: proc(ctx: ^UIContext, level: f32, min_db: f32 = -60, max_db: f32 = 0
 	comp := ui_open_component(ctx, loc)
 	t := ui_theme(ctx)
 	db := 20 * math.log10(math.max(level, 1e-9))
-	s, _ := ui_retained(ctx, ui_salt_key(comp.id, _SALT_METER), _MeterState)
+	s, _ := ui_retained(ctx, ui_salt_key(comp.id, _SALT_METER), MeterState)
 	_meter_update(s, clamp((db - min_db) / (max_db - min_db), 0, 1), ctx.plugin.frame_dt, _METER_FALL_DB / (max_db - min_db))
 	thick := _painter_size(&t.meter, DEFAULT_THEME.meter.size).x
 	if orientation == .Vertical {
@@ -658,7 +656,7 @@ ui_meter :: proc(ctx: ^UIContext, level: f32, min_db: f32 = -60, max_db: f32 = 0
 }
 
 // the bar falls right away, the peak after the hold
-_meter_update :: proc(s: ^_MeterState, norm, dt, fall: f32) {
+_meter_update :: proc(s: ^MeterState, norm, dt, fall: f32) {
 	s.bar = math.max(norm, s.bar - fall * dt)
 	if norm >= s.peak {
 		s.peak = norm
@@ -722,7 +720,7 @@ ui_toggle_param_labeled :: proc(ctx: ^UIContext, param: $P) where intrinsics.typ
 	desc := param_desc(ctx.plugin, param_idx)
 	_ui_push_key_raw(ctx, u64(param_idx))
 	defer ui_pop_key(ctx)
-	ui_open_composite(ctx, {gap = 6})
+	_ui_open_composite(ctx, {gap = 6})
 	ui_toggle(ctx, ParamBinding{param_idx})
 	ui_label(ctx, desc.name)
 	ui_close_component(ctx)
@@ -748,7 +746,7 @@ ui_knob :: proc(ctx: ^UIContext, binding: ValueBinding, steps := 0, loc := #call
 	if size == {} do size = DEFAULT_THEME.knob.size
 	comp.layout.w = ui_fixed(size.x)
 	comp.layout.h = ui_fixed(size.y)
-	comp.paint_args.value = binding_get_norm(ctx, binding)
+	comp.paint_args.value = _binding_get_norm(ctx, binding)
 	_ui_set_painter(comp, &t.knob, paint_knob)
 	ui_close_component(ctx)
 }
@@ -758,34 +756,11 @@ ui_knob_param_labeled :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_
 	desc := param_desc(ctx.plugin, param_idx)
 	_ui_push_key_raw(ctx, u64(param_idx))
 	defer ui_pop_key(ctx)
-	ui_open_composite(ctx, {dir = .Vertical, gap = 4, align_x = .Center})
+	_ui_open_composite(ctx, {dir = .Vertical, gap = 4, align_x = .Center})
 	ui_label(ctx, desc.name)
 	ui_knob(ctx, ParamBinding{param_idx})
 	ui_value_readout(ctx, ParamBinding{param_idx})
 	ui_close_component(ctx)
-}
-
-// Returns the width of the widest possible formatted value string for a parameter.
-// Used to pre-size value labels so they don't change width as the value changes.
-// size 0 is the theme's value text size
-ui_slider_param_max_value_width :: proc(ctx: ^UIContext, param_idx: ParamIndex, size: f32 = 0) -> f32 {
-	desc := param_desc(ctx.plugin, param_idx)
-	buf := make([]byte, 40, allocator = _ui_frame_alloc(ctx))
-	size := size if size > 0 else ui_theme(ctx).text_size[.Value]
-	max_width: f32 = 0
-
-	if len(desc.labels) > 0 {
-		for label in desc.labels {
-			w := draw_measure_text(ctx.plugin.draw, label, size).x
-			max_width = math.max(max_width, w)
-		}
-	} else {
-		str := b.param_format_value_with_unit(desc.min, desc, buf)
-		max_width = math.max(max_width, draw_measure_text(ctx.plugin.draw, str, size).x)
-		str = b.param_format_value_with_unit(desc.max, desc, buf)
-		max_width = math.max(max_width, draw_measure_text(ctx.plugin.draw, str, size).x)
-	}
-	return max_width
 }
 
 // format is for float bindings
@@ -829,7 +804,20 @@ _ui_value_text :: proc(ctx: ^UIContext, binding: ValueBinding, format: string) -
 _ui_value_max_width :: proc(ctx: ^UIContext, binding: ValueBinding, format: string, size: f32) -> f32 {
 	switch v in binding {
 	case ParamBinding:
-		return ui_slider_param_max_value_width(ctx, v.param_idx, size)
+		desc := param_desc(ctx.plugin, v.param_idx)
+		buf := make([]byte, 40, allocator = _ui_frame_alloc(ctx))
+		max_width: f32
+		if len(desc.labels) > 0 {
+			for label in desc.labels {
+				max_width = math.max(max_width, draw_measure_text(ctx.plugin.draw, label, size).x)
+			}
+		} else {
+			str := b.param_format_value_with_unit(desc.min, desc, buf)
+			max_width = math.max(max_width, draw_measure_text(ctx.plugin.draw, str, size).x)
+			str = b.param_format_value_with_unit(desc.max, desc, buf)
+			max_width = math.max(max_width, draw_measure_text(ctx.plugin.draw, str, size).x)
+		}
+		return max_width
 	case FloatBinding:
 		lo := fmt.aprintf(format, v.min, allocator = _ui_frame_alloc(ctx))
 		hi := fmt.aprintf(format, v.max, allocator = _ui_frame_alloc(ctx))
@@ -848,7 +836,7 @@ _ui_vertical_drag :: proc(ctx: ^UIContext, sig: Signal, binding: ValueBinding, s
 	if _ui_value_drag(ctx, sig, binding) {
 		n := clamp(ctx.drag_anchor_norm - sig.drag_delta.y / math.max(ui_theme(ctx).drag_pixels, 1), 0, 1)
 		if steps > 0 do n = math.round(n * f32(steps)) / f32(steps)
-		binding_set_norm(ctx, binding, n)
+		_binding_set_norm(ctx, binding, n)
 	}
 	_ui_value_drag_end(ctx, sig, binding)
 }
@@ -862,8 +850,7 @@ ui_size :: proc(ctx: ^UIContext) -> Vec2f {
 	return {r.rect.w, r.rect.h}
 }
 
-@(private="file")
-binding_get_norm :: proc(ctx: ^UIContext, binding: ValueBinding) -> f32 {
+_binding_get_norm :: proc(ctx: ^UIContext, binding: ValueBinding) -> f32 {
 	switch v in binding {
 	case FloatBinding: return clamp((v.val^ - v.min) / (v.max - v.min), 0, 1)
 	case ParamBinding: return f32(param_get_normalized(ctx.plugin, v.param_idx))
@@ -871,8 +858,7 @@ binding_get_norm :: proc(ctx: ^UIContext, binding: ValueBinding) -> f32 {
 	return 0
 }
 
-@(private="file")
-binding_set_norm :: proc(ctx: ^UIContext, binding: ValueBinding, norm: f32) {
+_binding_set_norm :: proc(ctx: ^UIContext, binding: ValueBinding, norm: f32) {
 	switch v in binding {
 	case FloatBinding: v.val^ = v.min + norm * (v.max - v.min)
 	case ParamBinding: param_set_normalized(ctx.plugin, v.param_idx, f64(norm))
@@ -880,8 +866,7 @@ binding_set_norm :: proc(ctx: ^UIContext, binding: ValueBinding, norm: f32) {
 }
 
 // List params quantize by step_count, float bindings by choice count
-@(private="file")
-binding_index_to_norm :: proc(ctx: ^UIContext, binding: ValueBinding, index: int, count: int) -> f32 {
+_binding_index_to_norm :: proc(ctx: ^UIContext, binding: ValueBinding, index: int, count: int) -> f32 {
 	if pb, ok := binding.(ParamBinding); ok {
 		desc := param_desc(ctx.plugin, pb.param_idx)
 		if desc.step_count > 0 do return f32(index) / f32(desc.step_count)
@@ -891,9 +876,8 @@ binding_index_to_norm :: proc(ctx: ^UIContext, binding: ValueBinding, index: int
 	return 0
 }
 
-@(private="file")
-binding_norm_to_index :: proc(ctx: ^UIContext, binding: ValueBinding, count: int) -> int {
-	norm := binding_get_norm(ctx, binding)
+_binding_norm_to_index :: proc(ctx: ^UIContext, binding: ValueBinding, count: int) -> int {
+	norm := _binding_get_norm(ctx, binding)
 	if pb, ok := binding.(ParamBinding); ok {
 		desc := param_desc(ctx.plugin, pb.param_idx)
 		if desc.step_count > 0 do return clamp(int(math.round(norm * f32(desc.step_count))), 0, count - 1)
@@ -903,18 +887,15 @@ binding_norm_to_index :: proc(ctx: ^UIContext, binding: ValueBinding, count: int
 	return 0
 }
 
-@(private="file")
-binding_begin_edit :: proc(ctx: ^UIContext, binding: ValueBinding) {
+_binding_begin_edit :: proc(ctx: ^UIContext, binding: ValueBinding) {
 	if pb, ok := binding.(ParamBinding); ok do param_begin_edit(ctx.plugin, pb.param_idx)
 }
 
-@(private="file")
-binding_end_edit :: proc(ctx: ^UIContext, binding: ValueBinding) {
+_binding_end_edit :: proc(ctx: ^UIContext, binding: ValueBinding) {
 	if pb, ok := binding.(ParamBinding); ok do param_end_edit(ctx.plugin, pb.param_idx)
 }
 
-@(private="file")
-binding_reset_to_default :: proc(ctx: ^UIContext, binding: ValueBinding) {
+_binding_reset_to_default :: proc(ctx: ^UIContext, binding: ValueBinding) {
 	if pb, ok := binding.(ParamBinding); ok {
 		param_commit(ctx.plugin, pb.param_idx, param_desc(ctx.plugin, pb.param_idx).default_value)
 	}
@@ -924,28 +905,28 @@ binding_reset_to_default :: proc(ctx: ^UIContext, binding: ValueBinding) {
 // Set the value, then call _ui_value_drag_end
 _ui_value_drag :: proc(ctx: ^UIContext, sig: Signal, binding: ValueBinding) -> bool {
 	if sig.double_clicked {
-		binding_reset_to_default(ctx, binding)
+		_binding_reset_to_default(ctx, binding)
 		ctx.active_id = 0
 		return false
 	}
 	if sig.pressed {
-		binding_begin_edit(ctx, binding)
+		_binding_begin_edit(ctx, binding)
 		if pb, ok := binding.(ParamBinding); ok do ctx.drag_param = pb.param_idx
-		ctx.drag_anchor_norm = binding_get_norm(ctx, binding)
+		ctx.drag_anchor_norm = _binding_get_norm(ctx, binding)
 	}
 	return sig.dragging || sig.pressed
 }
 
 _ui_value_drag_end :: proc(ctx: ^UIContext, sig: Signal, binding: ValueBinding) {
 	if !sig.released || sig.double_clicked do return
-	binding_end_edit(ctx, binding)
+	_binding_end_edit(ctx, binding)
 	ctx.drag_param = nil
 }
 
 _binding_pick :: proc(ctx: ^UIContext, binding: ValueBinding, index, count: int) {
-	binding_begin_edit(ctx, binding)
-	binding_set_norm(ctx, binding, binding_index_to_norm(ctx, binding, index, count))
-	binding_end_edit(ctx, binding)
+	_binding_begin_edit(ctx, binding)
+	_binding_set_norm(ctx, binding, _binding_index_to_norm(ctx, binding, index, count))
+	_binding_end_edit(ctx, binding)
 }
 
 // a momentary also turns its param off
@@ -1300,7 +1281,7 @@ test_separator_crosses_its_parent :: proc(t: ^testing.T) {
 	ui_separator(&ctx)
 	_test_close_comp(&ctx)
 
-	ui_layout_components(&ctx)
+	_ui_layout_components(&ctx)
 
 	v, h := row.first_child.calc_bounds, col.first_child.calc_bounds
 	testing.expect(t, _approx(v.w, 1) && _approx(v.h, 40), "vertical line in a row")
@@ -1319,7 +1300,7 @@ test_section_pads_its_content :: proc(t: ^testing.T) {
 		_test_leaf(&ctx, ui_fixed(50), ui_fixed(30))
 	}
 
-	ui_layout_components(&ctx)
+	_ui_layout_components(&ctx)
 
 	box := content.parent.calc_bounds
 	testing.expect(t, _approx(box.w, 200) && _approx(box.h, 50), "fixed width, fit height")
@@ -1341,7 +1322,7 @@ test_list_builds_only_visible_rows :: proc(t: ^testing.T) {
 	for _ in first ..< last do append(&rows, _test_leaf(&ctx, ui_fixed(100), ui_fixed(20)))
 	_test_close_comp(&ctx)
 
-	ui_layout_components(&ctx)
+	_ui_layout_components(&ctx)
 
 	testing.expect(t, first == 12 && last == 18, "rows 12 to 17 cover 250 to 350")
 	testing.expect_value(t, s.content.y, 2000)
@@ -1358,7 +1339,7 @@ test_scroll_thumb_keeps_a_minimum :: proc(t: ^testing.T) {
 
 @(test)
 test_meter_holds_its_peak :: proc(t: ^testing.T) {
-	s: _MeterState
+	s: MeterState
 	_meter_update(&s, 1, 0.1, 0.5)
 	for _ in 0 ..< 10 do _meter_update(&s, 0, 0.1, 0.5)
 	testing.expect(t, _approx(s.bar, 0.5) && s.peak == 1, "bar falls, peak holds")
@@ -1396,7 +1377,7 @@ test_ui_size_reads_last_frame :: proc(t: ^testing.T) {
 		_test_open_comp(&ctx, ui_fixed(120), ui_fixed(40))
 		got = ui_size(&ctx)
 		_test_close_comp(&ctx)
-		ui_layout_components(&ctx)
+		_ui_layout_components(&ctx)
 		_ui_update_retained(&ctx)
 	}
 	testing.expect_value(t, sizes[0], Vec2f{})

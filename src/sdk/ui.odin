@@ -276,8 +276,8 @@ PointSignal :: struct {
 	changed: bool,
 }
 
-_HitRegion :: struct {
-	next: ^_HitRegion,
+HitRegion :: struct {
+	next: ^HitRegion,
 	key: Id,
 	rect: RectF32, // parent local
 }
@@ -310,7 +310,7 @@ Component :: struct {
 	next_sibling: ^Component,
 	theme: ^Theme, // nil = use ctx.theme
 	retained: ^Retained, // interactive components only, valid until the sweep at frame end
-	regions, regions_tail: ^_HitRegion,
+	regions, regions_tail: ^HitRegion,
 	measured: bool, // ui_size asked, keeps its rect
 	paint: PaintProc, // nil = nothing drawn
 	paint_args: PaintArgs,
@@ -363,7 +363,7 @@ UIContext :: struct {
 	theme_stack: [UI_MAX_DEPTH]^Theme,
 	theme_depth: int,
 
-	open_popups: [_MAX_OPEN_POPUPS]_OpenPopup,
+	open_popups: [_MAX_OPEN_POPUPS]OpenPopup,
 	open_popup_count: int,
 
 	scroll_target: [Axis]Id, // innermost scroll component under the mouse
@@ -380,7 +380,7 @@ UIContext :: struct {
 
 	// entries never move, so components can hold pointers to them
 	retained_map: map[Id]^Retained,
-	retained_chunks: ^_RetainedChunk,
+	retained_chunks: ^RetainedChunk,
 	retained_count: int,
 	retained_scratch: Retained, // handed out when every entry is in use this frame
 	frame_counter: u32,
@@ -449,11 +449,8 @@ _ui_key_end :: proc(ctx: ^UIContext, value: $T) {
 	ui_pop_key(ctx)
 }
 
-ui_push_id :: ui_push_key
-ui_pop_id :: ui_pop_key
-
-_RetainedChunk :: struct {
-	next: ^_RetainedChunk,
+RetainedChunk :: struct {
+	next: ^RetainedChunk,
 	count: int,
 	pool: [_RETAINED_CHUNK_SIZE]Retained,
 }
@@ -481,7 +478,7 @@ _ui_retained_alloc :: proc(ctx: ^UIContext) -> ^Retained {
 		if ctx.retained_count >= _RETAINED_MAX do return _ui_retained_recycle_oldest(ctx)
 		alloc := _ui_session_alloc(ctx)
 		if ch == nil do ctx.retained_map = make(map[Id]^Retained, 256, alloc)
-		ch = new(_RetainedChunk, alloc)
+		ch = new(RetainedChunk, alloc)
 		ch.next = ctx.retained_chunks
 		ctx.retained_chunks = ch
 	}
@@ -566,7 +563,7 @@ ui_hit_region :: proc(ctx: ^UIContext, key: Id, rect: RectF32) -> Signal {
 	assert(c != nil, "hit region needs a widget or ui_signal before it")
 	k := _key_mix(c.id, key)
 	k = k if k != 0 else 1
-	h := new(_HitRegion, _ui_frame_alloc(ctx))
+	h := new(HitRegion, _ui_frame_alloc(ctx))
 	h^ = {key = k, rect = rect}
 	if c.regions_tail != nil {
 		c.regions_tail.next = h
@@ -660,7 +657,7 @@ _ui_is_descendant :: proc(ctx: ^UIContext, key, ancestor: Id) -> bool {
 
 _MAX_OPEN_POPUPS :: 8
 
-_OpenPopup :: struct {
+OpenPopup :: struct {
 	anchor_id: Id,
 	seen: bool,
 }
@@ -716,8 +713,7 @@ ui_frame_scoped :: proc(ctx: ^UIContext) -> bool {
 	return true
 }
 
-@(private="file")
-ui_alloc_component :: proc(ctx: ^UIContext) -> ^Component {
+_ui_alloc_component :: proc(ctx: ^UIContext) -> ^Component {
 	if ctx.current_chunk == nil {
 		ctx.current_chunk = &ctx.first_chunk
 		ctx.first_chunk.count = 0
@@ -737,7 +733,7 @@ ui_alloc_component :: proc(ctx: ^UIContext) -> ^Component {
 	return comp
 }
 
-ui_add_child_component :: proc(parent, child: ^Component) {
+_ui_add_child_component :: proc(parent, child: ^Component) {
 	if parent.first_child == nil {
 		parent.first_child = child
 		parent.last_child = child
@@ -750,11 +746,11 @@ ui_add_child_component :: proc(parent, child: ^Component) {
 
 ui_open_component :: proc(ctx: ^UIContext, loc := #caller_location) -> ^Component {
 	assert(ctx.override_count < UI_MAX_DEPTH)
-	comp := ui_alloc_component(ctx)
+	comp := _ui_alloc_component(ctx)
 	if ctx.next.theme != nil do _ui_push_theme_ptr(ctx, ctx.next.theme)
 	comp.theme = ctx.active_theme
 	parent := ctx.current_component
-	ui_add_child_component(parent, comp)
+	_ui_add_child_component(parent, comp)
 	comp.id = _ui_make_key(ctx, parent.id, loc)
 	ctx.current_component = comp
 	ctx.override_stack[ctx.override_count] = ctx.next
@@ -881,13 +877,13 @@ ui_frame_begin :: proc(ctx: ^UIContext) {
 	ctx.last_comp = nil
 	ctx.last_signal = {}
 	ctx.frame_counter += 1
-	ctx.root = ui_alloc_component(ctx)
+	ctx.root = _ui_alloc_component(ctx)
 	size := ctx.plugin.host.platform.get_size(ctx.plugin.host.renderer)
-	ui_set_root_size(ctx, f32(size.logical_width) / zoom, f32(size.logical_height) / zoom)
+	_ui_set_root_size(ctx, f32(size.logical_width) / zoom, f32(size.logical_height) / zoom)
 	ctx.current_component = ctx.root
 }
 
-ui_set_root_size :: proc(ctx: ^UIContext, w, h: f32) {
+_ui_set_root_size :: proc(ctx: ^UIContext, w, h: f32) {
 	ctx.root.layout.w = ui_fixed(w)
 	ctx.root.layout.h = ui_fixed(h)
 	ctx.root.calc_bounds = {0, 0, w, h}
@@ -898,11 +894,11 @@ ui_frame_end :: proc(ctx: ^UIContext) {
 	assert(ctx.override_count == 0, "component left open at frame end")
 	assert(ctx.key_depth == 0, "ui_push_key without ui_pop_key")
 	assert(ctx.theme_depth == 0, "ui_push_theme without ui_pop_theme")
-	ui_layout_components(ctx)
-	ui_snap_components_to_pixels(ctx)
+	_ui_layout_components(ctx)
+	_ui_snap_components_to_pixels(ctx)
 	_ui_resolve_clips(ctx)
 	_ui_update_retained(ctx)
-	ui_generate_draw_calls(ctx)
+	_ui_generate_draw_calls(ctx)
 }
 
 // Last frame's rects against this frame's mouse, topmost wins
@@ -945,8 +941,8 @@ _ui_update_retained :: proc(ctx: ^UIContext) {
 	for ch := ctx.retained_chunks; ch != nil; ch = ch.next do for &r in ch.pool[:ch.count] do r.z = 0
 	z: u32
 	active_seen := false
-	it := ui_iterate_draw_order(ctx)
-	for c in ui_next_draw_order(&it) {
+	it := _ui_iterate_draw_order(ctx)
+	for c in _ui_next_draw_order(&it) {
 		if !c.interactive && !c.blocks_input && c.layout.scroll == {} {
 			if c.measured do _ui_retained_get(ctx, c.id).rect = c.calc_bounds
 			continue
@@ -988,12 +984,12 @@ _ui_update_retained :: proc(ctx: ^UIContext) {
 	}
 }
 
-ui_generate_draw_calls :: proc(ctx: ^UIContext) {
+_ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 	d := ctx.plugin.draw
 	clip := ctx.root.calc_bounds
 	draw_push_scissor(d, clip)
-	it := ui_iterate_draw_order(ctx)
-	for c in ui_next_draw_order(&it) {
+	it := _ui_iterate_draw_order(ctx)
+	for c in _ui_next_draw_order(&it) {
 		// an empty scissor means none to the renderers
 		if c.paint == nil || c.clip_rect.w <= 0 || c.clip_rect.h <= 0 do continue
 		if c.clip_rect != clip {
@@ -1025,28 +1021,28 @@ ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 	draw_pop_scissor(d)
 }
 
-ui_component_lastchild :: proc(node: ^Component) -> ^Component {
+_ui_component_lastchild :: proc(node: ^Component) -> ^Component {
 	node := node
 	for node.first_child != nil do node = node.first_child
 	return node
 }
 
-ui_iterate_children :: proc(comp: ^Component) -> ComponentIterator {
+_ui_iterate_children :: proc(comp: ^Component) -> ComponentIterator {
 	return ComponentIterator{comp.first_child}
 }
 
-ui_next_child :: proc(iter: ^ComponentIterator) -> (next: ^Component, cont: bool) {
+_ui_next_child :: proc(iter: ^ComponentIterator) -> (next: ^Component, cont: bool) {
 	current_node := iter.current
 	if current_node == nil do return nil, false
 	iter.current = iter.current.next_sibling
 	return current_node, true
 }
 
-ui_iterate_pre_order :: proc(ctx: ^UIContext) -> ComponentIterator {
+_ui_iterate_pre_order :: proc(ctx: ^UIContext) -> ComponentIterator {
 	return ComponentIterator{ctx.root}
 }
 
-ui_next_pre_order :: proc(iter: ^ComponentIterator) -> (next: ^Component, cont: bool) {
+_ui_next_pre_order :: proc(iter: ^ComponentIterator) -> (next: ^Component, cont: bool) {
 	current_node := iter.current
 	if current_node == nil do return nil, false
 
@@ -1067,16 +1063,16 @@ ui_next_pre_order :: proc(iter: ^ComponentIterator) -> (next: ^Component, cont: 
 	return current_node, true
 }
 
-ui_iterate_post_order :: proc(ctx: ^UIContext) -> ComponentIterator {
-	return ComponentIterator{ui_component_lastchild(ctx.root)}
+_ui_iterate_post_order :: proc(ctx: ^UIContext) -> ComponentIterator {
+	return ComponentIterator{_ui_component_lastchild(ctx.root)}
 }
 
-ui_next_post_order :: proc(iter: ^ComponentIterator) -> (next: ^Component, cont: bool) {
+_ui_next_post_order :: proc(iter: ^ComponentIterator) -> (next: ^Component, cont: bool) {
 	current_node := iter.current
 	if current_node == nil do return nil, false
 
 	if current_node.next_sibling != nil {
-		iter.current = ui_component_lastchild(iter.current.next_sibling)
+		iter.current = _ui_component_lastchild(iter.current.next_sibling)
 	} else {
 		iter.current = current_node.parent
 	}
@@ -1084,7 +1080,7 @@ ui_next_post_order :: proc(iter: ^ComponentIterator) -> (next: ^Component, cont:
 	return current_node, true
 }
 
-ui_in_floating_subtree :: proc(c: ^Component) -> bool {
+_ui_in_floating_subtree :: proc(c: ^Component) -> bool {
 	for n := c; n != nil; n = n.parent {
 		if n.floating do return true
 	}
@@ -1099,17 +1095,17 @@ DrawOrderIterator :: struct {
 	depth: u8,
 }
 
-ui_iterate_draw_order :: proc(ctx: ^UIContext) -> DrawOrderIterator {
-	return DrawOrderIterator{ctx, ui_iterate_pre_order(ctx), 0}
+_ui_iterate_draw_order :: proc(ctx: ^UIContext) -> DrawOrderIterator {
+	return DrawOrderIterator{ctx, _ui_iterate_pre_order(ctx), 0}
 }
 
-ui_next_draw_order :: proc(it: ^DrawOrderIterator) -> (next: ^Component, cont: bool) {
+_ui_next_draw_order :: proc(it: ^DrawOrderIterator) -> (next: ^Component, cont: bool) {
 	for {
-		c, ok := ui_next_pre_order(&it.inner)
+		c, ok := _ui_next_pre_order(&it.inner)
 		if !ok {
 			if it.depth >= it.ctx.max_float_depth do return nil, false
 			it.depth += 1
-			it.inner = ui_iterate_pre_order(it.ctx)
+			it.inner = _ui_iterate_pre_order(it.ctx)
 			continue
 		}
 		if c.float_depth == it.depth do return c, true
@@ -1125,8 +1121,8 @@ _test_init_ctx :: proc(ctx: ^UIContext) {
 	ctx.component_count = 0
 	ctx.key_depth = 0
 	ctx.site_counts = make(map[Id]u32, allocator = context.temp_allocator)
-	ctx.root = ui_alloc_component(ctx)
-	ui_set_root_size(ctx, 400, 300)
+	ctx.root = _ui_alloc_component(ctx)
+	_ui_set_root_size(ctx, 400, 300)
 	ctx.current_component = ctx.root
 }
 
@@ -1161,7 +1157,7 @@ test_component_pool_grows_past_chunk_limit :: proc(t: ^testing.T) {
 	for _ in 0 ..< count {
 		last = _test_leaf(&ctx, ui_fixed(10), ui_fixed(2))
 	}
-	ui_layout_components(&ctx)
+	_ui_layout_components(&ctx)
 	testing.expect_value(t, ctx.component_count, count + 1)
 	testing.expect(t, _approx(last.calc_bounds.y, f32((count - 1) * 2)), "last component laid out")
 }
@@ -1375,7 +1371,7 @@ _test_region_frame :: proc(ctx: ^UIContext, mouse: MouseState, pos: ^Vec2f) -> (
 	canvas = ui_signal(ctx, c)
 	_test_close_comp(ctx)
 	point = ui_drag_point(ctx, pos, 0, 10)
-	ui_layout_components(ctx)
+	_ui_layout_components(ctx)
 	_ui_resolve_clips(ctx)
 	_ui_update_retained(ctx)
 	return
@@ -1486,11 +1482,11 @@ test_nested_popups_draw_above_later_ones :: proc(t: ^testing.T) {
 	_test_close_comp(&ctx)
 	later := _test_leaf(&ctx, ui_fixed(10), ui_fixed(10))
 	later.floating = true
-	ui_layout_components(&ctx)
+	_ui_layout_components(&ctx)
 	order: [dynamic]^Component
 	order.allocator = context.temp_allocator
-	it := ui_iterate_draw_order(&ctx)
-	for c in ui_next_draw_order(&it) do append(&order, c)
+	it := _ui_iterate_draw_order(&ctx)
+	for c in _ui_next_draw_order(&it) do append(&order, c)
 	testing.expect_value(t, len(order), 4)
 	testing.expect(t, order[1] == a && order[2] == later && order[3] == nested, "each float depth draws after the one below")
 }
@@ -1572,7 +1568,7 @@ test_detached_component_clears_hitbox_immediately :: proc(t: ^testing.T) {
 			behind.last_child = nil
 		}
 		_test_close_comp(ctx)
-		ui_layout_components(ctx)
+		_ui_layout_components(ctx)
 		_ui_resolve_clips(ctx)
 		_ui_update_retained(ctx)
 		return
@@ -1586,17 +1582,17 @@ test_detached_component_clears_hitbox_immediately :: proc(t: ^testing.T) {
 	testing.expect_value(t, ctx.hovered_id, behind_id)
 }
 
-_TestInput :: struct {
+TestInput :: struct {
 	q: b.InputQueue,
 	mouse: MouseState,
 	keys: KeyState,
 }
 
-_test_input_push :: proc(s: ^_TestInput, events: ..b.InputEvent) {
+_test_input_push :: proc(s: ^TestInput, events: ..b.InputEvent) {
 	for e in events do b.input_push(&s.q, e)
 }
 
-_test_input_frame :: proc(s: ^_TestInput) -> (text: string) {
+_test_input_frame :: proc(s: ^TestInput) -> (text: string) {
 	s.mouse = {pos = s.mouse.pos, down = s.mouse.down, modifiers = s.mouse.modifiers}
 	s.keys = {down = s.keys.down, editing = s.keys.editing}
 	_ui_drain_input(&s.q, &s.mouse, &s.keys)
@@ -1605,7 +1601,7 @@ _test_input_frame :: proc(s: ^_TestInput) -> (text: string) {
 
 @(test)
 test_drain_input_mouse :: proc(t: ^testing.T) {
-	s: _TestInput
+	s: TestInput
 	_test_input_push(&s,
 		b.MouseMoveEvent{pos = {1, 1}},
 		b.MouseButtonEvent{button = .Left, down = true, double = true, pos = {2, 2}, mods = {.Shift}},
@@ -1628,7 +1624,7 @@ test_drain_input_mouse :: proc(t: ^testing.T) {
 
 @(test)
 test_drain_input_text_order :: proc(t: ^testing.T) {
-	s: _TestInput
+	s: TestInput
 	_test_input_push(&s,
 		b.KeyEvent{key = .A, down = true}, b.TextEvent{'a'}, b.KeyEvent{key = .A}, b.TextEvent{'b'},
 		b.KeyEvent{key = .Backspace, down = true},
@@ -1655,7 +1651,7 @@ test_drain_input_text_order :: proc(t: ^testing.T) {
 
 @(test)
 test_drain_input_focus_loss :: proc(t: ^testing.T) {
-	s: _TestInput
+	s: TestInput
 	_test_input_push(&s,
 		b.TextEvent{'a'},
 		b.MouseButtonEvent{button = .Left, down = true},

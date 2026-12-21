@@ -61,15 +61,15 @@ ImageTexture :: struct {
 	w, h: i32,
 }
 
-_ImagePixels :: struct {
+ImagePixels :: struct {
 	w, h: i32,
 	pixels: []u8, // premultiplied RGBA8
 }
 
-_Image :: struct {
+Image :: struct {
 	slot: int, // into plug.image_textures
 	size: Vec2f,
-	variants: [2]_ImagePixels, // 1x, 2x
+	variants: [2]ImagePixels, // 1x, 2x
 	uploaded: int, // variant + 1, 0 = not uploaded this session
 }
 
@@ -86,7 +86,7 @@ DrawContext :: struct {
 	transform: DrawTransform,
 	transform_stack: [TRANSFORM_STACK_DEPTH]DrawTransform,
 	transform_depth: int,
-	images: [dynamic]_Image,
+	images: [dynamic]Image,
 }
 
 _draw_push_transform :: proc(ctx: ^DrawContext, t: DrawTransform) {
@@ -428,7 +428,7 @@ image_embedded :: proc(plug: ^PluginController, key: string, png_1x: []u8, png_2
 			return ImageId(i + 1)
 		}
 	}
-	img := _Image{slot = -1}
+	img := Image{slot = -1}
 	ok: bool
 	if img.variants[0], ok = _image_decode(plug, key, png_1x); !ok do return 0
 	if png_2x != nil {
@@ -453,7 +453,7 @@ image_embedded :: proc(plug: ^PluginController, key: string, png_1x: []u8, png_2
 }
 
 // only the pixels outlive the frame
-_image_decode :: proc(plug: ^PluginController, key: string, data: []u8) -> (_ImagePixels, bool) {
+_image_decode :: proc(plug: ^PluginController, key: string, data: []u8) -> (ImagePixels, bool) {
 	img, err := png.load_from_bytes(data, {.alpha_add_if_missing, .alpha_premultiply}, plug.host.frame_allocator)
 	if err != nil || img.depth != 8 || img.channels != 4 {
 		log.errorf("image %q: not an 8 bit PNG (%v)", key, err)
