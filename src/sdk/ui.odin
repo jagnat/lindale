@@ -2,6 +2,7 @@ package sdk
 
 import "base:intrinsics"
 import "base:runtime"
+import "core:fmt"
 import "core:math"
 import "core:mem"
 import "core:log"
@@ -31,7 +32,28 @@ NineSlice :: struct {
 	insets: Padding,
 }
 
-PainterParams :: union { KnobArc, Filmstrip, NineSlice }
+CustomParams :: struct {
+	ptr: rawptr,
+	type: typeid,
+}
+
+PainterParams :: union { KnobArc, Filmstrip, NineSlice, CustomParams }
+
+painter_custom :: proc(data: ^$T) -> CustomParams {
+	return {ptr = data, type = typeid_of(T)}
+}
+
+painter_params :: proc(p: ^Painter, $T: typeid) -> ^T {
+	if p == nil do return nil
+	when T == KnobArc || T == Filmstrip || T == NineSlice {
+		if v, ok := &p.params.(T); ok do return v
+		return nil
+	} else {
+		cp, ok := p.params.(CustomParams)
+		if ok && cp.type == typeid_of(T) do return (^T)(cp.ptr)
+		return nil
+	}
+}
 
 AlignX :: enum { Left, Center, Right, }
 AlignY :: enum { Top, Center, Bottom, }
@@ -272,6 +294,8 @@ Retained :: struct #align(16) {
 	blocks: bool,
 	interactive: bool,
 	disabled: bool,
+	has_rect: bool,
+	circle: bool,
 	scroll: bit_set[Axis],
 }
 
@@ -279,21 +303,33 @@ Signal :: struct {
 	key: Id,
 	hovered, pressed, released, clicked, double_clicked, right_clicked: bool,
 	dragging: bool,
+	changed: bool,
 	drag_delta: Vec2f, // since press
 	local: Vec2f, // mouse relative to last frame's top left
 	size: Vec2f, // last frame
 	mods: b.KeyModifierSet,
 }
 
+PointConstraint :: struct {
+	axis: enum { Both, X, Y },
+	bounds: Maybe(RectF32), // 0..1 space, nil = {0, 0, 1, 1}
+}
+
 PointSignal :: struct {
 	using signal: Signal,
-	changed: bool,
 }
 
 HitRegion :: struct {
 	next: ^HitRegion,
 	key: Id,
 	rect: RectF32, // parent local
+	norm_pos: Vec2f,
+	radius: f32,
+	index: int,
+	circle: bool,
+	normalized: bool,
+	paint: PaintProc,
+	retained: ^Retained,
 }
 
 Component :: struct {
@@ -588,22 +624,41 @@ ui_hit_region :: proc(ctx: ^UIContext, key: Id, rect: RectF32) -> Signal {
 	return _ui_signal_rect(ctx, k, _ui_retained_get(ctx, k).rect, _comp_theme(ctx, c).disabled)
 }
 
+ui_dt :: proc(ctx: ^UIContext) -> f32 {
+	return ctx.plugin.frame_dt if ctx.plugin != nil else 0
+}
+
+ui_fmt :: proc(ctx: ^UIContext, format: string, args: ..any) -> string {
+	return fmt.aprintf(format, ..args, allocator = _ui_frame_alloc(ctx))
+}
+
 // pos is 0..1 across the ui_last component and stays inside it
-ui_drag_point :: proc(ctx: ^UIContext, pos: ^Vec2f, index: int, radius: f32 = 8) -> PointSignal {
-	c := ctx.last_comp
-	assert(c != nil, "drag point needs a widget or ui_signal before it")
-	size := Vec2f{c.retained.rect.w, c.retained.rect.h}
-	center := pos^ * size
+ui_drag_point :: proc(ctx: ^UIContext, pos: ^Vec2f, index: int, radius: f32 = 8, c := PointConstraint{}, paint: PaintProc = nil) -> PointSignal {
+	comp := ctx.last_comp
+	assert(comp != nil, "drag point needs a widget or ui_signal before it")
+	size := Vec2f{comp.retained.rect.w, comp.retained.rect.h}
 	// salted so it can't share a key with ui_hit_region
-	ps := PointSignal{signal = ui_hit_region(ctx, _key_mix(0x9e3779b97f4a7c15, u64(index)), {center.x - radius, center.y - radius, radius * 2, radius * 2})}
+	ps := PointSignal{signal = ui_hit_region(ctx, _key_mix(0x9e3779b97f4a7c15, u64(index)), {})}
+	h := comp.regions_tail
+	h.circle = true
+	h.normalized = true
+	h.norm_pos = pos^
+	h.radius = radius
+	h.index = index
+	h.paint = paint
 	if ps.pressed do ctx.drag_anchor_pos = pos^
 	if ps.dragging && size.x > 0 && size.y > 0 {
 		p := ctx.drag_anchor_pos + ps.drag_delta / size
-		p = {clamp(p.x, 0, 1), clamp(p.y, 0, 1)}
+		switch c.axis {
+		case .Both:
+		case .X: p.y = ctx.drag_anchor_pos.y
+		case .Y: p.x = ctx.drag_anchor_pos.x
+		}
+		bounds := c.bounds.? or_else RectF32{0, 0, 1, 1}
+		p = {clamp(p.x, bounds.x, bounds.x + bounds.w), clamp(p.y, bounds.y, bounds.y + bounds.h)}
 		ps.changed = p != pos^
 		pos^ = p
-		c.regions_tail.rect.x = p.x * size.x - radius
-		c.regions_tail.rect.y = p.y * size.y - radius
+		h.norm_pos = p
 	}
 	return ps
 }
@@ -774,6 +829,13 @@ ui_open_component :: proc(ctx: ^UIContext, loc := #caller_location) -> ^Componen
 	return comp
 }
 
+_ui_set_paint_user :: proc(c: ^Component, user: rawptr) {
+	if c.paint_args.user == nil do c.paint_args.user = user
+	for child := c.first_child; child != nil; child = child.next_sibling {
+		_ui_set_paint_user(child, user)
+	}
+}
+
 ui_close_component :: proc(ctx: ^UIContext) {
 	assert(ctx.override_count > 0)
 	comp := ctx.current_component
@@ -787,6 +849,7 @@ ui_close_component :: proc(ctx: ^UIContext) {
 		comp.floating = true
 		comp.float = f
 	}
+	if over.paint_user != nil do _ui_set_paint_user(comp, over.paint_user)
 	if over.theme != nil do ui_pop_theme(ctx)
 	ctx.current_component = comp.parent
 }
@@ -925,6 +988,11 @@ _ui_hit_test :: proc(ctx: ^UIContext) {
 	for ch := ctx.retained_chunks; ch != nil; ch = ch.next do for &r in ch.pool[:ch.count] {
 		if r.z == 0 || r.clip.w <= 0 || r.clip.h <= 0 do continue
 		if !collide_vec2_rect(ctx.mouse.pos, r.rect) || !collide_vec2_rect(ctx.mouse.pos, r.clip) do continue
+		if r.circle {
+			rad := r.rect.w * 0.5
+			d := ctx.mouse.pos - Vec2f{r.rect.x + rad, r.rect.y + rad}
+			if d.x * d.x + d.y * d.y > rad * rad do continue
+		}
 		if !r.disabled do for a in r.scroll {
 			if r.z > scroll_z[a] {
 				scroll_z[a] = r.z
@@ -958,7 +1026,11 @@ _ui_update_retained :: proc(ctx: ^UIContext) {
 	it := _ui_iterate_draw_order(ctx)
 	for c in _ui_next_draw_order(&it) {
 		if !c.interactive && !c.blocks_input && c.layout.scroll == {} {
-			if c.measured do _ui_retained_get(ctx, c.id).rect = c.calc_bounds
+			if c.measured {
+				r := _ui_retained_get(ctx, c.id)
+				r.rect = c.calc_bounds
+				r.has_rect = true
+			}
 			continue
 		}
 		r := _ui_retained_get(ctx, c.id)
@@ -968,6 +1040,8 @@ _ui_update_retained :: proc(ctx: ^UIContext) {
 		r.blocks = c.blocks_input
 		r.interactive = c.interactive
 		r.disabled = disabled
+		r.has_rect = true
+		r.circle = false
 		r.scroll = c.layout.scroll
 		p := c.parent
 		for p != nil && p.retained == nil do p = p.parent
@@ -979,16 +1053,27 @@ _ui_update_retained :: proc(ctx: ^UIContext) {
 		c.retained = r
 		if c.id == ctx.active_id do active_seen = true
 		// the parent's clip, so points on the edge stay grabbable
-		region_clip := ctx.root.calc_bounds if c.floating else c.parent.clip_rect
+		region_clip := ctx.root.calc_bounds if c.floating || c.parent == nil else c.parent.clip_rect
 		for h := c.regions; h != nil; h = h.next {
 			hr := _ui_retained_get(ctx, h.key)
 			z += 1
 			hr.z = z
 			hr.interactive = true
 			hr.disabled = disabled
+			hr.has_rect = true
+			hr.circle = h.circle
 			hr.parent = c.id
-			hr.rect = {c.calc_bounds.x + h.rect.x, c.calc_bounds.y + h.rect.y, h.rect.w, h.rect.h}
+			if h.normalized {
+				cx := c.calc_bounds.x + h.norm_pos.x * c.calc_bounds.w
+				cy := c.calc_bounds.y + h.norm_pos.y * c.calc_bounds.h
+				hr.rect = {cx - h.radius, cy - h.radius, h.radius * 2, h.radius * 2}
+			} else {
+				hr.rect = {c.calc_bounds.x + h.rect.x, c.calc_bounds.y + h.rect.y, h.rect.w, h.rect.h}
+			}
 			hr.clip = region_clip
+			_approach(&hr.hover_t, f32(1) if h.key == ctx.hovered_id && !disabled else 0, 14, ctx.plugin.frame_dt)
+			_approach(&hr.active_t, f32(1) if h.key == ctx.active_id else 0, 14, ctx.plugin.frame_dt)
+			h.retained = hr
 			if h.key == ctx.active_id do active_seen = true
 		}
 	}
@@ -1004,33 +1089,67 @@ _ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 	draw_push_scissor(d, clip)
 	it := _ui_iterate_draw_order(ctx)
 	for c in _ui_next_draw_order(&it) {
-		// an empty scissor means none to the renderers
-		if c.paint == nil || c.clip_rect.w <= 0 || c.clip_rect.h <= 0 do continue
-		if c.clip_rect != clip {
-			clip = c.clip_rect
-			draw_pop_scissor(d)
-			draw_push_scissor(d, clip)
+		if c.paint != nil && c.clip_rect.w > 0 && c.clip_rect.h > 0 {
+			if c.clip_rect != clip {
+				clip = c.clip_rect
+				draw_pop_scissor(d)
+				draw_push_scissor(d, clip)
+			}
+			bounds := c.calc_bounds
+			a := &c.paint_args
+			a.size = {bounds.w, bounds.h}
+			a.mouse = ctx.mouse.pos - {bounds.x, bounds.y}
+			a.theme = _comp_theme(ctx, c)
+			if r := c.retained; r != nil {
+				a.hover_t = r.hover_t
+				a.active_t = r.active_t
+			}
+			if a.theme.disabled {
+				a.state += {.Disabled}
+			} else {
+				if c.interactive && c.id == ctx.hovered_id do a.state += {.Hover}
+				if c.interactive && c.id == ctx.active_id do a.state += {.Active}
+			}
+			draw_push_offset(d, {bounds.x, bounds.y})
+			if a.theme.disabled do draw_push_alpha(d, a.theme.disabled_alpha)
+			c.paint(d, a)
+			if a.theme.disabled do draw_pop_transform(d)
+			draw_pop_transform(d)
 		}
-		bounds := c.calc_bounds
-		a := &c.paint_args
-		a.size = {bounds.w, bounds.h}
-		a.mouse = ctx.mouse.pos - {bounds.x, bounds.y}
-		a.theme = _comp_theme(ctx, c)
-		if r := c.retained; r != nil {
-			a.hover_t = r.hover_t
-			a.active_t = r.active_t
+		if c.regions != nil {
+			region_clip := ctx.root.calc_bounds if c.floating || c.parent == nil else c.parent.clip_rect
+			if region_clip.w <= 0 || region_clip.h <= 0 do continue
+			t := _comp_theme(ctx, c)
+			for h := c.regions; h != nil; h = h.next {
+				if h.paint == nil || h.retained == nil do continue
+				if region_clip != clip {
+					clip = region_clip
+					draw_pop_scissor(d)
+					draw_push_scissor(d, clip)
+				}
+				hr := h.retained
+				pa := PaintArgs{
+					size = {hr.rect.w, hr.rect.h},
+					mouse = ctx.mouse.pos - {hr.rect.x, hr.rect.y},
+					index = h.index,
+					hover_t = hr.hover_t,
+					active_t = hr.active_t,
+					theme = t,
+					user = c.paint_args.user,
+				}
+				if t.disabled {
+					pa.state += {.Disabled}
+				} else {
+					if h.key == ctx.hovered_id do pa.state += {.Hover}
+					if h.key == ctx.active_id do pa.state += {.Active}
+				}
+				draw_push_offset(d, {hr.rect.x, hr.rect.y})
+				if t.disabled do draw_push_alpha(d, t.disabled_alpha)
+				h.paint(d, &pa)
+				if t.disabled do draw_pop_transform(d)
+				draw_pop_transform(d)
+			}
 		}
-		if a.theme.disabled {
-			a.state += {.Disabled}
-		} else {
-			if c.interactive && c.id == ctx.hovered_id do a.state += {.Hover}
-			if c.interactive && c.id == ctx.active_id do a.state += {.Active}
-		}
-		draw_push_offset(d, {bounds.x, bounds.y})
-		if a.theme.disabled do draw_push_alpha(d, a.theme.disabled_alpha)
-		c.paint(d, a)
-		if a.theme.disabled do draw_pop_transform(d)
-		draw_pop_transform(d)
 	}
 	draw_pop_scissor(d)
 }
@@ -1377,14 +1496,14 @@ test_hit_test_scroll_hover_and_drag_owner :: proc(t: ^testing.T) {
 	testing.expect_value(t, ctx.hovered_id, 2)
 }
 
-_test_region_frame :: proc(ctx: ^UIContext, mouse: MouseState, pos: ^Vec2f) -> (canvas: Signal, point: PointSignal) {
+_test_region_frame :: proc(ctx: ^UIContext, mouse: MouseState, pos: ^Vec2f, constraint := PointConstraint{}, paint: PaintProc = nil) -> (canvas: Signal, point: PointSignal) {
 	ctx.mouse = mouse
 	_ui_hit_test(ctx)
 	_test_init_ctx(ctx)
 	c := _test_open_comp(ctx, ui_fixed(100), ui_fixed(100))
 	canvas = ui_signal(ctx, c)
 	_test_close_comp(ctx)
-	point = ui_drag_point(ctx, pos, 0, 10)
+	point = ui_drag_point(ctx, pos, 0, 10, constraint, paint)
 	_ui_layout_components(ctx)
 	_ui_resolve_clips(ctx)
 	_ui_update_retained(ctx)
@@ -1395,18 +1514,22 @@ _test_region_frame :: proc(ctx: ^UIContext, mouse: MouseState, pos: ^Vec2f) -> (
 test_drag_point_sits_above_its_canvas :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	plug: PluginController
+	plug.frame_dt = 0.05
 	ctx := UIContext{plugin = &plug}
 	pos := Vec2f{0.5, 0.5}
 	_test_region_frame(&ctx, {}, &pos)
-	_test_region_frame(&ctx, {}, &pos) // the point needs the canvas size from a frame before
 	c, p := _test_region_frame(&ctx, {pos = {50, 50}}, &pos)
-	testing.expect(t, p.hovered && !c.hovered, "point takes the hover")
+	testing.expect(t, p.hovered && !c.hovered, "point takes hover after one frame")
+	testing.expect(t, ctx.retained_map[p.key].hover_t > 0, "point hover animates")
+	c, p = _test_region_frame(&ctx, {pos = {58, 58}}, &pos)
+	testing.expect(t, !p.hovered && c.hovered, "circular hit test excludes bounding box corner")
 	c, p = _test_region_frame(&ctx, {pos = {10, 10}}, &pos)
 	testing.expect(t, !p.hovered && c.hovered, "canvas elsewhere")
 
 	_test_region_frame(&ctx, {pos = {52, 50}}, &pos)
 	_, p = _test_region_frame(&ctx, {pos = {52, 50}, down = {.Left}, pressed = {.Left}}, &pos)
 	testing.expect(t, p.pressed && p.dragging && !p.changed, "press grabs without a jump")
+	testing.expect(t, ctx.retained_map[p.key].active_t > 0, "point active animates")
 	_, p = _test_region_frame(&ctx, {pos = {72, 30}, down = {.Left}}, &pos)
 	testing.expect(t, p.changed && _approx(pos.x, 0.7) && _approx(pos.y, 0.3), "moves by the delta")
 	_test_region_frame(&ctx, {pos = {300, -100}, down = {.Left}}, &pos)
@@ -1415,6 +1538,70 @@ test_drag_point_sits_above_its_canvas :: proc(t: ^testing.T) {
 	testing.expect(t, p.released && !p.dragging && ctx.active_id == 0, "release")
 	_, p = _test_region_frame(&ctx, {pos = {98, 2}}, &pos)
 	testing.expect(t, p.hovered, "hit box follows the point, past the canvas edge")
+}
+
+@(test)
+test_drag_point_constraints_and_paint :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	platform := b.PlatformApi{get_size = proc(r: b.Renderer) -> b.RendererSize { return {logical_width = 400, logical_height = 300, scale_factor = 1} }}
+	host := b.HostContext{session_allocator = context.temp_allocator, frame_allocator = context.temp_allocator, platform = &platform}
+	plug := PluginController{host = &host, frame_dt = 0.05}
+	draw := DrawContext{plugin = &plug, transform = {scale = 1, alpha = 1}}
+	plug.draw = &draw
+	ctx := UIContext{plugin = &plug}
+	pos := Vec2f{0.5, 0.5}
+	constraint := PointConstraint{axis = .X, bounds = RectF32{0.2, 0.2, 0.6, 0.6}}
+	_test_region_frame(&ctx, {}, &pos, constraint)
+	_test_region_frame(&ctx, {pos = {50, 50}}, &pos, constraint)
+	_test_region_frame(&ctx, {pos = {50, 50}, down = {.Left}, pressed = {.Left}}, &pos, constraint)
+	_, p := _test_region_frame(&ctx, {pos = {95, 10}, down = {.Left}}, &pos, constraint)
+	testing.expect(t, p.changed && _approx(pos.x, 0.8) && _approx(pos.y, 0.5), "axis X locks y and clamps x to bounds")
+
+	Painted :: struct {
+		called: bool,
+		size: Vec2f,
+		state: bit_set[WidgetState],
+		hover_t, active_t: f32,
+	}
+	info: Painted
+	paint_pt :: proc(d: ^DrawContext, p: ^PaintArgs) {
+		out := (^Painted)(p.user)
+		out^ = {called = true, size = p.size, state = p.state, hover_t = p.hover_t, active_t = p.active_t}
+	}
+	_test_region_frame(&ctx, {pos = {80, 50}, down = {.Left}}, &pos, constraint, paint_pt)
+	ctx.root.first_child.paint_args.user = &info
+	_ui_generate_draw_calls(&ctx)
+	testing.expect(t, info.called && info.size == {20, 20} && .Active in info.state && info.active_t > 0, "drag point painter runs with size and state")
+}
+
+@(test)
+test_painter_params_and_next_paint_user :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	StyleA :: struct { glow: f32 }
+	StyleB :: struct { glow: f32 }
+	a := StyleA{glow = 0.75}
+	p := Painter{params = painter_custom(&a)}
+	testing.expect(t, painter_params(&p, StyleA) == &a, "matching custom params")
+	testing.expect(t, painter_params(&p, StyleB) == nil, "mismatched custom params return nil")
+	testing.expect(t, painter_params(nil, StyleA) == nil, "nil painter returns nil")
+
+	plug := PluginController{frame_dt = 0.016}
+	ctx := UIContext{plugin = &plug}
+	testing.expect_value(t, ui_dt(&ctx), f32(0.016))
+	testing.expect_value(t, ui_fmt(&ctx, "v=%d", 42), "v=42")
+
+	outer_val, inner_val := 1, 2
+	_test_init_ctx(&ctx)
+	ui_next_paint_user(&ctx, &outer_val)
+	parent := ui_open_component(&ctx)
+	c1 := ui_open_component(&ctx)
+	ui_close_component(&ctx)
+	ui_next_paint_user(&ctx, &inner_val)
+	c2 := ui_open_component(&ctx)
+	ui_close_component(&ctx)
+	ui_close_component(&ctx)
+	testing.expect(t, parent.paint_args.user == &outer_val && c1.paint_args.user == &outer_val, "ui_next_paint_user propagates to children")
+	testing.expect(t, c2.paint_args.user == &inner_val, "child override is preserved")
 }
 
 @(test)

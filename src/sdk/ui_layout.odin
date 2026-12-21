@@ -65,6 +65,7 @@ ComponentOverrides :: struct {
 	align_y: Maybe(AlignY),
 	float: Maybe(FloatPlacement),
 	theme: ^Theme,
+	paint_user: rawptr,
 }
 
 ui_fixed :: proc(pixels: f32) -> AxisSizing {
