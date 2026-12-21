@@ -390,6 +390,7 @@ Component :: struct {
 	floating: bool,
 	float_depth: u8, // floating roots are one above their parent
 	float: FloatPlacement,
+	float_anchor: ^Component, // nil = parent
 	blocks_input: bool, // swallows hover for anything underneath
 
 	// sized at frame end, widths before heights
@@ -514,6 +515,8 @@ _SALT_SCROLLBAR :: 0x7f4a7c159e3779b9
 _SALT_VALUE_ANIM :: 0x39c5df57e16e8b05
 _SALT_METER :: 0xe4b2f5a294e58a4f
 _SALT_LED :: 0xa6f1e3ed1e7c7e09
+_SALT_POPOVER :: 0x517cc1b727220a95
+_SALT_CONTEXT_MENU :: 0x94d049bb133111eb
 
 _ui_push_key_raw :: proc(ctx: ^UIContext, value: u64) {
 	assert(ctx.key_depth < UI_MAX_DEPTH)
@@ -802,6 +805,19 @@ _ui_popup_close :: proc(ctx: ^UIContext, anchor_id: Id) {
 
 _ui_popup_keep :: proc(ctx: ^UIContext, anchor_id: Id) {
 	if i := _ui_popup_index(ctx, anchor_id); i >= 0 do ctx.open_popups[i].seen = true
+}
+
+_ui_close_enclosing_popup :: proc(ctx: ^UIContext, c: ^Component) {
+	for p := c; p != nil; p = p.parent {
+		if _ui_popup_is_open(ctx, p.id) {
+			_ui_popup_close(ctx, p.id)
+			return
+		}
+		if p.float_anchor != nil && _ui_popup_is_open(ctx, p.float_anchor.id) {
+			_ui_popup_close(ctx, p.float_anchor.id)
+			return
+		}
+	}
 }
 
 _ui_update_popups :: proc(ctx: ^UIContext) {
@@ -1100,9 +1116,13 @@ _ui_update_retained :: proc(ctx: ^UIContext) {
 		r.has_rect = true
 		r.circle = false
 		r.scroll = c.layout.scroll
-		p := c.parent
-		for p != nil && p.retained == nil do p = p.parent
-		r.parent = p.id if p != nil else 0
+		if c.float_anchor != nil && c.float_anchor.retained != nil {
+			r.parent = c.float_anchor.id
+		} else {
+			p := c.parent
+			for p != nil && p.retained == nil do p = p.parent
+			r.parent = p.id if p != nil else 0
+		}
 		r.rect = c.calc_bounds
 		r.clip = c.clip_rect
 		_approach(&r.hover_t, f32(1) if c.id == ctx.hovered_id && !disabled else 0, 14, ctx.plugin.frame_dt)

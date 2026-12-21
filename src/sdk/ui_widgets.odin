@@ -445,6 +445,113 @@ ui_slider_h_param_labeled :: proc(ctx: ^UIContext, param: $P, loc := #caller_loc
 	ui_close_component(ctx)
 }
 
+PopoverState :: struct {
+	was_open: bool,
+}
+
+ContextMenuState :: struct {
+	pos: Vec2f,
+}
+
+// Floating panel anchored to the last widget, closes on outside click or Escape
+@(deferred_in_out = _ui_popover_close)
+ui_popover :: proc(ctx: ^UIContext, open: ^bool, placement := FloatPlacement{anchor = .OutsideBottom, flip = true}, layout := Layout{dir = .Vertical}, loc := #caller_location) -> bool {
+	anchor := ctx.last_comp
+	anchor_id := anchor.id if anchor != nil else _ui_make_key(ctx, ctx.current_component.id, loc)
+	st, _ := ui_retained(ctx, ui_salt_key(anchor_id, _SALT_POPOVER), PopoverState)
+	if !open^ || (anchor != nil && anchor.disabled) {
+		_ui_popup_close(ctx, anchor_id)
+		open^ = false
+		st.was_open = false
+		return false
+	}
+	if !st.was_open {
+		_ui_popup_open(ctx, anchor_id)
+		st.was_open = true
+	} else if !_ui_popup_is_open(ctx, anchor_id) {
+		open^ = false
+		st.was_open = false
+		return false
+	} else {
+		_ui_popup_keep(ctx, anchor_id)
+	}
+	popup := ui_open_component(ctx, loc)
+	if anchor == nil do popup.id = anchor_id
+	t := ui_theme(ctx)
+	ui_set_painter(popup, &t.popup, paint_popup)
+	l := layout
+	if l.padding == {} do l.padding = ui_pad(t.gap)
+	if l.gap == 0 do l.gap = t.gap
+	_ui_set_layout(ctx, popup, l)
+	popup.floating = true
+	popup.float = placement
+	popup.float_anchor = anchor
+	popup.blocks_input = true
+	return true
+}
+_ui_popover_close :: proc(ctx: ^UIContext, open: ^bool, placement: FloatPlacement, layout: Layout, loc: runtime.Source_Code_Location, opened: bool) {
+	if opened do ui_close_component(ctx)
+}
+
+// Right-click menu for the last widget, positioned at the mouse
+@(deferred_in_out = _ui_context_menu_close)
+ui_context_menu :: proc(ctx: ^UIContext, loc := #caller_location) -> bool {
+	anchor := ctx.last_comp
+	if anchor == nil do return false
+	menu_id := ui_salt_key(anchor.id, _SALT_CONTEXT_MENU)
+	st, _ := ui_retained(ctx, menu_id, ContextMenuState)
+	if anchor.disabled {
+		_ui_popup_close(ctx, menu_id)
+		return false
+	}
+	if ctx.last_signal.right_clicked {
+		st.pos = ctx.mouse.pos
+		_ui_popup_open(ctx, menu_id)
+	}
+	if !_ui_popup_is_open(ctx, menu_id) do return false
+	_ui_popup_keep(ctx, menu_id)
+	popup := ui_open_component(ctx, loc)
+	popup.id = menu_id
+	t := ui_theme(ctx)
+	ui_set_painter(popup, &t.popup, paint_popup)
+	popup.layout = {dir = .Vertical, padding = ui_pad(t.gap), gap = 2}
+	popup.floating = true
+	popup.float = {anchor = .Inside, offset = st.pos}
+	popup.float_anchor = ctx.root
+	popup.blocks_input = true
+	return true
+}
+_ui_context_menu_close :: proc(ctx: ^UIContext, loc: runtime.Source_Code_Location, opened: bool) {
+	if opened do ui_close_component(ctx)
+}
+
+ui_menu_item :: proc(ctx: ^UIContext, label: string, icon := Icon{}, loc := #caller_location) -> (clicked: bool) {
+	item := ui_open_component(ctx, loc)
+	sig := ui_signal(ctx, item)
+	t := ui_theme(ctx)
+	size := _text_size(t, t.text_role)
+	text_w := draw_measure_text(ctx.plugin.draw, label, size).x
+	icon_w := (icon_size(ctx.plugin, icon).x + t.gap) if icon.image != 0 else 0
+	item.layout.w = ui_grow(min = text_w + icon_w + t.pad * 3)
+	item.layout.h = ui_fixed(t.control_h)
+	item.paint_args = {text = label, text_size = size, icon = icon}
+	ui_set_painter(item, &t.item, paint_menu_item)
+	if sig.clicked {
+		_ui_close_enclosing_popup(ctx, item.parent)
+		clicked = true
+	}
+	ui_close_component(ctx)
+	return
+}
+
+ui_menu_separator :: proc(ctx: ^UIContext, loc := #caller_location) {
+	t := ui_theme(ctx)
+	comp := ui_open_component(ctx, loc)
+	comp.layout = {w = ui_grow(), h = ui_fixed(math.max(t.stroke, 1) + t.gap * 2), padding = {0, t.gap, 0, t.gap}}
+	ui_separator(ctx)
+	ui_close_component(ctx)
+}
+
 ui_drop_down :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, loc := #caller_location) {
 	box := ui_open_component(ctx, loc)
 	sig := ui_signal(ctx, box)
@@ -1227,8 +1334,15 @@ paint_menu_item :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	}
 	text_color := paint_color(t, pt, .Text, t.overlay)
 	text_h := draw_measure_text(d, p.text, p.text_size).y
-	draw_text(d, p.text, {t.pad * 1.5, (p.size.y - text_h) * 0.5}, text_color, p.text_size)
-	if .Selected in p.state do draw_circle(d, {t.pad * 0.75, p.size.y * 0.5}, p.text_size * 0.15, {fill = text_color})
+	x := t.pad * 1.5
+	if p.icon.image != 0 {
+		isz := icon_size(d.plugin, p.icon)
+		draw_icon(d, p.icon, {t.pad * 0.75, (p.size.y - isz.y) * 0.5, isz.x, isz.y}, text_color)
+		x = t.pad * 0.75 + isz.x + t.gap
+	} else if .Selected in p.state {
+		draw_circle(d, {t.pad * 0.75, p.size.y * 0.5}, p.text_size * 0.15, {fill = text_color})
+	}
+	draw_text(d, p.text, {x, (p.size.y - text_h) * 0.5}, text_color, p.text_size)
 }
 
 paint_segmented :: proc(d: ^DrawContext, p: ^PaintArgs) {
@@ -1433,4 +1547,102 @@ test_ui_size_reads_last_frame :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, !oks[0] && sizes[0] == {}, "first frame size is unknown")
 	testing.expect(t, oks[1] && sizes[1] == {120, 40}, "second frame reports last frame size")
+}
+
+@(test)
+test_popover_anchors_nests_and_dismisses :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	plug: PluginController
+	ctx := UIContext{plugin = &plug}
+	outer_open, inner_open: bool
+	outer_pop, inner_pop: ^Component
+	frame :: proc(ctx: ^UIContext, mouse: MouseState, keys: KeyState, outer_open, inner_open: ^bool) -> (btn, outer_pop, inner_pop: ^Component) {
+		ctx.mouse = mouse
+		ctx.keys = keys
+		_ui_hit_test(ctx)
+		_ui_update_popups(ctx)
+		_test_init_ctx(ctx)
+		btn = _test_open_comp(ctx, ui_fixed(60), ui_fixed(20))
+		ui_signal(ctx, btn)
+		_test_close_comp(ctx)
+		if ui_popover(ctx, outer_open, {anchor = .OutsideBottom, flip = true}, {dir = .Vertical, w = ui_fixed(100), h = ui_fixed(80)}) {
+			outer_pop = ctx.current_component
+			inner_btn := _test_open_comp(ctx, ui_fixed(50), ui_fixed(20))
+			ui_signal(ctx, inner_btn)
+			_test_close_comp(ctx)
+			if ui_popover(ctx, inner_open, {anchor = .OutsideRight, flip = true}, {dir = .Vertical, w = ui_fixed(60), h = ui_fixed(40)}) {
+				inner_pop = ctx.current_component
+			}
+		}
+		_ui_layout_components(ctx)
+		_ui_resolve_clips(ctx)
+		_ui_update_retained(ctx)
+		return
+	}
+
+	// Open outer popover and verify it anchors below the sibling button
+	outer_open = true
+	btn: ^Component
+	btn, outer_pop, _ = frame(&ctx, {}, {}, &outer_open, &inner_open)
+	testing.expect(t, outer_open && outer_pop != nil, "outer popover opens")
+	testing.expect(t, _approx(outer_pop.calc_bounds.x, btn.calc_bounds.x) && _approx(outer_pop.calc_bounds.y, btn.calc_bounds.y + btn.calc_bounds.h), "anchored below button")
+
+	// Clicking inside outer popover keeps it open
+	_, outer_pop, _ = frame(&ctx, {pos = {20, 40}, pressed = {.Left}}, {}, &outer_open, &inner_open)
+	testing.expect(t, outer_open && outer_pop != nil, "click inside keeps popover open")
+
+	// Open nested popover; clicking inside outer (outside inner) closes only inner
+	inner_open = true
+	_, outer_pop, inner_pop = frame(&ctx, {}, {}, &outer_open, &inner_open)
+	testing.expect(t, outer_open && inner_open && inner_pop != nil && inner_pop.float_depth == 2, "nested popover opens one depth higher")
+	_, outer_pop, inner_pop = frame(&ctx, {pos = {20, 80}, pressed = {.Left}}, {}, &outer_open, &inner_open)
+	testing.expect(t, outer_open && !inner_open && inner_pop == nil, "clicking outer closes inner only")
+
+	// Escape closes the remaining popover
+	_, outer_pop, _ = frame(&ctx, {}, {pressed = {.Escape}}, &outer_open, &inner_open)
+	testing.expect(t, !outer_open && outer_pop == nil, "escape closes popover")
+}
+
+@(test)
+test_context_menu_opens_on_right_click_and_closes_on_item_click :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	plug: PluginController
+	ctx := UIContext{plugin = &plug}
+	frame :: proc(ctx: ^UIContext, mouse: MouseState) -> (menu: ^Component, item: ^Component, item_clicked: bool) {
+		ctx.mouse = mouse
+		_ui_hit_test(ctx)
+		_ui_update_popups(ctx)
+		_test_init_ctx(ctx)
+		target := _test_open_comp(ctx, ui_fixed(100), ui_fixed(100))
+		ui_signal(ctx, target)
+		_test_close_comp(ctx)
+		if ui_context_menu(ctx) {
+			menu = ctx.current_component
+			item = _test_open_comp(ctx, ui_fixed(80), ui_fixed(24))
+			if ui_signal(ctx, item).clicked {
+				_ui_close_enclosing_popup(ctx, item.parent)
+				item_clicked = true
+			}
+			_test_close_comp(ctx)
+		}
+		_ui_layout_components(ctx)
+		_ui_resolve_clips(ctx)
+		_ui_update_retained(ctx)
+		return
+	}
+
+	// Warm up target hitbox, then right-click at (40, 50)
+	frame(&ctx, {})
+	menu, item, _ := frame(&ctx, {pos = {40, 50}, pressed = {.Right}})
+	testing.expect(t, menu != nil && _approx(menu.calc_bounds.x, 40) && _approx(menu.calc_bounds.y, 50), "context menu opens at mouse pos")
+
+	// Press and release on item inside the menu
+	ix := item.calc_bounds.x + 10
+	iy := item.calc_bounds.y + 10
+	menu, _, _ = frame(&ctx, {pos = {ix, iy}, down = {.Left}, pressed = {.Left}})
+	testing.expect(t, menu != nil, "press on item keeps menu open")
+	_, _, clicked := frame(&ctx, {pos = {ix, iy}, released = {.Left}})
+	testing.expect(t, clicked, "release clicks item")
+	menu, _, _ = frame(&ctx, {pos = {ix, iy}})
+	testing.expect(t, menu == nil, "menu closed after item click")
 }

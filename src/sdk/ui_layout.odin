@@ -496,18 +496,23 @@ _ui_position_components :: proc(ctx: ^UIContext) {
 		content_h := pb.h - pad.top - pad.bottom
 
 		if c.floating {
+			anchor := c.float_anchor if c.float_anchor != nil else parent
+			ab := anchor.calc_bounds
+			apad := anchor.layout.padding
+			acontent_w := ab.w - apad.left - apad.right
+			acontent_h := ab.h - apad.top - apad.bottom
 			f := c.float
 			switch f.anchor {
 			case .Inside: {
-				c.calc_bounds.x = pb.x + pad.left + (content_w - c.calc_bounds.w) * _align_factor(int(f.align_x)) + f.offset.x
-				c.calc_bounds.y = pb.y + pad.top + (content_h - c.calc_bounds.h) * _align_factor(int(f.align_y)) + f.offset.y
+				c.calc_bounds.x = ab.x + apad.left + (acontent_w - c.calc_bounds.w) * _align_factor(int(f.align_x)) + f.offset.x
+				c.calc_bounds.y = ab.y + apad.top + (acontent_h - c.calc_bounds.h) * _align_factor(int(f.align_y)) + f.offset.y
 			}
 			case .OutsideBottom, .OutsideTop, .OutsideLeft, .OutsideRight: {
 				root := ctx.root.calc_bounds
 				vertical := f.anchor == .OutsideBottom || f.anchor == .OutsideTop
 
-				main_lo := pb.y if vertical else pb.x
-				main_size := pb.h if vertical else pb.w
+				main_lo := ab.y if vertical else ab.x
+				main_size := ab.h if vertical else ab.w
 				self_size := c.calc_bounds.h if vertical else c.calc_bounds.w
 				root_lo := root.y if vertical else root.x
 				root_size := root.h if vertical else root.w
@@ -525,8 +530,8 @@ _ui_position_components :: proc(ctx: ^UIContext) {
 					if !prefer_after && !fits_before && fits_after do pos = pos_after
 				}
 
-				cross_lo := pb.x if vertical else pb.y
-				cross_parent := pb.w if vertical else pb.h
+				cross_lo := ab.x if vertical else ab.y
+				cross_parent := ab.w if vertical else ab.h
 				cross_self := c.calc_bounds.w if vertical else c.calc_bounds.h
 				cross_align := int(f.align_x) if vertical else int(f.align_y)
 				cross := cross_lo + (cross_parent - cross_self) * _align_factor(cross_align)
