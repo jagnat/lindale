@@ -241,7 +241,7 @@ framework_view_removed :: proc(plug: ^PluginController) {
 		ui_edit_end(plug.ui)
 		_ui_end_drag_param(plug.ui)
 		plug.ui.active_id = 0
-		plug.ui.open_popup_id = 0
+		plug.ui.open_popup_count = 0
 	}
 	plug.mouse = {}
 	plug.keys = {}

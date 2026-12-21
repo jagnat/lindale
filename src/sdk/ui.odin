@@ -257,6 +257,7 @@ Retained :: struct #align(16) {
 	z: u32, // draw order, zero = not hit tested
 	blocks: bool,
 	interactive: bool,
+	disabled: bool,
 	scroll: bit_set[Axis],
 }
 
@@ -291,7 +292,7 @@ Component :: struct {
 
 	// out of flow, drawn on top, clamped to root
 	floating: bool,
-	in_floating: bool, // cached during layout for O(1) draw-order checks
+	float_depth: u8, // floating roots are one above their parent
 	float: FloatPlacement,
 	blocks_input: bool, // swallows hover for anything underneath
 
@@ -346,6 +347,8 @@ UIContext :: struct {
 
 	// Hit testing
 	hovered_id: Id,
+	hit_id: Id, // topmost under the mouse, even if disabled or not interactive
+	max_float_depth: u8,
 	active_id: Id,
 	drag_start: Vec2f,
 	drag_anchor_norm: f32,
@@ -360,9 +363,8 @@ UIContext :: struct {
 	theme_stack: [UI_MAX_DEPTH]^Theme,
 	theme_depth: int,
 
-	// One popup open at a time
-	open_popup_id: Id,
-	popup_blocks_mouse: bool,
+	open_popups: [_MAX_OPEN_POPUPS]_OpenPopup,
+	open_popup_count: int,
 
 	scroll_target: [Axis]Id, // innermost scroll component under the mouse
 
@@ -639,9 +641,73 @@ ui_text_input :: proc(ctx: ^UIContext) -> string {
 }
 
 _ui_update_edit :: proc(ctx: ^UIContext) {
-	clicked_away := .Left in ctx.mouse.pressed && ctx.hovered_id != ctx.edit_key
+	clicked_away := (.Left in ctx.mouse.pressed || .Right in ctx.mouse.pressed) && !_ui_is_descendant(ctx, ctx.hit_id, ctx.edit_key)
 	if ctx.edit_key != 0 && (clicked_away || ctx.keys.focus_lost || !ctx.edit_seen) do ui_edit_end(ctx)
 	ctx.edit_seen = false
+}
+
+_ui_is_descendant :: proc(ctx: ^UIContext, key, ancestor: Id) -> bool {
+	if ancestor == 0 do return false
+	k := key
+	for _ in 0 ..< UI_MAX_DEPTH {
+		if k == ancestor do return true
+		r, ok := ctx.retained_map[k]
+		if !ok || r.parent == 0 do return false
+		k = r.parent
+	}
+	return false
+}
+
+_MAX_OPEN_POPUPS :: 8
+
+_OpenPopup :: struct {
+	anchor_id: Id,
+	seen: bool,
+}
+
+_ui_popup_index :: proc(ctx: ^UIContext, anchor_id: Id) -> int {
+	for e, i in ctx.open_popups[:ctx.open_popup_count] {
+		if e.anchor_id == anchor_id do return i
+	}
+	return -1
+}
+
+_ui_popup_is_open :: proc(ctx: ^UIContext, anchor_id: Id) -> bool {
+	return _ui_popup_index(ctx, anchor_id) >= 0
+}
+
+_ui_popup_open :: proc(ctx: ^UIContext, anchor_id: Id) {
+	if _ui_popup_is_open(ctx, anchor_id) || ctx.open_popup_count == _MAX_OPEN_POPUPS do return
+	ctx.open_popups[ctx.open_popup_count] = {anchor_id = anchor_id, seen = true}
+	ctx.open_popup_count += 1
+}
+
+_ui_popup_close :: proc(ctx: ^UIContext, anchor_id: Id) {
+	if i := _ui_popup_index(ctx, anchor_id); i >= 0 do ctx.open_popup_count = i
+}
+
+_ui_popup_keep :: proc(ctx: ^UIContext, anchor_id: Id) {
+	if i := _ui_popup_index(ctx, anchor_id); i >= 0 do ctx.open_popups[i].seen = true
+}
+
+_ui_update_popups :: proc(ctx: ^UIContext) {
+	if ctx.keys.focus_lost {
+		ctx.open_popup_count = 0
+		return
+	}
+	for &e, i in ctx.open_popups[:ctx.open_popup_count] {
+		if !e.seen {
+			ctx.open_popup_count = i
+			break
+		}
+		e.seen = false
+	}
+	if .Left in ctx.mouse.pressed || .Right in ctx.mouse.pressed {
+		for ctx.open_popup_count > 0 && !_ui_is_descendant(ctx, ctx.hit_id, ctx.open_popups[ctx.open_popup_count - 1].anchor_id) {
+			ctx.open_popup_count -= 1
+		}
+	}
+	if .Escape in ctx.keys.pressed && ctx.edit_key == 0 && ctx.open_popup_count > 0 do ctx.open_popup_count -= 1
 }
 
 @(deferred_in = ui_frame_end)
@@ -800,10 +866,7 @@ ui_frame_begin :: proc(ctx: ^UIContext) {
 	ctx.keys = ctx.plugin.keys
 	_ui_hit_test(ctx)
 	_ui_update_edit(ctx)
-	if ctx.open_popup_id != 0 && .Left in ctx.mouse.pressed && !ctx.popup_blocks_mouse && ctx.hovered_id != ctx.open_popup_id {
-		ctx.open_popup_id = 0
-	}
-	if .Escape in ctx.keys.pressed && ctx.edit_key == 0 do ctx.open_popup_id = 0
+	_ui_update_popups(ctx)
 	ctx.first_chunk.count = 0
 	ctx.first_chunk.next = nil
 	ctx.current_chunk = &ctx.first_chunk
@@ -845,26 +908,24 @@ ui_frame_end :: proc(ctx: ^UIContext) {
 // Last frame's rects against this frame's mouse, topmost wins
 _ui_hit_test :: proc(ctx: ^UIContext) {
 	ctx.hovered_id = 0
+	ctx.hit_id = 0
 	ctx.scroll_target = {}
-	ctx.popup_blocks_mouse = false
 	top, block_z: u32
 	scroll_z: [Axis]u32
 	for ch := ctx.retained_chunks; ch != nil; ch = ch.next do for &r in ch.pool[:ch.count] {
 		if r.z == 0 || r.clip.w <= 0 || r.clip.h <= 0 do continue
 		if !collide_vec2_rect(ctx.mouse.pos, r.rect) || !collide_vec2_rect(ctx.mouse.pos, r.clip) do continue
-		for a in r.scroll {
+		if !r.disabled do for a in r.scroll {
 			if r.z > scroll_z[a] {
 				scroll_z[a] = r.z
 				ctx.scroll_target[a] = r.key
 			}
 		}
-		if r.blocks {
-			ctx.popup_blocks_mouse = true
-			block_z = max(block_z, r.z)
-		}
+		if r.blocks do block_z = max(block_z, r.z)
 		if (r.blocks || r.interactive) && r.z > top {
 			top = r.z
-			ctx.hovered_id = r.key if r.interactive else 0
+			ctx.hit_id = r.key
+			ctx.hovered_id = r.key if r.interactive && !r.disabled else 0
 		}
 	}
 	// only the dragged widget hovers mid drag
@@ -893,11 +954,14 @@ _ui_update_retained :: proc(ctx: ^UIContext) {
 		r := _ui_retained_get(ctx, c.id)
 		disabled := _comp_theme(ctx, c).disabled
 		z += 1
-		r.z = 0 if disabled else z
+		r.z = z
 		r.blocks = c.blocks_input
 		r.interactive = c.interactive
+		r.disabled = disabled
 		r.scroll = c.layout.scroll
-		r.parent = c.parent.id
+		p := c.parent
+		for p != nil && p.retained == nil do p = p.parent
+		r.parent = p.id if p != nil else 0
 		r.rect = c.calc_bounds
 		r.clip = c.clip_rect
 		_approach(&r.hover_t, f32(1) if c.id == ctx.hovered_id && !disabled else 0, 14, ctx.plugin.frame_dt)
@@ -909,8 +973,9 @@ _ui_update_retained :: proc(ctx: ^UIContext) {
 		for h := c.regions; h != nil; h = h.next {
 			hr := _ui_retained_get(ctx, h.key)
 			z += 1
-			hr.z = 0 if r.z == 0 else z
+			hr.z = z
 			hr.interactive = true
+			hr.disabled = disabled
 			hr.parent = c.id
 			hr.rect = {c.calc_bounds.x + h.rect.x, c.calc_bounds.y + h.rect.y, h.rect.w, h.rect.h}
 			hr.clip = region_clip
@@ -1026,28 +1091,28 @@ ui_in_floating_subtree :: proc(c: ^Component) -> bool {
 	return false
 }
 
-// yields in-flow components in pre-order, then floating, so floating
-// content draws and hit-tests on top of everything else
+// yields components in pre-order one float depth at a time, so nested
+// popups draw and hit-test above their parents
 DrawOrderIterator :: struct {
 	ctx: ^UIContext,
 	inner: ComponentIterator,
-	floating_pass: bool,
+	depth: u8,
 }
 
 ui_iterate_draw_order :: proc(ctx: ^UIContext) -> DrawOrderIterator {
-	return DrawOrderIterator{ctx, ui_iterate_pre_order(ctx), false}
+	return DrawOrderIterator{ctx, ui_iterate_pre_order(ctx), 0}
 }
 
 ui_next_draw_order :: proc(it: ^DrawOrderIterator) -> (next: ^Component, cont: bool) {
 	for {
 		c, ok := ui_next_pre_order(&it.inner)
 		if !ok {
-			if it.floating_pass do return nil, false
-			it.floating_pass = true
+			if it.depth >= it.ctx.max_float_depth do return nil, false
+			it.depth += 1
 			it.inner = ui_iterate_pre_order(it.ctx)
 			continue
 		}
-		if c.in_floating == it.floating_pass do return c, true
+		if c.float_depth == it.depth do return c, true
 	}
 }
 
@@ -1281,7 +1346,7 @@ test_signal_click_lands_on_its_frame :: proc(t: ^testing.T) {
 	blocker := _ui_retained_get(&ctx, 99)
 	blocker^ = {key = 99, rect = {0, 0, 50, 50}, clip = {0, 0, 50, 50}, z = 2, blocks = true}
 	s = _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}, pressed = {.Left}})
-	testing.expect(t, !s.hovered && ctx.popup_blocks_mouse, "a popup on top blocks it")
+	testing.expect(t, !s.hovered && ctx.hit_id == 99, "a popup on top blocks it")
 }
 
 @(test)
@@ -1353,11 +1418,16 @@ test_edit_reads_keys_until_it_ends :: proc(t: ^testing.T) {
 
 	_ui_update_edit(&ctx)
 	testing.expect(t, ui_editing(&ctx, 7) && !ui_editing(&ctx, 8), "kept while its widget asks")
-	ctx.hovered_id = 7
+	ctx.hit_id = 7
 	ctx.mouse.pressed = {.Left}
 	_ui_update_edit(&ctx)
 	testing.expect(t, ui_editing(&ctx, 7), "a click on it keeps it")
-	ctx.hovered_id = 0
+	_ui_retained_get(&ctx, 9).parent = 7
+	ctx.hit_id = 9
+	_ui_update_edit(&ctx)
+	testing.expect(t, ui_editing(&ctx, 7), "a click inside its subtree keeps it")
+	ctx.hit_id = 0
+	ctx.mouse.pressed = {.Right}
 	_ui_update_edit(&ctx)
 	testing.expect_value(t, ctx.edit_key, 0)
 
@@ -1388,6 +1458,97 @@ test_disabled_ignores_input_and_releases :: proc(t: ^testing.T) {
 	testing.expect_value(t, ctx.active_id, 0)
 	s = _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}, pressed = {.Left}})
 	testing.expect(t, !s.pressed && !s.dragging, "presses are ignored")
+}
+
+@(test)
+test_disabled_blocks_clicks_below :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	ctx: UIContext
+	_ui_retained_get(&ctx, 1)^ = {key = 1, rect = {0, 0, 100, 100}, clip = {0, 0, 100, 100}, z = 1, interactive = true}
+	_ui_retained_get(&ctx, 2)^ = {key = 2, rect = {0, 0, 50, 50}, clip = {0, 0, 100, 100}, z = 2, interactive = true, disabled = true}
+	ctx.mouse.pos = {20, 20}
+	_ui_hit_test(&ctx)
+	testing.expect(t, ctx.hovered_id == 0 && ctx.hit_id == 2, "a disabled widget hides what is under it")
+	ctx.mouse.pos = {70, 70}
+	_ui_hit_test(&ctx)
+	testing.expect_value(t, ctx.hovered_id, 1)
+}
+
+@(test)
+test_nested_popups_draw_above_later_ones :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	ctx: UIContext
+	_test_init_ctx(&ctx)
+	a := _test_open_comp(&ctx, ui_fixed(10), ui_fixed(10))
+	a.floating = true
+	nested := _test_leaf(&ctx, ui_fixed(10), ui_fixed(10))
+	nested.floating = true
+	_test_close_comp(&ctx)
+	later := _test_leaf(&ctx, ui_fixed(10), ui_fixed(10))
+	later.floating = true
+	ui_layout_components(&ctx)
+	order: [dynamic]^Component
+	order.allocator = context.temp_allocator
+	it := ui_iterate_draw_order(&ctx)
+	for c in ui_next_draw_order(&it) do append(&order, c)
+	testing.expect_value(t, len(order), 4)
+	testing.expect(t, order[1] == a && order[2] == later && order[3] == nested, "each float depth draws after the one below")
+}
+
+@(test)
+test_popup_stack_closes_from_the_top :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	ctx: UIContext
+	_ui_retained_get(&ctx, 2).parent = 1
+	_ui_retained_get(&ctx, 3).parent = 2
+	_ui_retained_get(&ctx, 4).parent = 1
+	_ui_retained_get(&ctx, 5)
+	reopen :: proc(ctx: ^UIContext) {
+		ctx.open_popup_count = 0
+		_ui_popup_open(ctx, 1)
+		_ui_popup_open(ctx, 2)
+	}
+	click :: proc(ctx: ^UIContext, hit: Id) -> int {
+		ctx.hit_id = hit
+		ctx.mouse.pressed = {.Left}
+		_ui_update_popups(ctx)
+		ctx.mouse.pressed = {}
+		return ctx.open_popup_count
+	}
+	reopen(&ctx)
+	testing.expect_value(t, click(&ctx, 3), 2)
+	reopen(&ctx)
+	testing.expect_value(t, click(&ctx, 2), 2)
+	reopen(&ctx)
+	testing.expect_value(t, click(&ctx, 4), 1)
+	reopen(&ctx)
+	testing.expect_value(t, click(&ctx, 5), 0)
+
+	reopen(&ctx)
+	ctx.hit_id = 5
+	ctx.mouse.pressed = {.Right}
+	_ui_update_popups(&ctx)
+	ctx.mouse.pressed = {}
+	testing.expect_value(t, ctx.open_popup_count, 0)
+
+	reopen(&ctx)
+	ctx.keys.focus_lost = true
+	_ui_update_popups(&ctx)
+	ctx.keys.focus_lost = false
+	testing.expect_value(t, ctx.open_popup_count, 0)
+
+	reopen(&ctx)
+	ctx.keys.pressed = {.Escape}
+	_ui_update_popups(&ctx)
+	ctx.keys.pressed = {}
+	testing.expect(t, ctx.open_popup_count == 1 && ctx.open_popups[0].anchor_id == 1, "escape closes the top one")
+
+	_ui_popup_open(&ctx, 2)
+	_ui_popup_keep(&ctx, 1)
+	_ui_update_popups(&ctx)
+	_ui_popup_keep(&ctx, 1)
+	_ui_update_popups(&ctx)
+	testing.expect(t, ctx.open_popup_count == 1 && ctx.open_popups[0].anchor_id == 1, "a popup not built for a frame closes")
 }
 
 @(test)

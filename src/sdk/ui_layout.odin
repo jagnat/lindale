@@ -491,12 +491,14 @@ ui_start_cursor :: proc(c: ^Component) {
 
 ui_position_components :: proc(ctx: ^UIContext) {
 	ui_start_cursor(ctx.root)
+	ctx.max_float_depth = 0
 	it := ui_iterate_pre_order(ctx)
 
 	for c in ui_next_pre_order(&it) {
 		if c == ctx.root do continue
 		parent := c.parent
-		c.in_floating = c.floating || parent.in_floating
+		c.float_depth = parent.float_depth + 1 if c.floating else parent.float_depth
+		ctx.max_float_depth = max(ctx.max_float_depth, c.float_depth)
 		pb := parent.calc_bounds
 		pad := parent.layout.padding
 		content_w := pb.w - pad.left - pad.right

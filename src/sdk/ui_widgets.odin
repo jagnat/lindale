@@ -441,13 +441,17 @@ ui_drop_down :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, 
 	box := ui_open_component(ctx, loc)
 	sig := ui_signal(ctx, box)
 	if sig.pressed {
-		ctx.open_popup_id = 0 if ctx.open_popup_id == box.id else box.id
+		if _ui_popup_is_open(ctx, box.id) {
+			_ui_popup_close(ctx, box.id)
+		} else {
+			_ui_popup_open(ctx, box.id)
+		}
 		// not held, so items hover during press drag release
 		ctx.active_id = 0
 	}
 	t := ui_theme(ctx)
-	if t.disabled && ctx.open_popup_id == box.id do ctx.open_popup_id = 0
-	open := ctx.open_popup_id == box.id
+	if t.disabled do _ui_popup_close(ctx, box.id)
+	open := _ui_popup_is_open(ctx, box.id)
 	widest: f32
 	for choice in choices {
 		widest = math.max(widest, draw_measure_text(ctx.plugin.draw, choice, t.text_size[t.text_role]).x)
@@ -457,6 +461,7 @@ ui_drop_down :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, 
 	box.layout.h = ui_fixed(t.control_h)
 	selected := binding_norm_to_index(ctx, binding, len(choices))
 	if open {
+		_ui_popup_keep(ctx, box.id)
 		popup := ui_open_component(ctx)
 		_ui_set_painter(popup, &t.popup, paint_popup)
 		popup.layout = {dir = .Vertical, padding = ui_pad(t.gap)}
@@ -471,7 +476,7 @@ ui_drop_down :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, 
 			// release counts even if the press was on the drop down, so press drag release picks
 			if item_sig.hovered && .Left in ctx.mouse.released {
 				_binding_pick(ctx, binding, i, len(choices))
-				ctx.open_popup_id = 0
+				_ui_popup_close(ctx, box.id)
 			}
 			item.layout.w = ui_fixed(item_w)
 			item.layout.h = ui_fixed(t.control_h)
@@ -483,7 +488,7 @@ ui_drop_down :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, 
 		}
 		ui_close_component(ctx)
 		// picked this frame, drop the popup now
-		if ctx.open_popup_id != box.id {
+		if !_ui_popup_is_open(ctx, box.id) {
 			box.first_child = nil
 			box.last_child = nil
 		}
@@ -491,7 +496,7 @@ ui_drop_down :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, 
 	selected = binding_norm_to_index(ctx, binding, len(choices))
 	if len(choices) > 0 do box.paint_args.text = choices[clamp(selected, 0, len(choices) - 1)]
 	box.paint_args.text_size = t.text_size[t.text_role]
-	if ctx.open_popup_id == box.id do box.paint_args.state += {.Open}
+	if _ui_popup_is_open(ctx, box.id) do box.paint_args.state += {.Open}
 	_ui_set_painter(box, &t.drop_down, paint_drop_down)
 	ui_close_component(ctx)
 	ctx.last_signal = sig
