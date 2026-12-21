@@ -38,23 +38,37 @@ AlignY :: enum { Top, Center, Bottom, }
 
 WidgetState :: enum { Hover, Active, Open, Selected, Disabled }
 
+ScrollPaintData :: struct { lo, hi: f32 }
+
+MeterPaintData :: struct {
+	levels: []f32, // normalized 0..1 per channel, frame-allocated
+	peaks: []f32,
+	min_db, max_db: f32,
+}
+
+PaintData :: union {
+	ScrollPaintData,
+	MeterPaintData,
+}
+
 // Drawn in local coordinates, from {0, 0} to size
 PaintArgs :: struct {
 	size: Vec2f,
+	mouse: Vec2f,
 	value: f32, // normalized
-	value2: f32, // normalized, a scrollbar thumb's end or a meter's peak
+	steps: int, // 0 = continuous
+	index, count: int, // item position inside choices, tabs, lists, menus
 	text: string,
 	text_size: f32,
 	text_align: AlignX,
+	icon: Icon,
+	orientation: Orientation,
 	state: bit_set[WidgetState],
 	hover_t, active_t, value_t: f32, // animated 0..1
-	vertical: bool,
-	steps: int, // 0 = continuous
-	mouse: Vec2f,
 	theme: ^Theme,
 	painter: ^Painter, // for its colors and params, nil for canvases
+	data: PaintData,
 	user: rawptr, // canvas data
-	icon: Icon,
 }
 
 PaintProc :: proc(d: ^DrawContext, p: ^PaintArgs)

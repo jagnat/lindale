@@ -8,7 +8,7 @@ import "core:testing"
 Axis :: enum { X, Y }
 LayoutDirection :: enum { Horizontal, Vertical, Stack, Grid } // stack overlaps children, aligned on both axes
 Distribute :: enum { Packed, SpaceBetween, SpaceEvenly } // main axis, packed uses align
-SliderOrientation :: enum { Vertical, Horizontal }
+Orientation :: enum { Vertical, Horizontal }
 
 // grow is content size plus a weighted share of leftover space
 SizingType :: enum { Fit, Fixed, Grow, Percent, Aspect }

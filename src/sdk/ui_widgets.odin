@@ -109,18 +109,18 @@ _ui_box_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Source_Code_
 }
 
 // spacers run along the parent main axis
-ui_spacer_grow :: proc(ctx: ^UIContext) {
-	_ui_spacer_on_main_axis(ctx, ui_grow())
+ui_spacer_grow :: proc(ctx: ^UIContext, loc := #caller_location) {
+	_ui_spacer_on_main_axis(ctx, ui_grow(), loc)
 }
 
-ui_spacer_fixed :: proc(ctx: ^UIContext, pixels: f32) {
-	_ui_spacer_on_main_axis(ctx, ui_fixed(pixels))
+ui_spacer_fixed :: proc(ctx: ^UIContext, pixels: f32, loc := #caller_location) {
+	_ui_spacer_on_main_axis(ctx, ui_fixed(pixels), loc)
 }
 
 ui_spacer :: proc {ui_spacer_grow, ui_spacer_fixed}
 
-_ui_spacer_on_main_axis :: proc(ctx: ^UIContext, sizing: AxisSizing) {
-	comp := ui_open_component(ctx)
+_ui_spacer_on_main_axis :: proc(ctx: ^UIContext, sizing: AxisSizing, loc := #caller_location) {
+	comp := ui_open_component(ctx, loc)
 	if comp.parent.layout.dir == .Horizontal {
 		comp.layout.w = sizing
 	} else {
@@ -129,8 +129,8 @@ _ui_spacer_on_main_axis :: proc(ctx: ^UIContext, sizing: AxisSizing) {
 	ui_close_component(ctx)
 }
 
-ui_separator :: proc(ctx: ^UIContext) {
-	comp := ui_open_component(ctx)
+ui_separator :: proc(ctx: ^UIContext, loc := #caller_location) {
+	comp := ui_open_component(ctx, loc)
 	t := ui_theme(ctx)
 	thick := ui_fixed(math.max(t.stroke, 1))
 	if comp.parent.layout.dir == .Horizontal {
@@ -177,7 +177,7 @@ ui_tabs :: proc(ctx: ^UIContext, page: ^int, labels: []string, layout: Layout = 
 		if ui_signal(ctx, tab).clicked do page^ = i
 		tab.layout.w = ui_fixed(draw_measure_text(ctx.plugin.draw, label, size).x + t.pad * 2)
 		tab.layout.h = ui_fixed(t.control_h)
-		tab.paint_args = {text = label, text_size = size}
+		tab.paint_args = {text = label, text_size = size, index = i, count = len(labels)}
 		_ui_set_painter(tab, &t.tab, paint_tab)
 		ui_close_component(ctx)
 	}
@@ -235,7 +235,10 @@ _ui_scroll_area_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Sour
 			bar.layout.w, bar.layout.h = ui_grow(), thick
 			bar.align_self_y = .Bottom
 		}
-		bar.paint_args = {value = s.offset[i] / s.content[i], value2 = (s.offset[i] + s.view[i]) / s.content[i], vertical = a == .Y}
+		bar.paint_args = {
+			orientation = .Vertical if a == .Y else .Horizontal,
+			data = ScrollPaintData{lo = s.offset[i] / s.content[i], hi = (s.offset[i] + s.view[i]) / s.content[i]},
+		}
 		_ui_set_painter(bar, &t.scrollbar, paint_scrollbar)
 		ui_close_component(ctx)
 	}
@@ -302,8 +305,8 @@ ui_canvas :: proc(ctx: ^UIContext, paint: PaintProc, user: rawptr, loc := #calle
 	return sig
 }
 
-ui_label :: proc(ctx: ^UIContext, text: string, size: f32 = 0, text_align: AlignX = .Left) {
-	comp := ui_open_component(ctx)
+ui_label :: proc(ctx: ^UIContext, text: string, size: f32 = 0, text_align: AlignX = .Left, loc := #caller_location) {
+	comp := ui_open_component(ctx, loc)
 	t := ui_theme(ctx)
 	resolved_size := size if size > 0 else t.text_size[t.text_role]
 	text_size := draw_measure_text(ctx.plugin.draw, text, resolved_size)
@@ -380,7 +383,7 @@ ui_selectable :: proc(ctx: ^UIContext, label: string, selected: bool, loc := #ca
 	return
 }
 
-ui_slider :: proc(ctx: ^UIContext, binding: ValueBinding, orientation: SliderOrientation = .Vertical, loc := #caller_location) {
+ui_slider :: proc(ctx: ^UIContext, binding: ValueBinding, orientation: Orientation = .Vertical, loc := #caller_location) {
 	comp := ui_open_component(ctx, loc)
 	sig := ui_signal(ctx, comp)
 	t := ui_theme(ctx)
@@ -401,34 +404,34 @@ ui_slider :: proc(ctx: ^UIContext, binding: ValueBinding, orientation: SliderOri
 		comp.layout.w = ui_grow(min = 100, max = 500)
 		comp.layout.h = ui_fixed(thumb_w)
 	}
-	comp.paint_args = {value = _binding_get_norm(ctx, binding), vertical = orientation == .Vertical}
+	comp.paint_args = {value = _binding_get_norm(ctx, binding), orientation = orientation}
 	_ui_set_painter(comp, &t.slider, paint_slider)
 	ui_close_component(ctx)
 }
 
-_ui_open_composite :: proc(ctx: ^UIContext, layout: Layout) {
-	comp := ui_open_component(ctx)
+_ui_open_composite :: proc(ctx: ^UIContext, layout: Layout, loc := #caller_location) {
+	comp := ui_open_component(ctx, loc)
 	comp.layout = layout
 }
 
-ui_slider_param_labeled :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_is_enum(P) {
+ui_slider_param_labeled :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
 	param_idx := ParamIndex(param)
 	desc := param_desc(ctx.plugin, param_idx)
 	_ui_push_key_raw(ctx, u64(param_idx))
 	defer ui_pop_key(ctx)
-	_ui_open_composite(ctx, {dir = .Vertical, h = ui_grow(), gap = 5, align_x = .Center})
+	_ui_open_composite(ctx, {dir = .Vertical, h = ui_grow(), gap = 5, align_x = .Center}, loc)
 	ui_value_readout(ctx, ParamBinding{param_idx})
 	ui_slider(ctx, ParamBinding{param_idx})
 	ui_label(ctx, desc.name)
 	ui_close_component(ctx)
 }
 
-ui_slider_h_param_labeled :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_is_enum(P) {
+ui_slider_h_param_labeled :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
 	param_idx := ParamIndex(param)
 	desc := param_desc(ctx.plugin, param_idx)
 	_ui_push_key_raw(ctx, u64(param_idx))
 	defer ui_pop_key(ctx)
-	_ui_open_composite(ctx, {w = ui_grow(), gap = 5, align_y = .Center})
+	_ui_open_composite(ctx, {w = ui_grow(), gap = 5, align_y = .Center}, loc)
 	ui_label(ctx, desc.name)
 	ui_slider(ctx, ParamBinding{param_idx}, orientation = .Horizontal)
 	ui_value_readout(ctx, ParamBinding{param_idx}, text_align = .Right)
@@ -502,11 +505,11 @@ ui_drop_down :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, 
 }
 
 // Choices come from desc.labels or the param's step_count
-ui_drop_down_param :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_is_enum(P) {
+ui_drop_down_param :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
 	param_idx := ParamIndex(param)
 	_ui_push_key_raw(ctx, u64(param_idx))
 	defer ui_pop_key(ctx)
-	ui_drop_down(ctx, _param_choices(ctx, param_idx), ParamBinding{param_idx})
+	ui_drop_down(ctx, _param_choices(ctx, param_idx), ParamBinding{param_idx}, loc)
 }
 
 _param_choices :: proc(ctx: ^UIContext, param_idx: ParamIndex) -> []string {
@@ -537,7 +540,7 @@ ui_segmented :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, 
 		if ui_signal(ctx, item).clicked do _binding_pick(ctx, binding, i, len(choices))
 		item.layout.w = ui_grow(min = widest + t.pad * 2)
 		item.layout.h = ui_fixed(t.control_h - _SEGMENT_INSET * 2)
-		item.paint_args = {text = choice, text_size = size}
+		item.paint_args = {text = choice, text_size = size, index = i, count = len(choices)}
 		_ui_set_painter(item, &t.segment, paint_segment)
 		ui_close_component(ctx)
 	}
@@ -547,11 +550,11 @@ ui_segmented :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, 
 	ctx.last_comp = row
 }
 
-ui_segmented_param :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_is_enum(P) {
+ui_segmented_param :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
 	param_idx := ParamIndex(param)
 	_ui_push_key_raw(ctx, u64(param_idx))
 	defer ui_pop_key(ctx)
-	ui_segmented(ctx, _param_choices(ctx, param_idx), ParamBinding{param_idx})
+	ui_segmented(ctx, _param_choices(ctx, param_idx), ParamBinding{param_idx}, loc)
 }
 
 ui_radio :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, loc := #caller_location) {
@@ -565,7 +568,7 @@ ui_radio :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, loc 
 		if ui_signal(ctx, item).clicked do _binding_pick(ctx, binding, i, len(choices))
 		item.layout.w = ui_fixed(t.control_h + draw_measure_text(ctx.plugin.draw, choice, size).x)
 		item.layout.h = ui_fixed(t.control_h)
-		item.paint_args = {text = choice, text_size = size}
+		item.paint_args = {text = choice, text_size = size, index = i, count = len(choices)}
 		_ui_set_painter(item, &t.radio, paint_radio)
 		ui_close_component(ctx)
 	}
@@ -575,11 +578,11 @@ ui_radio :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, loc 
 	ctx.last_comp = col
 }
 
-ui_radio_param :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_is_enum(P) {
+ui_radio_param :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
 	param_idx := ParamIndex(param)
 	_ui_push_key_raw(ctx, u64(param_idx))
 	defer ui_pop_key(ctx)
-	ui_radio(ctx, _param_choices(ctx, param_idx), ParamBinding{param_idx})
+	ui_radio(ctx, _param_choices(ctx, param_idx), ParamBinding{param_idx}, loc)
 }
 
 _ui_mark_selected :: proc(parent: ^Component, index: int) {
@@ -636,7 +639,7 @@ MeterState :: struct {
 }
 
 // level is linear amplitude, drawn on a dB scale with a held peak
-ui_meter :: proc(ctx: ^UIContext, level: f32, min_db: f32 = -60, max_db: f32 = 0, orientation: SliderOrientation = .Vertical, loc := #caller_location) {
+ui_meter :: proc(ctx: ^UIContext, level: f32, min_db: f32 = -60, max_db: f32 = 0, orientation: Orientation = .Vertical, loc := #caller_location) {
 	comp := ui_open_component(ctx, loc)
 	t := ui_theme(ctx)
 	db := 20 * math.log10(math.max(level, 1e-9))
@@ -650,7 +653,14 @@ ui_meter :: proc(ctx: ^UIContext, level: f32, min_db: f32 = -60, max_db: f32 = 0
 		comp.layout.w = ui_grow(min = 100)
 		comp.layout.h = ui_fixed(thick)
 	}
-	comp.paint_args = {value = s.bar, value2 = s.peak, vertical = orientation == .Vertical}
+	levels := make([]f32, 1, _ui_frame_alloc(ctx))
+	peaks := make([]f32, 1, _ui_frame_alloc(ctx))
+	levels[0], peaks[0] = s.bar, s.peak
+	comp.paint_args = {
+		value = s.bar,
+		orientation = orientation,
+		data = MeterPaintData{levels = levels, peaks = peaks, min_db = min_db, max_db = max_db},
+	}
 	_ui_set_painter(comp, &t.meter, paint_meter)
 	ui_close_component(ctx)
 }
@@ -715,12 +725,12 @@ ui_toggle :: proc(ctx: ^UIContext, binding: ToggleBinding, loc := #caller_locati
 	ui_close_component(ctx)
 }
 
-ui_toggle_param_labeled :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_is_enum(P) {
+ui_toggle_param_labeled :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
 	param_idx := ParamIndex(param)
 	desc := param_desc(ctx.plugin, param_idx)
 	_ui_push_key_raw(ctx, u64(param_idx))
 	defer ui_pop_key(ctx)
-	_ui_open_composite(ctx, {gap = 6})
+	_ui_open_composite(ctx, {gap = 6}, loc)
 	ui_toggle(ctx, ParamBinding{param_idx})
 	ui_label(ctx, desc.name)
 	ui_close_component(ctx)
@@ -751,12 +761,12 @@ ui_knob :: proc(ctx: ^UIContext, binding: ValueBinding, steps := 0, loc := #call
 	ui_close_component(ctx)
 }
 
-ui_knob_param_labeled :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_is_enum(P) {
+ui_knob_param_labeled :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
 	param_idx := ParamIndex(param)
 	desc := param_desc(ctx.plugin, param_idx)
 	_ui_push_key_raw(ctx, u64(param_idx))
 	defer ui_pop_key(ctx)
-	_ui_open_composite(ctx, {dir = .Vertical, gap = 4, align_x = .Center})
+	_ui_open_composite(ctx, {dir = .Vertical, gap = 4, align_x = .Center}, loc)
 	ui_label(ctx, desc.name)
 	ui_knob(ctx, ParamBinding{param_idx})
 	ui_value_readout(ctx, ParamBinding{param_idx})
@@ -764,13 +774,13 @@ ui_knob_param_labeled :: proc(ctx: ^UIContext, param: $P) where intrinsics.type_
 }
 
 // format is for float bindings
-ui_value_readout :: proc(ctx: ^UIContext, binding: ValueBinding, format := "%.2f", text_align: AlignX = .Center) {
+ui_value_readout :: proc(ctx: ^UIContext, binding: ValueBinding, format := "%.2f", text_align: AlignX = .Center, loc := #caller_location) {
 	t := ctx.next.theme if ctx.next.theme != nil else ui_theme(ctx)
 	size := t.text_size[.Value]
 	str := _ui_value_text(ctx, binding, format)
 	// widest value so layout doesn't shift
 	if ctx.next.w == nil do ui_next_w(ctx, ui_fixed(math.max(_ui_value_max_width(ctx, binding, format, size), draw_measure_text(ctx.plugin.draw, str, size).x)))
-	ui_label(ctx, str, size, text_align)
+	ui_label(ctx, str, size, text_align, loc)
 }
 
 // drag up and down. format is for float bindings
@@ -1045,14 +1055,14 @@ _paint_button :: proc(d: ^DrawContext, p: ^PaintArgs, fill: ColorU8) {
 
 // lo is along the value axis from the zero end, thick is centered across it
 _slider_rect :: proc(p: ^PaintArgs, lo, length, thick: f32) -> RectF32 {
-	if p.vertical do return {(p.size.x - thick) / 2, p.size.y - lo - length, thick, length}
+	if p.orientation == .Vertical do return {(p.size.x - thick) / 2, p.size.y - lo - length, thick, length}
 	return {lo, (p.size.y - thick) / 2, length, thick}
 }
 
 paint_slider :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	RAIL_W :: 4
 	t, pt := p.theme, p.painter
-	length := p.size.y if p.vertical else p.size.x
+	length := p.size.y if p.orientation == .Vertical else p.size.x
 	thumb := math.min(_painter_size(pt, DEFAULT_THEME.slider.size).x, length)
 	pos := p.value * (length - thumb)
 	draw_rect(d, _slider_rect(p, thumb / 2, length - thumb, RAIL_W), {
@@ -1245,26 +1255,34 @@ paint_tab :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	draw_text(d, p.text, (p.size - text_size) * 0.5, text, p.text_size)
 }
 
-// thumb from value to value2 of the track
+// thumb from lo to hi of the track
 paint_scrollbar :: proc(d: ^DrawContext, p: ^PaintArgs) {
-	length := p.size.y if p.vertical else p.size.x
-	thick := p.size.x if p.vertical else p.size.y
-	pos, thumb := _scroll_thumb(length, p.value, p.value2)
-	r := RectF32{0, pos, thick, thumb} if p.vertical else RectF32{pos, 0, thumb, thick}
+	sd, ok := p.data.(ScrollPaintData)
+	if !ok do return
+	vert := p.orientation == .Vertical
+	length := p.size.y if vert else p.size.x
+	thick := p.size.x if vert else p.size.y
+	pos, thumb := _scroll_thumb(length, sd.lo, sd.hi)
+	r := RectF32{0, pos, thick, thumb} if vert else RectF32{pos, 0, thumb, thick}
 	draw_rect(d, r, {fill = _paint_state_fill(p, p.theme.text_dim)}, thick / 2)
 }
 
-// bar up to value, a line at the value2 peak. Track is the overlay unless pinned
+// bar up to level, a line at peak. Track is the overlay unless pinned
 paint_meter :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	md, ok := p.data.(MeterPaintData)
+	if !ok || len(md.levels) == 0 do return
 	t, pt := p.theme, p.painter
-	length := p.size.y if p.vertical else p.size.x
-	thick := p.size.x if p.vertical else p.size.y
+	vert := p.orientation == .Vertical
+	length := p.size.y if vert else p.size.x
+	thick := p.size.x if vert else p.size.y
 	fill := paint_color(t, pt, .Fill, t.accent)
 	track := t.overlay
 	if pt != nil do track = pt.colors[.Track].? or_else track
 	draw_rect(d, _slider_rect(p, 0, length, thick), {fill = track, border = paint_color(t, pt, .Border, t.overlay), border_width = 0.5}, 2)
-	if p.value > 0 do draw_rect(d, _slider_rect(p, 0, p.value * length, thick), {fill = fill}, 2)
-	if p.value2 > 0 do draw_rect(d, _slider_rect(p, math.max(p.value2 * length - 2, 0), 2, thick), {fill = fill})
+	level := md.levels[0]
+	peak := md.peaks[0] if len(md.peaks) > 0 else 0
+	if level > 0 do draw_rect(d, _slider_rect(p, 0, level * length, thick), {fill = fill}, 2)
+	if peak > 0 do draw_rect(d, _slider_rect(p, math.max(peak * length - 2, 0), 2, thick), {fill = fill})
 }
 
 // Tests
