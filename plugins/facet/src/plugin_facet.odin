@@ -771,8 +771,8 @@ init_fft :: proc(plug: ^sdk.PluginController, state: ^FacetControlState) {
 
 facet_setup_controller :: proc(plug: ^sdk.PluginController) -> rawptr {
 	theme := sdk.DEFAULT_THEME
-	theme.text_size[.Body] = LABEL_SIZE
-	theme.text_size[.Value] = LABEL_SIZE
+	theme.text_style[.Body].size = LABEL_SIZE
+	theme.text_style[.Value].size = LABEL_SIZE
 	theme.control_h = LABEL_SIZE + 8
 	theme.raised.a = CONTROL_BG_ALPHA
 	theme.overlay.a = CONTROL_BG_ALPHA

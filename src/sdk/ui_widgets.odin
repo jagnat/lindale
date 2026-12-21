@@ -152,7 +152,7 @@ ui_separator :: proc(ctx: ^UIContext, loc := #caller_location) {
 ui_section :: proc(ctx: ^UIContext, title: string, layout: Layout, loc := #caller_location) -> bool {
 	box := ui_open_component(ctx, loc)
 	t := ui_theme(ctx)
-	size := t.text_size[.Small]
+	size := _text_size(t, .Small)
 	title_h := draw_measure_text(ctx.plugin.draw, title, size).y if title != "" else 0
 	box.layout = {dir = .Vertical, w = layout.w, h = layout.h, padding = {t.pad, t.pad + title_h, t.pad, t.pad}}
 	box.paint_args = {text = title, text_size = size}
@@ -176,7 +176,7 @@ ui_tabs :: proc(ctx: ^UIContext, page: ^int, labels: []string, layout: Layout = 
 	col.layout = {dir = .Vertical, w = layout.w, h = layout.h}
 	bar := ui_open_component(ctx)
 	bar.layout = {w = ui_grow(), gap = t.gap}
-	size := t.text_size[t.text_role]
+	size := _text_size(t, t.text_role)
 	for label, i in labels {
 		tab := ui_open_component(ctx)
 		if ui_signal(ctx, tab).clicked do page^ = i
@@ -310,14 +310,15 @@ ui_canvas :: proc(ctx: ^UIContext, paint: PaintProc, user: rawptr, loc := #calle
 	return sig
 }
 
-ui_label :: proc(ctx: ^UIContext, text: string, size: f32 = 0, text_align: AlignX = .Left, loc := #caller_location) {
+ui_label :: proc(ctx: ^UIContext, text: string, role := TextRole.Body, text_align: AlignX = .Left, loc := #caller_location) {
 	comp := ui_open_component(ctx, loc)
 	t := ui_theme(ctx)
-	resolved_size := size if size > 0 else t.text_size[t.text_role]
-	text_size := draw_measure_text(ctx.plugin.draw, text, resolved_size)
+	r := role if role != .Body else t.text_role
+	size := _text_size(t, r)
+	text_size := draw_measure_text(ctx.plugin.draw, text, size)
 	comp.layout.w = ui_fixed(text_size.x)
 	comp.layout.h = ui_fixed(text_size.y)
-	comp.paint_args = {text = text, text_size = resolved_size, text_align = text_align}
+	comp.paint_args = {text = text, text_size = size, text_role = r, text_align = text_align}
 	ui_set_painter(comp, &t.label, paint_label)
 	ui_close_component(ctx)
 }
@@ -334,7 +335,7 @@ ui_button :: proc(ctx: ^UIContext, label: string, icon := Icon{}, loc := #caller
 
 _ui_button_content :: proc(ctx: ^UIContext, comp: ^Component, label: string, icon: Icon) {
 	t := ui_theme(ctx)
-	size := t.text_size[t.text_role]
+	size := _text_size(t, t.text_role)
 	text_size := draw_measure_text(ctx.plugin.draw, label, size)
 	ascent, descent, _ := font_get_vertical_metrics(&ctx.plugin.draw.font_state, size)
 	content := Vec2f{text_size.x, ascent - descent if label != "" else 0}
@@ -378,7 +379,7 @@ ui_selectable :: proc(ctx: ^UIContext, label: string, selected: bool, loc := #ca
 	comp := ui_open_component(ctx, loc)
 	clicked = ui_signal(ctx, comp).clicked
 	t := ui_theme(ctx)
-	size := t.text_size[t.text_role]
+	size := _text_size(t, t.text_role)
 	comp.layout.w = ui_fixed(draw_measure_text(ctx.plugin.draw, label, size).x + t.pad * 2)
 	comp.layout.h = ui_fixed(t.control_h)
 	comp.paint_args = {text = label, text_size = size}
@@ -460,7 +461,7 @@ ui_drop_down :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, 
 	open := _ui_popup_is_open(ctx, box.id)
 	widest: f32
 	for choice in choices {
-		widest = math.max(widest, draw_measure_text(ctx.plugin.draw, choice, t.text_size[t.text_role]).x)
+		widest = math.max(widest, draw_measure_text(ctx.plugin.draw, choice, _text_size(t, t.text_role)).x)
 	}
 	item_w := widest + t.pad * 3
 	box.layout.w = ui_fixed(item_w + t.control_h / 3 + t.pad)
@@ -487,7 +488,7 @@ ui_drop_down :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, 
 			item.layout.w = ui_fixed(item_w)
 			item.layout.h = ui_fixed(t.control_h)
 			item.paint_args.text = choice
-			item.paint_args.text_size = t.text_size[t.text_role]
+			item.paint_args.text_size = _text_size(t, t.text_role)
 			if i == selected do item.paint_args.state += {.Selected}
 			ui_set_painter(item, &t.menu_item, paint_menu_item)
 			ui_close_component(ctx)
@@ -501,7 +502,7 @@ ui_drop_down :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, 
 	}
 	selected = _binding_norm_to_index(ctx, binding, len(choices))
 	if len(choices) > 0 do box.paint_args.text = choices[clamp(selected, 0, len(choices) - 1)]
-	box.paint_args.text_size = t.text_size[t.text_role]
+	box.paint_args.text_size = _text_size(t, t.text_role)
 	if _ui_popup_is_open(ctx, box.id) do box.paint_args.state += {.Open}
 	ui_set_painter(box, &t.drop_down, paint_drop_down)
 	ui_close_component(ctx)
@@ -535,7 +536,7 @@ ui_segmented :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, 
 	row := ui_open_component(ctx, loc)
 	sig := ui_signal(ctx, row)
 	t := ui_theme(ctx)
-	size := t.text_size[t.text_role]
+	size := _text_size(t, t.text_role)
 	widest: f32
 	for choice in choices do widest = math.max(widest, draw_measure_text(ctx.plugin.draw, choice, size).x)
 	row.layout.padding = ui_pad(_SEGMENT_INSET)
@@ -566,7 +567,7 @@ ui_radio :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, loc 
 	col := ui_open_component(ctx, loc)
 	sig := ui_signal(ctx, col)
 	t := ui_theme(ctx)
-	size := t.text_size[t.text_role]
+	size := _text_size(t, t.text_role)
 	col.layout = {dir = .Vertical, gap = t.gap}
 	for choice, i in choices {
 		item := ui_open_component(ctx)
@@ -781,11 +782,11 @@ ui_knob_param_labeled :: proc(ctx: ^UIContext, param: $P, loc := #caller_locatio
 // format is for float bindings
 ui_value_readout :: proc(ctx: ^UIContext, binding: ValueBinding, format := "%.2f", text_align: AlignX = .Center, loc := #caller_location) {
 	t := ctx.next.theme if ctx.next.theme != nil else ui_theme(ctx)
-	size := t.text_size[.Value]
+	size := _text_size(t, .Value)
 	str := _ui_value_text(ctx, binding, format)
 	// widest value so layout doesn't shift
 	if ctx.next.w == nil do ui_set_next_w(ctx, ui_fixed(math.max(_ui_value_max_width(ctx, binding, format, size), draw_measure_text(ctx.plugin.draw, str, size).x)))
-	ui_label(ctx, str, size, text_align, loc)
+	ui_label(ctx, str, .Value, text_align, loc)
 }
 
 // drag up and down. format is for float bindings
@@ -794,7 +795,7 @@ ui_number_box :: proc(ctx: ^UIContext, binding: ValueBinding, format := "%.2f", 
 	sig := ui_signal(ctx, comp)
 	t := ui_theme(ctx)
 	_ui_vertical_drag(ctx, sig, binding, _binding_steps(ctx, binding))
-	size := t.text_size[.Value]
+	size := _text_size(t, .Value)
 	str := _ui_value_text(ctx, binding, format)
 	w := math.max(_ui_value_max_width(ctx, binding, format, size), draw_measure_text(ctx.plugin.draw, str, size).x)
 	comp.layout.w = ui_fixed(w + t.pad * 2)
@@ -1011,7 +1012,9 @@ _paint_state_fill :: proc(p: ^PaintArgs, fill: ColorU8) -> ColorU8 {
 paint_label :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	w := draw_measure_text(d, p.text, p.text_size).x
 	x := (p.size.x - w) * _align_factor(int(p.text_align))
-	draw_text(d, p.text, {x, 0}, paint_color(p.theme, p.painter, .Text, p.theme.text), p.text_size)
+	color := _text_color(p.theme, p.text_role)
+	if p.painter != nil do color = p.painter.colors[.Text].? or_else color
+	draw_text(d, p.text, {x, 0}, color, p.text_size)
 }
 
 paint_button :: proc(d: ^DrawContext, p: ^PaintArgs) {

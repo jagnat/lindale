@@ -11,6 +11,11 @@ import b "../bridge"
 
 TextRole :: enum { Body, Small, Caption, Title, Value }
 
+TextStyle :: struct {
+	size: f32,
+	color: Maybe(ColorU8), // nil = theme.text (.Caption defaults to theme.text_dim)
+}
+
 ColorRole :: enum { Fill, FillHover, FillActive, FillSelected, Track, Text, Border }
 
 // radians, 0 = east, increasing clockwise
@@ -82,6 +87,7 @@ PaintArgs :: struct {
 	index, count: int, // item position inside choices, tabs, lists, menus
 	text: string,
 	text_size: f32,
+	text_role: TextRole,
 	text_align: AlignX,
 	icon: Icon,
 	orientation: Orientation,
@@ -126,7 +132,7 @@ Theme :: struct {
 	radius: f32,
 	stroke: f32,
 	control_h: f32,
-	text_size: [TextRole]f32,
+	text_style: [TextRole]TextStyle,
 	text_role: TextRole,
 	disabled: bool, // widgets ignore input and draw at disabled_alpha
 	drag_pixels: f32,
@@ -143,12 +149,23 @@ KNOB_ARC_DEFAULT :: KnobArc{
 	track_width = 3,
 }
 
-_TEXT_SIZES :: [TextRole]f32{
-	.Body = FONT_SIZE_DEFAULT,
-	.Small = 16,
-	.Caption = 12,
-	.Title = 28,
-	.Value = FONT_SIZE_DEFAULT,
+_TEXT_STYLES :: [TextRole]TextStyle{
+	.Body = {size = FONT_SIZE_DEFAULT},
+	.Small = {size = 16},
+	.Caption = {size = 12},
+	.Title = {size = 28},
+	.Value = {size = FONT_SIZE_DEFAULT},
+}
+
+_text_size :: proc(t: ^Theme, role: TextRole) -> f32 {
+	if s := t.text_style[role].size; s > 0 do return s
+	defaults := _TEXT_STYLES
+	return defaults[role].size
+}
+
+_text_color :: proc(t: ^Theme, role: TextRole) -> ColorU8 {
+	if c, ok := t.text_style[role].color.?; ok do return c
+	return t.text_dim if role == .Caption else t.text
 }
 
 DEFAULT_THEME :: Theme{
@@ -174,7 +191,7 @@ DEFAULT_THEME :: Theme{
 	radius = 10,
 	stroke = 1.2,
 	control_h = 24,
-	text_size = _TEXT_SIZES,
+	text_style = _TEXT_STYLES,
 	drag_pixels = 200,
 
 	knob = {size = {64, 64}},
@@ -1373,6 +1390,12 @@ test_paint_color_pins_and_derives :: proc(t: ^testing.T) {
 	testing.expect_value(t, _disabled_alpha(&zero_th), DEFAULT_THEME.disabled_alpha)
 	zero_th.disabled_alpha = 0.25
 	testing.expect_value(t, _disabled_alpha(&zero_th), f32(0.25))
+
+	testing.expect_value(t, _text_color(&th, .Body), th.text)
+	testing.expect_value(t, _text_color(&th, .Caption), th.text_dim)
+	th.text_style[.Caption].color = th.accent
+	testing.expect_value(t, _text_color(&th, .Caption), th.accent)
+	testing.expect_value(t, _text_size(&zero_th, .Title), _TEXT_STYLES[.Title].size)
 }
 
 _test_cond_sibling :: proc(ctx: ^UIContext, cond: bool) -> Id {
