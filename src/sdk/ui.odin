@@ -267,7 +267,7 @@ _ui_pop_theme_scoped :: proc(ctx: ^UIContext) {
 }
 
 // Applies to the next widget call only, popped when it returns
-ui_next_widget_theme :: proc(ctx: ^UIContext) -> ^Theme {
+ui_set_next_theme :: proc(ctx: ^UIContext) -> ^Theme {
 	if ctx.next.theme == nil {
 		ctx.next.theme = new_clone(ui_theme(ctx)^, _ui_frame_alloc(ctx))
 		ctx.next_pending = true
@@ -967,7 +967,7 @@ _ui_set_root_size :: proc(ctx: ^UIContext, w, h: f32) {
 }
 
 ui_frame_end :: proc(ctx: ^UIContext) {
-	assert(!ctx.next_pending, "ui_next_* override set with no component opened after it")
+	assert(!ctx.next_pending, "ui_set_next_* override set with no component opened after it")
 	assert(ctx.override_count == 0, "component left open at frame end")
 	assert(ctx.key_depth == 0, "ui_push_key without ui_pop_key")
 	assert(ctx.theme_depth == 0, "ui_push_theme without ui_pop_theme")
@@ -1322,7 +1322,7 @@ test_next_widget_theme_covers_one_subtree :: proc(t: ^testing.T) {
 	ctx: UIContext
 	_test_init_ctx(&ctx)
 	ctx.theme = DEFAULT_THEME
-	ui_next_widget_theme(&ctx).accent = _TEST_ACCENT
+	ui_set_next_theme(&ctx).accent = _TEST_ACCENT
 	parent := _test_open_comp(&ctx, ui_fit(), ui_fit())
 	child := _test_leaf(&ctx, ui_fixed(10), ui_fixed(10))
 	_test_close_comp(&ctx)
@@ -1592,15 +1592,15 @@ test_painter_params_and_next_paint_user :: proc(t: ^testing.T) {
 
 	outer_val, inner_val := 1, 2
 	_test_init_ctx(&ctx)
-	ui_next_paint_user(&ctx, &outer_val)
+	ui_set_next_paint_user_ptr(&ctx, &outer_val)
 	parent := ui_open_component(&ctx)
 	c1 := ui_open_component(&ctx)
 	ui_close_component(&ctx)
-	ui_next_paint_user(&ctx, &inner_val)
+	ui_set_next_paint_user_ptr(&ctx, &inner_val)
 	c2 := ui_open_component(&ctx)
 	ui_close_component(&ctx)
 	ui_close_component(&ctx)
-	testing.expect(t, parent.paint_args.user == &outer_val && c1.paint_args.user == &outer_val, "ui_next_paint_user propagates to children")
+	testing.expect(t, parent.paint_args.user == &outer_val && c1.paint_args.user == &outer_val, "ui_set_next_paint_user_ptr propagates to children")
 	testing.expect(t, c2.paint_args.user == &inner_val, "child override is preserved")
 }
 

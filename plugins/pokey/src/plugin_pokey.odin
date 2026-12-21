@@ -530,7 +530,7 @@ pokey_draw :: proc(plug: ^sdk.PluginController) {
 		if sdk.ui_panel(ui, {dir = .Vertical, w = sdk.ui_grow(), h = sdk.ui_grow(), padding = sdk.ui_pad(14), gap = 14}) {
 			if sdk.ui_panel(ui, {w = sdk.ui_grow(), gap = 14}) {
 				if sdk.ui_box(ui, {dir = .Vertical, h = sdk.ui_grow(), padding = sdk.ui_pad(12), gap = 8, align_y = .Center}) {
-					sdk.ui_next_widget_theme(ui).knob.paint = pokey_paint_timbre_knob
+					sdk.ui_set_next_theme(ui).knob.paint = pokey_paint_timbre_knob
 					sdk.ui_knob_param_labeled(ui, Param.Timbre)
 				}
 				if sdk.ui_box(ui, {dir = .Vertical, padding = sdk.ui_pad(12), gap = 8, align_x = .Center}) {

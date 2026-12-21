@@ -46,35 +46,35 @@ ui_set_painter :: proc(c: ^Component, p: ^Painter, builtin: PaintProc) {
 	c.paint_args.painter = p
 }
 
-// ui_next_* targets the next opened component, for composites the outer panel
+// ui_set_next_* targets the next opened component, for composites the outer panel
 
-ui_next_w :: proc(ctx: ^UIContext, sizing: AxisSizing) {
+ui_set_next_w :: proc(ctx: ^UIContext, sizing: AxisSizing) {
 	ctx.next.w = sizing
 	ctx.next_pending = true
 }
 
-ui_next_h :: proc(ctx: ^UIContext, sizing: AxisSizing) {
+ui_set_next_h :: proc(ctx: ^UIContext, sizing: AxisSizing) {
 	ctx.next.h = sizing
 	ctx.next_pending = true
 }
 
 // cross axis only
-ui_next_align_x :: proc(ctx: ^UIContext, align: AlignX) {
+ui_set_next_align_x :: proc(ctx: ^UIContext, align: AlignX) {
 	ctx.next.align_x = align
 	ctx.next_pending = true
 }
 
-ui_next_align_y :: proc(ctx: ^UIContext, align: AlignY) {
+ui_set_next_align_y :: proc(ctx: ^UIContext, align: AlignY) {
 	ctx.next.align_y = align
 	ctx.next_pending = true
 }
 
-ui_next_float :: proc(ctx: ^UIContext, placement: FloatPlacement) {
+ui_set_next_float :: proc(ctx: ^UIContext, placement: FloatPlacement) {
 	ctx.next.float = placement
 	ctx.next_pending = true
 }
 
-ui_next_paint_user :: proc(ctx: ^UIContext, user: rawptr) {
+ui_set_next_paint_user_ptr :: proc(ctx: ^UIContext, user: rawptr) {
 	ctx.next.paint_user = user
 	ctx.next_pending = true
 }
@@ -784,7 +784,7 @@ ui_value_readout :: proc(ctx: ^UIContext, binding: ValueBinding, format := "%.2f
 	size := t.text_size[.Value]
 	str := _ui_value_text(ctx, binding, format)
 	// widest value so layout doesn't shift
-	if ctx.next.w == nil do ui_next_w(ctx, ui_fixed(math.max(_ui_value_max_width(ctx, binding, format, size), draw_measure_text(ctx.plugin.draw, str, size).x)))
+	if ctx.next.w == nil do ui_set_next_w(ctx, ui_fixed(math.max(_ui_value_max_width(ctx, binding, format, size), draw_measure_text(ctx.plugin.draw, str, size).x)))
 	ui_label(ctx, str, size, text_align, loc)
 }
 

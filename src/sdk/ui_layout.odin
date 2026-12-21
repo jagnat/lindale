@@ -58,7 +58,7 @@ FloatPlacement :: struct {
 	flip: bool, // outside: use the opposite edge if it would leave the root
 }
 
-// set through ui_next_*, nil fields keep the widget's own values
+// set through ui_set_next_*, nil fields keep the widget's own values
 ComponentOverrides :: struct {
 	w, h: Maybe(AxisSizing),
 	align_x: Maybe(AlignX),
@@ -910,7 +910,7 @@ test_clip_limits_children_and_hit_test :: proc(t: ^testing.T) {
 	clipper := _test_open_comp(&ctx, ui_fixed(50), ui_fixed(50))
 	clipper.layout.clip = true
 	inner := _test_leaf(&ctx, ui_fixed(80), ui_fixed(80))
-	ui_next_float(&ctx, {})
+	ui_set_next_float(&ctx, {})
 	popup := _test_leaf(&ctx, ui_fixed(80), ui_fixed(80))
 	_test_close_comp(&ctx)
 
@@ -1076,8 +1076,8 @@ test_next_overrides_win_over_widget_defaults :: proc(t: ^testing.T) {
 	ctx: UIContext
 	_test_init_ctx(&ctx)
 	_test_open_comp(&ctx, ui_fixed(200), ui_fixed(200), .Vertical)
-	ui_next_w(&ctx, ui_fixed(120))
-	ui_next_align_x(&ctx, .Right)
+	ui_set_next_w(&ctx, ui_fixed(120))
+	ui_set_next_align_x(&ctx, .Right)
 	// widget writes its defaults after opening
 	w := ui_open_component(&ctx)
 	w.layout.w = ui_fixed(30)
@@ -1098,7 +1098,7 @@ test_next_overrides_win_over_widget_defaults :: proc(t: ^testing.T) {
 test_next_targets_outermost_of_composite :: proc(t: ^testing.T) {
 	ctx: UIContext
 	_test_init_ctx(&ctx)
-	ui_next_h(&ctx, ui_fixed(90))
+	ui_set_next_h(&ctx, ui_fixed(90))
 	outer := _test_open_comp(&ctx, ui_fit(), ui_fit(), .Vertical)
 	inner := _test_leaf(&ctx, ui_fixed(40), ui_fixed(20))
 	_test_close_comp(&ctx)
@@ -1115,7 +1115,7 @@ test_next_float_takes_widget_out_of_flow :: proc(t: ^testing.T) {
 	_test_init_ctx(&ctx)
 	_test_open_comp(&ctx, ui_fixed(300), ui_fixed(100))
 	_test_leaf(&ctx, ui_fixed(50), ui_fixed(20))
-	ui_next_float(&ctx, {align_x = .Right, align_y = .Bottom, offset = {-5, -5}})
+	ui_set_next_float(&ctx, {align_x = .Right, align_y = .Bottom, offset = {-5, -5}})
 	f := _test_leaf(&ctx, ui_fixed(30), ui_fixed(30))
 	b := _test_leaf(&ctx, ui_fixed(50), ui_fixed(20))
 	_test_close_comp(&ctx)
