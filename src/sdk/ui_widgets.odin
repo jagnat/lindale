@@ -712,7 +712,7 @@ _ui_binding_readout :: proc(ctx: ^UIContext, bind: ^Binding, text_align := Align
 	ui_label(ctx, cur, .Value, text_align)
 }
 
-_ControlDecor :: struct {
+ControlDecor :: struct {
 	label: string,
 	lpos, vpos: LabelPos,
 	wrapped: bool,
@@ -730,8 +730,8 @@ _ui_decor_begin :: proc(
 	wrapper_w: Maybe(AxisSizing),
 	wrapper_h: Maybe(AxisSizing),
 	loc: runtime.Source_Code_Location,
-) -> _ControlDecor {
-	t := ui_theme(ctx)
+) -> ControlDecor {
+	t := ctx.next.theme if ctx.next.theme != nil else ui_theme(ctx)
 	lbl := label
 	if auto_label && lbl == "" && t.label_pos != .None {
 		if p, ok := bind.param.?; ok && ctx.plugin != nil do lbl = param_desc(ctx.plugin, p).name
@@ -744,7 +744,7 @@ _ui_decor_begin :: proc(
 
 	has_outer := lpos != .None || (vpos != .None && vpos != .Bubble)
 	horiz := (lpos == .Left || lpos == .Right || vpos == .Left || vpos == .Right) && lpos != .Above && lpos != .Below && vpos != .Above && vpos != .Below
-	d := _ControlDecor{label = lbl, lpos = lpos, vpos = vpos, wrapped = has_outer, horiz = horiz}
+	d := ControlDecor{label = lbl, lpos = lpos, vpos = vpos, wrapped = has_outer, horiz = horiz}
 	if has_outer {
 		lay := Layout{dir = .Horizontal if horiz else .Vertical, gap = t.gap}
 		if horiz {
@@ -761,7 +761,7 @@ _ui_decor_begin :: proc(
 	return d
 }
 
-_ui_decor_end :: proc(ctx: ^UIContext, d: _ControlDecor, bind: ^Binding, ctrl: ^Component, sig: Signal) {
+_ui_decor_end :: proc(ctx: ^UIContext, d: ControlDecor, bind: ^Binding, ctrl: ^Component, sig: Signal) {
 	if d.wrapped {
 		if d.lpos == .Below || d.lpos == .Right do ui_label(ctx, d.label)
 		if d.vpos == .Below || d.vpos == .Right do _ui_binding_readout(ctx, bind, .Right if d.horiz else .Center)
@@ -914,8 +914,8 @@ ui_menu_item :: proc(ctx: ^UIContext, label: string, icon := Icon{}, loc := #cal
 }
 
 ui_menu_separator :: proc(ctx: ^UIContext, loc := #caller_location) {
-	t := ui_theme(ctx)
 	comp := ui_open_component(ctx, loc)
+	t := ui_theme(ctx)
 	comp.layout = {w = ui_grow(), h = ui_fixed(math.max(t.stroke, 1) + t.gap * 2), padding = {0, t.gap, 0, t.gap}}
 	ui_separator(ctx)
 	ui_close_component(ctx)
@@ -1129,10 +1129,6 @@ ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROPDO
 	b_val := bind
 	d := _ui_decor_begin(ctx, &b_val, label, .Left, false, false, false, nil, nil, loc)
 	choices := _binding_choices(ctx, &b_val)
-	t := ui_theme(ctx)
-	size := _text_size(t, t.text_role)
-	widest: f32
-	for choice in choices do widest = math.max(widest, draw_measure_text(ctx.plugin.draw, choice, size).x)
 
 	ctrl: ^Component
 	sig: Signal
@@ -1142,6 +1138,10 @@ ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROPDO
 		box := ui_open_component(ctx, loc)
 		sig = ui_signal(ctx, box)
 		ctrl = box
+		t := ui_theme(ctx)
+		size := _text_size(t, t.text_role)
+		widest: f32
+		for choice in choices do widest = math.max(widest, draw_measure_text(ctx.plugin.draw, choice, size).x)
 		st, _ := ui_retained(ctx, ui_salt_key(box.id, _SALT_CHOICE_DROP), ChoiceDropState)
 		if !b_val.read_only && sig.pressed {
 			st.open = !st.open
@@ -1185,6 +1185,10 @@ ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROPDO
 		row := ui_open_component(ctx, loc)
 		sig = ui_signal(ctx, row)
 		ctrl = row
+		t := ui_theme(ctx)
+		size := _text_size(t, t.text_role)
+		widest: f32
+		for choice in choices do widest = math.max(widest, draw_measure_text(ctx.plugin.draw, choice, size).x)
 		inset := _segmented_inset(t)
 		row.layout.padding = ui_pad(inset)
 		ui_set_painter(row, &t.segmented, paint_segmented)
@@ -1205,6 +1209,8 @@ ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROPDO
 		col := ui_open_component(ctx, loc)
 		sig = ui_signal(ctx, col)
 		ctrl = col
+		t := ui_theme(ctx)
+		size := _text_size(t, t.text_role)
 		col.layout = {dir = .Vertical, gap = t.gap}
 		for choice, i in choices {
 			item := ui_open_component(ctx)
@@ -1223,6 +1229,10 @@ ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROPDO
 		grid := ui_open_component(ctx, loc)
 		sig = ui_signal(ctx, grid)
 		ctrl = grid
+		t := ui_theme(ctx)
+		size := _text_size(t, t.text_role)
+		widest: f32
+		for choice in choices do widest = math.max(widest, draw_measure_text(ctx.plugin.draw, choice, size).x)
 		cols := style.cols if style.cols > 0 else 2
 		inset := _segmented_inset(t)
 		grid.layout = {dir = .Grid, cols = cols, gap = t.gap, padding = ui_pad(inset)}
@@ -1393,10 +1403,10 @@ ui_toggle_param :: proc(ctx: ^UIContext, param: $P, label := "", loc := #caller_
 
 ui_toggle_binding :: proc(ctx: ^UIContext, bind: Binding, label := "", loc := #caller_location) -> (changed: bool) {
 	b_val := bind
-	t := ui_theme(ctx)
-	size := _painter_size(&t.toggle, DEFAULT_THEME.toggle.size)
 	comp := ui_open_component(ctx, loc)
 	sig := ui_signal(ctx, comp)
+	t := ui_theme(ctx)
+	size := _painter_size(&t.toggle, DEFAULT_THEME.toggle.size)
 	if sig.hovered {
 		if p, ok := b_val.param.?; ok && ctx.plugin != nil {
 			if desc := param_desc(ctx.plugin, p); desc.description != "" do ctx.hover_help = desc.description
