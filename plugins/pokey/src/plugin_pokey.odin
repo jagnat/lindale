@@ -527,19 +527,22 @@ pokey_draw :: proc(plug: ^sdk.PluginController) {
 
 	ui := plug.ui
 	if sdk.ui_frame_scoped(ui) {
+		t := sdk.ui_push_theme_scoped(ui)
+		t.label_pos = .Above
+		t.value_pos = .Below
 		if sdk.ui_panel(ui, {dir = .Vertical, w = sdk.ui_grow(), h = sdk.ui_grow(), padding = sdk.ui_pad(14), gap = 14}) {
 			if sdk.ui_panel(ui, {w = sdk.ui_grow(), gap = 14}) {
 				if sdk.ui_box(ui, {dir = .Vertical, h = sdk.ui_grow(), padding = sdk.ui_pad(12), gap = 8, align_y = .Center}) {
 					sdk.ui_set_next_theme(ui).knob.paint = pokey_paint_timbre_knob
-					sdk.ui_knob_param_labeled(ui, Param.Timbre)
+					sdk.ui_knob(ui, Param.Timbre)
 				}
 				if sdk.ui_box(ui, {dir = .Vertical, padding = sdk.ui_pad(12), gap = 8, align_x = .Center}) {
 					sdk.ui_label(ui, "Envelope")
 					if sdk.ui_panel(ui, {gap = 10}) {
-						sdk.ui_knob_param_labeled(ui, Param.Attack)
-						sdk.ui_knob_param_labeled(ui, Param.Decay)
-						sdk.ui_knob_param_labeled(ui, Param.Sustain)
-						sdk.ui_knob_param_labeled(ui, Param.Release)
+						sdk.ui_knob(ui, Param.Attack)
+						sdk.ui_knob(ui, Param.Decay)
+						sdk.ui_knob(ui, Param.Sustain)
+						sdk.ui_knob(ui, Param.Release)
 					}
 				}
 				sdk.ui_canvas(ui, pokey_draw_waveform_canvas, plug.state)
@@ -549,26 +552,26 @@ pokey_draw :: proc(plug: ^sdk.PluginController) {
 				if sdk.ui_box(ui, {dir = .Vertical, padding = sdk.ui_pad(12), gap = 8, align_x = .Center}) {
 					sdk.ui_label(ui, "Arpeggio")
 					if sdk.ui_panel(ui, {gap = 10}) {
-						sdk.ui_knob_param_labeled(ui, Param.ArpRate)
-						sdk.ui_knob_param_labeled(ui, Param.ArpStep1)
-						sdk.ui_knob_param_labeled(ui, Param.ArpStep2)
+						sdk.ui_knob(ui, Param.ArpRate)
+						sdk.ui_knob(ui, Param.ArpStep1)
+						sdk.ui_knob(ui, Param.ArpStep2)
 					}
 				}
 				sdk.ui_spacer(ui)
 				if sdk.ui_box(ui, {dir = .Vertical, padding = sdk.ui_pad(12), gap = 8, align_x = .Center}) {
 					sdk.ui_label(ui, "Vibrato")
 					if sdk.ui_panel(ui, {gap = 10}) {
-						sdk.ui_knob_param_labeled(ui, Param.VibDepth)
-						sdk.ui_knob_param_labeled(ui, Param.VibSpeed)
-						sdk.ui_knob_param_labeled(ui, Param.VibDelay)
+						sdk.ui_knob(ui, Param.VibDepth)
+						sdk.ui_knob(ui, Param.VibSpeed)
+						sdk.ui_knob(ui, Param.VibDelay)
 					}
 				}
 				sdk.ui_spacer(ui)
 				if sdk.ui_box(ui, {dir = .Vertical, padding = sdk.ui_pad(12), gap = 8, align_x = .Center}) {
 					sdk.ui_label(ui, "Tune")
 					if sdk.ui_panel(ui, {gap = 10}) {
-						sdk.ui_knob_param_labeled(ui, Param.Detune)
-						sdk.ui_knob_param_labeled(ui, Param.Machine)
+						sdk.ui_knob(ui, Param.Detune)
+						sdk.ui_knob(ui, Param.Machine)
 					}
 				}
 			}

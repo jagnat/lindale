@@ -640,22 +640,60 @@ _ui_button_content :: proc(ctx: ^UIContext, comp: ^Component, label: string, ico
 	comp.paint_args = {text = label, text_size = size, icon = icon}
 }
 
-// on while held, the binding follows it
-ui_momentary :: proc(ctx: ^UIContext, label: string, binding: ToggleBinding = nil, icon := Icon{}, loc := #caller_location) -> (held: bool) {
+ui_momentary_button :: proc{ui_momentary_button_label, ui_momentary_button_param, ui_momentary_button_binding}
+
+// on while held, no binding
+ui_momentary_button_label :: proc(ctx: ^UIContext, label: string, icon := Icon{}, loc := #caller_location) -> (held: bool) {
 	comp := ui_open_component(ctx, loc)
 	sig := ui_signal(ctx, comp)
 	held = sig.dragging || sig.pressed
-	switch v in binding {
-	case ToggleBoolBinding:
-		v.val^ = held
-	case ParamBinding:
-		if sig.pressed {
-			_ui_param_edit_begin(ctx, v.param_idx, sig.key, reset_to_zero = true)
-			param_set_normalized(ctx.plugin, v.param_idx, 1)
+	_ui_button_content(ctx, comp, label, icon)
+	comp.paint_args.value = 1 if held else 0
+	comp.paint_args.value_t = ui_animate(ctx, ui_salt_key(comp.id, _SALT_VALUE_ANIM), comp.paint_args.value, 18)
+	ui_set_painter(comp, &ui_theme(ctx).button, paint_momentary)
+	ui_close_component(ctx)
+	return
+}
+
+ui_momentary_button_param :: proc(ctx: ^UIContext, param: $P, label := "", icon := Icon{}, loc := #caller_location) -> (held: bool) where intrinsics.type_is_enum(P) || P == ParamIndex {
+	idx := ParamIndex(param)
+	_ui_push_key_raw(ctx, u64(idx))
+	defer ui_pop_key(ctx)
+	lbl := label if label != "" else param_desc(ctx.plugin, idx).name
+	return ui_momentary_button_binding(ctx, bind_param(ctx.plugin, idx), lbl, icon, loc)
+}
+
+ui_momentary_button_binding :: proc(ctx: ^UIContext, bind: Binding, label := "", icon := Icon{}, loc := #caller_location) -> (held: bool) {
+	b_val := bind
+	comp := ui_open_component(ctx, loc)
+	sig := ui_signal(ctx, comp)
+	if sig.hovered || sig.dragging {
+		if p, ok := b_val.param.?; ok && ctx.plugin != nil {
+			if desc := param_desc(ctx.plugin, p); desc.description != "" do ctx.hover_help = desc.description
 		}
-		if sig.released do _ui_param_edit_end_owner(ctx, sig.key)
+	}
+	if !b_val.read_only {
+		held = sig.dragging || sig.pressed
+		if sig.pressed {
+			if p, ok := b_val.param.?; ok {
+				_ui_param_edit_begin(ctx, p, sig.key, reset_to_zero = true)
+				b_val.set(&b_val, 1)
+			} else {
+				if b_val.begin != nil do b_val.begin(&b_val)
+				b_val.set(&b_val, 1)
+			}
+		}
+		if sig.released {
+			if _, ok := b_val.param.?; ok {
+				_ui_param_edit_end_owner(ctx, sig.key)
+			} else {
+				b_val.set(&b_val, 0)
+				if b_val.end != nil do b_val.end(&b_val)
+			}
+		}
 	}
 	_ui_button_content(ctx, comp, label, icon)
+	if b_val.read_only do comp.paint_args.state += {.ReadOnly}
 	comp.paint_args.value = 1 if held else 0
 	comp.paint_args.value_t = ui_animate(ctx, ui_salt_key(comp.id, _SALT_VALUE_ANIM), comp.paint_args.value, 18)
 	ui_set_painter(comp, &ui_theme(ctx).button, paint_momentary)
@@ -678,20 +716,106 @@ ui_selectable :: proc(ctx: ^UIContext, label: string, selected: bool, loc := #ca
 	return
 }
 
-ui_slider :: proc(ctx: ^UIContext, binding: ValueBinding, orientation: Orientation = .Vertical, loc := #caller_location) {
+_ui_binding_readout :: proc(ctx: ^UIContext, bind: ^Binding, text_align := AlignX.Center) {
+	if bind.format == nil do return
+	t := ui_theme(ctx)
+	size := _text_size(t, .Value)
+	buf: [64]u8
+	cur := ui_fmt(ctx, "%s", bind.format(bind, bind.get(bind), buf[:]))
+	max_w := draw_measure_text(ctx.plugin.draw, cur, size).x
+	if len(bind.labels) > 0 {
+		for l in bind.labels do max_w = math.max(max_w, draw_measure_text(ctx.plugin.draw, l, size).x)
+	} else {
+		lo := bind.format(bind, 0, buf[:])
+		max_w = math.max(max_w, draw_measure_text(ctx.plugin.draw, lo, size).x)
+		hi := bind.format(bind, 1, buf[:])
+		max_w = math.max(max_w, draw_measure_text(ctx.plugin.draw, hi, size).x)
+	}
+	ui_set_next_w(ctx, ui_fixed(max_w))
+	ui_label(ctx, cur, .Value, text_align)
+}
+
+_ControlDecor :: struct {
+	label: string,
+	lpos, vpos: LabelPos,
+	wrapped: bool,
+	horiz: bool,
+}
+
+_ui_decor_begin :: proc(
+	ctx: ^UIContext,
+	bind: ^Binding,
+	label: string,
+	default_label_pos: LabelPos,
+	auto_label: bool,
+	allow_value: bool,
+	bubble_only: bool,
+	wrapper_w: Maybe(AxisSizing),
+	wrapper_h: Maybe(AxisSizing),
+	loc: runtime.Source_Code_Location,
+) -> _ControlDecor {
+	t := ui_theme(ctx)
+	lbl := label
+	if auto_label && lbl == "" && t.label_pos != .None {
+		if p, ok := bind.param.?; ok && ctx.plugin != nil do lbl = param_desc(ctx.plugin, p).name
+	}
+	lpos := t.label_pos
+	if lbl != "" && (lpos == .None || lpos == .Bubble) do lpos = default_label_pos
+	if lbl == "" do lpos = .None
+	vpos := t.value_pos if allow_value else .None
+	if bubble_only && vpos != .Bubble do vpos = .None
+
+	has_outer := lpos != .None || (vpos != .None && vpos != .Bubble)
+	horiz := (lpos == .Left || lpos == .Right || vpos == .Left || vpos == .Right) && lpos != .Above && lpos != .Below && vpos != .Above && vpos != .Below
+	d := _ControlDecor{label = lbl, lpos = lpos, vpos = vpos, wrapped = has_outer, horiz = horiz}
+	if has_outer {
+		lay := Layout{dir = .Horizontal if horiz else .Vertical, gap = t.gap}
+		if horiz {
+			lay.align_y = .Center
+		} else {
+			lay.align_x = .Center
+		}
+		if w, ok := wrapper_w.?; ok do lay.w = w
+		if h, ok := wrapper_h.?; ok do lay.h = h
+		_ui_open_composite(ctx, lay, loc)
+		if lpos == .Above || lpos == .Left do ui_label(ctx, lbl)
+		if vpos == .Above || vpos == .Left do _ui_binding_readout(ctx, bind, .Left if horiz else .Center)
+	}
+	return d
+}
+
+_ui_decor_end :: proc(ctx: ^UIContext, d: _ControlDecor, bind: ^Binding, ctrl: ^Component, sig: Signal) {
+	if d.wrapped {
+		if d.lpos == .Below || d.lpos == .Right do ui_label(ctx, d.label)
+		if d.vpos == .Below || d.vpos == .Right do _ui_binding_readout(ctx, bind, .Right if d.horiz else .Center)
+		ui_close_component(ctx)
+	}
+	if d.vpos == .Bubble && sig.dragging do _ui_value_bubble(ctx, ctrl, bind)
+	ctx.last_signal = sig
+	ctx.last_comp = ctrl
+}
+
+ui_slider :: proc{ui_slider_param, ui_slider_binding}
+
+ui_slider_param :: proc(ctx: ^UIContext, param: $P, orientation := Orientation.Vertical, label := "", loc := #caller_location) -> (changed: bool) where intrinsics.type_is_enum(P) || P == ParamIndex {
+	idx := ParamIndex(param)
+	_ui_push_key_raw(ctx, u64(idx))
+	defer ui_pop_key(ctx)
+	return ui_slider_binding(ctx, bind_param(ctx.plugin, idx), orientation, label, loc)
+}
+
+ui_slider_binding :: proc(ctx: ^UIContext, bind: Binding, orientation := Orientation.Vertical, label := "", loc := #caller_location) -> (changed: bool) {
+	b_val := bind
+	def_lpos := LabelPos.Below if orientation == .Vertical else .Left
+	ww := Maybe(AxisSizing)(ui_grow()) if orientation == .Horizontal else nil
+	wh := Maybe(AxisSizing)(ui_grow()) if orientation == .Vertical else nil
+	d := _ui_decor_begin(ctx, &b_val, label, def_lpos, true, true, false, ww, wh, loc)
 	comp := ui_open_component(ctx, loc)
 	sig := ui_signal(ctx, comp)
 	t := ui_theme(ctx)
 	thumb_w := _painter_size(&t.slider, DEFAULT_THEME.slider.size).x
-	if _ui_value_drag(ctx, sig, binding) {
-		r := comp.retained.rect
-		if orientation == .Vertical {
-			if range := r.h - thumb_w; range > 0 do _binding_set_norm(ctx, binding, clamp(1 - (sig.local.y - thumb_w / 2) / range, 0, 1))
-		} else {
-			if range := r.w - thumb_w; range > 0 do _binding_set_norm(ctx, binding, clamp((sig.local.x - thumb_w / 2) / range, 0, 1))
-		}
-	}
-	_ui_value_drag_end(ctx, sig, binding)
+	changed = ui_edit_value(ctx, sig, &b_val, {orientation = orientation, mode = .Absolute, inset = thumb_w * 0.5})
+	sig.changed = changed
 	if orientation == .Vertical {
 		comp.layout.w = ui_fixed(thumb_w)
 		comp.layout.h = ui_grow(min = 200, max = 500)
@@ -699,38 +823,18 @@ ui_slider :: proc(ctx: ^UIContext, binding: ValueBinding, orientation: Orientati
 		comp.layout.w = ui_grow(min = 100, max = 500)
 		comp.layout.h = ui_fixed(thumb_w)
 	}
-	comp.paint_args = {value = _binding_get_norm(ctx, binding), orientation = orientation}
+	comp.paint_args.value = b_val.get(&b_val)
+	comp.paint_args.orientation = orientation
+	comp.paint_args.steps = b_val.steps
 	ui_set_painter(comp, &t.slider, paint_slider)
 	ui_close_component(ctx)
+	_ui_decor_end(ctx, d, &b_val, comp, sig)
+	return
 }
 
 _ui_open_composite :: proc(ctx: ^UIContext, layout: Layout, loc := #caller_location) {
 	comp := ui_open_component(ctx, loc)
 	comp.layout = layout
-}
-
-ui_slider_param_labeled :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
-	param_idx := ParamIndex(param)
-	desc := param_desc(ctx.plugin, param_idx)
-	_ui_push_key_raw(ctx, u64(param_idx))
-	defer ui_pop_key(ctx)
-	_ui_open_composite(ctx, {dir = .Vertical, h = ui_grow(), gap = 5, align_x = .Center}, loc)
-	ui_value_readout(ctx, ParamBinding{param_idx})
-	ui_slider(ctx, ParamBinding{param_idx})
-	ui_label(ctx, desc.name)
-	ui_close_component(ctx)
-}
-
-ui_slider_h_param_labeled :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
-	param_idx := ParamIndex(param)
-	desc := param_desc(ctx.plugin, param_idx)
-	_ui_push_key_raw(ctx, u64(param_idx))
-	defer ui_pop_key(ctx)
-	_ui_open_composite(ctx, {w = ui_grow(), gap = 5, align_y = .Center}, loc)
-	ui_label(ctx, desc.name)
-	ui_slider(ctx, ParamBinding{param_idx}, orientation = .Horizontal)
-	ui_value_readout(ctx, ParamBinding{param_idx}, text_align = .Right)
-	ui_close_component(ctx)
 }
 
 PopoverState :: struct {
@@ -1251,53 +1355,90 @@ ui_led :: proc(ctx: ^UIContext, on: bool, loc := #caller_location) {
 	ui_close_component(ctx)
 }
 
-ui_toggle :: proc(ctx: ^UIContext, binding: ToggleBinding, loc := #caller_location) {
-	comp := ui_open_component(ctx, loc)
-	on: bool
-	switch v in binding {
-	case ToggleBoolBinding: on = v.val^
-	case ParamBinding: on = param_get_normalized(ctx.plugin, v.param_idx) >= 0.5
-	}
-	if ui_signal(ctx, comp).clicked {
-		on = !on
-		switch v in binding {
-		case ToggleBoolBinding:
-			v.val^ = on
-		case ParamBinding:
-			param_begin_edit(ctx.plugin, v.param_idx)
-			param_set_normalized(ctx.plugin, v.param_idx, 1 if on else 0)
-			param_end_edit(ctx.plugin, v.param_idx)
-		}
-	}
+ui_toggle :: proc{ui_toggle_param, ui_toggle_binding}
+
+ui_toggle_param :: proc(ctx: ^UIContext, param: $P, label := "", loc := #caller_location) -> (changed: bool) where intrinsics.type_is_enum(P) || P == ParamIndex {
+	idx := ParamIndex(param)
+	_ui_push_key_raw(ctx, u64(idx))
+	defer ui_pop_key(ctx)
+	return ui_toggle_binding(ctx, bind_param(ctx.plugin, idx), label, loc)
+}
+
+ui_toggle_binding :: proc(ctx: ^UIContext, bind: Binding, label := "", loc := #caller_location) -> (changed: bool) {
+	b_val := bind
 	t := ui_theme(ctx)
 	size := _painter_size(&t.toggle, DEFAULT_THEME.toggle.size)
-	comp.layout.w = ui_fixed(size.x)
-	comp.layout.h = ui_fixed(size.y)
-	comp.paint_args.value = 1 if on else 0
-	comp.paint_args.value_t = ui_animate(ctx, ui_salt_key(comp.id, _SALT_VALUE_ANIM), comp.paint_args.value, 18)
-	ui_set_painter(comp, &t.toggle, paint_toggle)
+	comp := ui_open_component(ctx, loc)
+	sig := ui_signal(ctx, comp)
+	if sig.hovered {
+		if p, ok := b_val.param.?; ok && ctx.plugin != nil {
+			if desc := param_desc(ctx.plugin, p); desc.description != "" do ctx.hover_help = desc.description
+		}
+	}
+	on := b_val.get(&b_val) >= 0.5
+	if !b_val.read_only && sig.clicked {
+		on = !on
+		next := f32(1) if on else 0
+		if p, ok := b_val.param.?; ok {
+			_ui_param_edit_begin(ctx, p, sig.key)
+			b_val.set(&b_val, next)
+			_ui_param_edit_end_owner(ctx, sig.key)
+		} else {
+			if b_val.begin != nil do b_val.begin(&b_val)
+			b_val.set(&b_val, next)
+			if b_val.end != nil do b_val.end(&b_val)
+		}
+		changed = true
+		sig.changed = true
+	}
+	val_t := ui_animate(ctx, ui_salt_key(comp.id, _SALT_VALUE_ANIM), 1 if on else 0, 18)
+	if label != "" {
+		comp.layout = {dir = .Horizontal, gap = t.gap * 1.5, align_y = .Center}
+		sw := ui_open_component(ctx)
+		sw.layout.w = ui_fixed(size.x)
+		sw.layout.h = ui_fixed(size.y)
+		sw.paint_args.value = 1 if on else 0
+		sw.paint_args.value_t = val_t
+		sw.paint_args.hover_t = comp.retained.hover_t
+		sw.paint_args.active_t = comp.retained.active_t
+		if sig.hovered do sw.paint_args.state += {.Hover}
+		if sig.dragging do sw.paint_args.state += {.Active}
+		if b_val.read_only do sw.paint_args.state += {.ReadOnly}
+		ui_set_painter(sw, &t.toggle, paint_toggle)
+		ui_close_component(ctx)
+		ui_label(ctx, label)
+	} else {
+		comp.layout.w = ui_fixed(size.x)
+		comp.layout.h = ui_fixed(size.y)
+		comp.paint_args.value = 1 if on else 0
+		comp.paint_args.value_t = val_t
+		if b_val.read_only do comp.paint_args.state += {.ReadOnly}
+		ui_set_painter(comp, &t.toggle, paint_toggle)
+	}
 	ui_close_component(ctx)
+	ctx.last_signal = sig
+	ctx.last_comp = comp
+	return
 }
 
-ui_toggle_param_labeled :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
-	param_idx := ParamIndex(param)
-	desc := param_desc(ctx.plugin, param_idx)
-	_ui_push_key_raw(ctx, u64(param_idx))
+ui_knob :: proc{ui_knob_param, ui_knob_binding}
+
+ui_knob_param :: proc(ctx: ^UIContext, param: $P, label := "", loc := #caller_location) -> (changed: bool) where intrinsics.type_is_enum(P) || P == ParamIndex {
+	idx := ParamIndex(param)
+	_ui_push_key_raw(ctx, u64(idx))
 	defer ui_pop_key(ctx)
-	_ui_open_composite(ctx, {gap = 6}, loc)
-	ui_toggle(ctx, ParamBinding{param_idx})
-	ui_label(ctx, desc.name)
-	ui_close_component(ctx)
+	return ui_knob_binding(ctx, bind_param(ctx.plugin, idx), label, loc)
 }
 
-// steps are intervals, 0 takes the param's step count
-ui_knob :: proc(ctx: ^UIContext, binding: ValueBinding, steps := 0, loc := #caller_location) {
+ui_knob_binding :: proc(ctx: ^UIContext, bind: Binding, label := "", loc := #caller_location) -> (changed: bool) {
+	b_val := bind
+	d := _ui_decor_begin(ctx, &b_val, label, .Below, true, true, false, nil, nil, loc)
 	comp := ui_open_component(ctx, loc)
 	sig := ui_signal(ctx, comp)
 	t := ui_theme(ctx)
-	steps := steps if steps > 0 else _binding_steps(ctx, binding)
-	_ui_vertical_drag(ctx, sig, binding, steps)
-	comp.paint_args.steps = steps
+	changed = ui_edit_value(ctx, sig, &b_val)
+	sig.changed = changed
+	comp.paint_args.steps = b_val.steps
 	size := t.knob.size
 	if fs, ok := t.knob.params.(Filmstrip); ok && size == {} && fs.frames > 0 {
 		size = image_size(ctx.plugin, fs.image)
@@ -1310,21 +1451,11 @@ ui_knob :: proc(ctx: ^UIContext, binding: ValueBinding, steps := 0, loc := #call
 	if size == {} do size = _DEFAULT_KNOB_SIZE
 	comp.layout.w = ui_fixed(size.x)
 	comp.layout.h = ui_fixed(size.y)
-	comp.paint_args.value = _binding_get_norm(ctx, binding)
+	comp.paint_args.value = b_val.get(&b_val)
 	ui_set_painter(comp, &t.knob, paint_knob)
 	ui_close_component(ctx)
-}
-
-ui_knob_param_labeled :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
-	param_idx := ParamIndex(param)
-	desc := param_desc(ctx.plugin, param_idx)
-	_ui_push_key_raw(ctx, u64(param_idx))
-	defer ui_pop_key(ctx)
-	_ui_open_composite(ctx, {dir = .Vertical, gap = 4, align_x = .Center}, loc)
-	ui_label(ctx, desc.name)
-	ui_knob(ctx, ParamBinding{param_idx})
-	ui_value_readout(ctx, ParamBinding{param_idx})
-	ui_close_component(ctx)
+	_ui_decor_end(ctx, d, &b_val, comp, sig)
+	return
 }
 
 // format is for float bindings
@@ -1623,13 +1754,26 @@ paint_slider :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	t, pt := p.theme, p.painter
 	length := p.size.y if p.orientation == .Vertical else p.size.x
 	thumb := math.min(_painter_size(pt, DEFAULT_THEME.slider.size).x, length)
-	pos := p.value * (length - thumb)
-	draw_rect(d, _slider_rect(p, thumb / 2, length - thumb, RAIL_W), {
+	travel := length - thumb
+	pos := p.value * travel
+	draw_rect(d, _slider_rect(p, thumb / 2, travel, RAIL_W), {
 		fill = paint_color(t, pt, .Track, t.accent),
 		border = paint_color(t, pt, .Border, t.accent),
 		border_width = 0.8,
 	}, RAIL_W / 2)
-	if pos > 0 do draw_rect(d, _slider_rect(p, thumb / 2, pos, RAIL_W), {fill = paint_color(t, pt, .Fill, t.accent)}, RAIL_W / 2)
+	fill := paint_color(t, pt, .Fill, t.accent)
+	if .Bipolar in p.state {
+		mid := travel * 0.5
+		lo, hi := min(mid, pos), max(mid, pos)
+		if hi - lo > 0.5 do draw_rect(d, _slider_rect(p, thumb / 2 + lo, hi - lo, RAIL_W), {fill = fill}, RAIL_W / 2)
+	} else if pos > 0 {
+		draw_rect(d, _slider_rect(p, thumb / 2, pos, RAIL_W), {fill = fill}, RAIL_W / 2)
+	}
+	if .Modulated in p.state {
+		mpos := p.mod_value * travel
+		lo, hi := min(pos, mpos), max(pos, mpos)
+		if hi - lo > 0.5 do draw_rect(d, _slider_rect(p, thumb / 2 + lo, hi - lo, RAIL_W), {fill = t.text}, RAIL_W / 2)
+	}
 	draw_rect(d, _slider_rect(p, pos, thumb, thumb), {
 		fill = _paint_state_fill(p, t.accent),
 		border = paint_color(t, pt, .FillActive, t.accent),
@@ -1645,7 +1789,16 @@ paint_knob :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	radius := min(p.size.x, p.size.y) * 0.5 - arc.arc_width
 	draw_arc(d, center, radius, arc.start_angle, arc.start_angle + arc.sweep, arc.track_width, {fill = paint_color(t, pt, .Track, t.accent)})
 	angle := arc.start_angle + p.value * arc.sweep
-	if p.value > 0.001 do draw_arc(d, center, radius, arc.start_angle, angle, arc.arc_width, {fill = color})
+	if .Bipolar in p.state {
+		mid := arc.start_angle + arc.sweep * 0.5
+		if abs(angle - mid) > 0.005 do draw_arc(d, center, radius, min(mid, angle), max(mid, angle), arc.arc_width, {fill = color})
+	} else if p.value > 0.001 {
+		draw_arc(d, center, radius, arc.start_angle, angle, arc.arc_width, {fill = color})
+	}
+	if .Modulated in p.state {
+		mod_angle := arc.start_angle + p.mod_value * arc.sweep
+		if abs(mod_angle - angle) > 0.005 do draw_arc(d, center, radius, min(angle, mod_angle), max(angle, mod_angle), arc.arc_width * 0.65, {fill = t.text})
+	}
 	dir := Vec2f{math.cos(angle), math.sin(angle)}
 	draw_line(d, center + dir * 2, center + dir * (radius - arc.arc_width - 4), arc.track_width, {fill = color})
 	if p.steps < 1 || p.steps > 24 || radius <= arc.arc_width do return

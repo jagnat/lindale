@@ -136,11 +136,14 @@ delay_process_audio :: proc(plug: ^sdk.PluginProcessor) {
 
 delay_draw :: proc(plug: ^sdk.PluginController) {
 	if sdk.ui_frame_scoped(plug.ui) {
+		t := sdk.ui_push_theme_scoped(plug.ui)
+		t.label_pos = .Above
+		t.value_pos = .Below
 		if sdk.ui_box(plug.ui, {w = sdk.ui_grow(), h = sdk.ui_grow(), padding = sdk.ui_pad(10), gap = 10}) {
-			sdk.ui_knob_param_labeled(plug.ui, Param.DelayTime)
-			sdk.ui_knob_param_labeled(plug.ui, Param.Feedback)
-			sdk.ui_knob_param_labeled(plug.ui, Param.Mix)
-			sdk.ui_knob_param_labeled(plug.ui, Param.Gain)
+			sdk.ui_knob(plug.ui, Param.DelayTime)
+			sdk.ui_knob(plug.ui, Param.Feedback)
+			sdk.ui_knob(plug.ui, Param.Mix)
+			sdk.ui_knob(plug.ui, Param.Gain)
 		}
 	}
 }

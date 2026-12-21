@@ -496,28 +496,34 @@ synth_draw :: proc(plug: ^sdk.PluginController) {
 	}
 
 	if sdk.ui_frame_scoped(plug.ui) {
+		t := sdk.ui_push_theme_scoped(plug.ui)
+		t.label_pos = .Above
+		t.value_pos = .Below
 		if sdk.ui_box(plug.ui, {dir = .Vertical, w = sdk.ui_grow(), h = sdk.ui_grow(), padding = sdk.ui_pad(10), gap = 40}) {
 			// Envelope params
 			if sdk.ui_panel(plug.ui, {w = sdk.ui_grow(), gap = 6}) {
-				sdk.ui_knob_param_labeled(plug.ui, Param.Attack)
-				sdk.ui_knob_param_labeled(plug.ui, Param.Decay)
-				sdk.ui_knob_param_labeled(plug.ui, Param.Sustain)
-				sdk.ui_knob_param_labeled(plug.ui, Param.Release)
-				sdk.ui_knob_param_labeled(plug.ui, Param.Gain)
+				sdk.ui_knob(plug.ui, Param.Attack)
+				sdk.ui_knob(plug.ui, Param.Decay)
+				sdk.ui_knob(plug.ui, Param.Sustain)
+				sdk.ui_knob(plug.ui, Param.Release)
+				sdk.ui_knob(plug.ui, Param.Gain)
 			}
 			// Oscillator param
 			if sdk.ui_panel(plug.ui, {w = sdk.ui_grow(), h = sdk.ui_grow(), gap = 10}) {
-				sdk.ui_knob_param_labeled(plug.ui, Param.Osc1Wave)
-				sdk.ui_knob_param_labeled(plug.ui, Param.Osc2Wave)
-				sdk.ui_knob_param_labeled(plug.ui, Param.OscMix)
-				sdk.ui_knob_param_labeled(plug.ui, Param.Osc2Det)
+				sdk.ui_knob(plug.ui, Param.Osc1Wave)
+				sdk.ui_knob(plug.ui, Param.Osc2Wave)
+				sdk.ui_knob(plug.ui, Param.OscMix)
+				sdk.ui_knob(plug.ui, Param.Osc2Det)
 			}
 			sdk.ui_canvas(plug.ui, scope_draw, &fft_data)
 			
 			// Arp controls
 			if sdk.ui_panel(plug.ui, {dir = .Vertical, w = sdk.ui_grow(), gap = 6}) {
-				sdk.ui_toggle_param_labeled(plug.ui, Param.ArpOn)
-				sdk.ui_slider_h_param_labeled(plug.ui, Param.ArpRate)
+				sdk.ui_toggle(plug.ui, Param.ArpOn, "Arp On")
+				ht := sdk.ui_push_theme_scoped(plug.ui)
+				ht.label_pos = .Left
+				ht.value_pos = .Right
+				sdk.ui_slider(plug.ui, Param.ArpRate, .Horizontal)
 			}
 		}
 	}

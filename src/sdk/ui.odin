@@ -67,6 +67,8 @@ painter_params :: proc(p: ^Painter, $T: typeid) -> ^T {
 AlignX :: enum { Left, Center, Right, }
 AlignY :: enum { Top, Center, Bottom, }
 
+LabelPos :: enum { None, Above, Below, Left, Right, Bubble } // Bubble valid on value_pos
+
 WidgetState :: enum { Hover, Active, Open, Selected, Disabled, ReadOnly, Bipolar, Modulated }
 
 DragMode :: enum { Relative, Absolute }
@@ -177,6 +179,8 @@ Theme :: struct {
 	control_h: f32,
 	text_style: [TextRole]TextStyle,
 	text_role: TextRole,
+	label_pos: LabelPos,
+	value_pos: LabelPos,
 	edit_settings: WidgetEditSettings,
 
 	panel, popup, label, button, knob, slider, toggle: Painter,
