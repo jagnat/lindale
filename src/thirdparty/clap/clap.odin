@@ -10,19 +10,61 @@ FEATURE_AUDIO_EFFECT :: "audio-effect"
 FEATURE_NOTE_EFFECT :: "note-effect"
 FEATURE_NOTE_DETECTOR :: "note-detector"
 FEATURE_ANALYZER :: "analyzer"
+FEATURE_SYNTHESIZER :: "synthesizer"
+FEATURE_SAMPLER :: "sampler"
+FEATURE_DRUM :: "drum"
+FEATURE_DRUM_MACHINE :: "drum-machine"
+FEATURE_FILTER :: "filter"
+FEATURE_PHASER :: "phaser"
+FEATURE_EQUALIZER :: "equalizer"
+FEATURE_DEESSER :: "de-esser"
+FEATURE_PHASE_VOCODER :: "phase-vocoder"
+FEATURE_GRANULAR :: "granular"
+FEATURE_FREQUENCY_SHIFTER :: "frequency-shifter"
+FEATURE_PITCH_SHIFTER :: "pitch-shifter"
+FEATURE_DISTORTION :: "distortion"
+FEATURE_TRANSIENT_SHAPER :: "transient-shaper"
+FEATURE_COMPRESSOR :: "compressor"
+FEATURE_EXPANDER :: "expander"
+FEATURE_GATE :: "gate"
+FEATURE_LIMITER :: "limiter"
+FEATURE_FLANGER :: "flanger"
+FEATURE_CHORUS :: "chorus"
+FEATURE_DELAY :: "delay"
+FEATURE_REVERB :: "reverb"
+FEATURE_TREMOLO :: "tremolo"
+FEATURE_GLITCH :: "glitch"
+FEATURE_UTILITY :: "utility"
+FEATURE_PITCH_CORRECTION :: "pitch-correction"
+FEATURE_RESTORATION :: "restoration"
+FEATURE_MULTI_EFFECTS :: "multi-effects"
+FEATURE_MIXING :: "mixing"
+FEATURE_MASTERING :: "mastering"
+FEATURE_MONO :: "mono"
+FEATURE_STEREO :: "stereo"
+FEATURE_SURROUND :: "surround"
+FEATURE_AMBISONIC :: "ambisonic"
 
 BeatTime :: i64
 SecTime :: i64
+BEATTIME_FACTOR :: i64(1) << 31
+SECTIME_FACTOR :: i64(1) << 31
 
 ClapId :: u32
+INVALID_ID :: max(ClapId)
 
 NAME_SIZE :: 256
+PATH_SIZE :: 1024
 
 ClapVersion :: struct {
 	major, minor, revision: u32,
 }
 
 VERSION :: ClapVersion{1, 2, 9}
+
+version_is_compatible :: proc "contextless" (v: ClapVersion) -> bool {
+	return v.major >= 1
+}
 
 // DLL needs to export one of these
 // named `clap_entry`
@@ -76,8 +118,8 @@ Process :: struct {
 	frames_count: u32,
 	transport: ^EventTransport,
 
-	audio_inputs: ^AudioBuffer,
-	audio_outputs: ^AudioBuffer,
+	audio_inputs: [^]AudioBuffer,
+	audio_outputs: [^]AudioBuffer,
 	audio_inputs_count: u32,
 	audio_outputs_count: u32,
 
@@ -120,6 +162,8 @@ EventFlags :: enum u32 {
 	DONT_RECORD = 1,
 }
 EventFlagSet :: bit_set[EventFlags; u32]
+
+CORE_EVENT_SPACE_ID :: 0
 
 EventHeader :: struct {
 	size: u32,
@@ -186,7 +230,7 @@ EventParamMod :: struct {
 	channel: i16,
 	key: i16,
 
-	value: f64,
+	amount: f64,
 }
 
 EventParamGesture :: struct {
@@ -279,4 +323,14 @@ PluginFactory :: struct {
 	get_plugin_count: proc "system" (factory: ^PluginFactory) -> u32,
 	get_plugin_descriptor: proc "system" (factory: ^PluginFactory, idx: u32) -> ^PluginDescriptor,
 	create_plugin: proc "system" (factory: ^PluginFactory, host: ^Host, plugin_id: cstring) -> ^Plugin,
+}
+
+IStream :: struct {
+	ctx: rawptr,
+	read: proc "system" (stream: ^IStream, buffer: rawptr, size: u64) -> i64,
+}
+
+OStream :: struct {
+	ctx: rawptr,
+	write: proc "system" (stream: ^OStream, buffer: rawptr, size: u64) -> i64,
 }
