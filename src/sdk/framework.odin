@@ -380,7 +380,8 @@ state_get :: proc(plug: ^PluginController, key: string) -> []u8 {
 
 param_desc :: proc(plug: ^PluginController, param: $P) -> b.ParamDescriptor where intrinsics.type_is_enum(P) || P == ParamIndex {
 	idx := ParamIndex(param)
-	live := plugin_api().get_plugin_descriptor().params
+	live: []b.ParamDescriptor
+	if api := plugin_api(); api.get_plugin_descriptor != nil do live = api.get_plugin_descriptor().params
 	if plug == nil || plug.host == nil || len(plug.host.param_descs) == 0 do return live[idx]
 	d := plug.host.param_descs[idx]
 	return b.param_desc_merge_hot(d, live[idx]) if int(idx) < len(live) else d

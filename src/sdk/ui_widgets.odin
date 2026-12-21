@@ -4,6 +4,8 @@ import "base:intrinsics"
 import "base:runtime"
 import "core:fmt"
 import "core:math"
+import "core:strconv"
+import "core:strings"
 import "core:testing"
 import b "../bridge"
 
@@ -39,6 +41,294 @@ ToggleBoolBinding :: struct {
 ToggleBinding :: union {
 	ToggleBoolBinding,
 	ParamBinding,
+}
+
+Scale :: enum { Linear, Log, DB }
+
+BINDING_DATA_SIZE :: 48
+
+Binding :: struct #align(16) {
+	data: [BINDING_DATA_SIZE]u8,
+	get: proc(b: ^Binding) -> f32, // normalized 0..1
+	set: proc(b: ^Binding, norm: f32),
+	begin, end: proc(b: ^Binding), // nil for non-params
+	format: proc(b: ^Binding, norm: f32, buf: []u8) -> string,
+	parse: proc(b: ^Binding, text: string) -> (norm: f32, ok: bool),
+	param: Maybe(ParamIndex),
+	labels: []string,
+	steps: int, // 0 = continuous
+	default_value: f32, // normalized 0..1
+	bipolar: bool,
+	read_only: bool,
+}
+
+bind_data :: proc(b: ^Binding, $T: typeid) -> ^T {
+	#assert(size_of(T) <= BINDING_DATA_SIZE)
+	#assert(align_of(T) <= 16)
+	return (^T)(&b.data[0])
+}
+
+BindF32Data :: struct {
+	val: ^f32,
+	min, max: f32,
+	scale: Scale,
+	format: string,
+}
+
+BindIntData :: struct {
+	val: ^int,
+	min, max: int,
+}
+
+BindBoolData :: struct {
+	val: ^bool,
+}
+
+BindParamData :: struct {
+	plug: ^PluginController,
+	idx: ParamIndex,
+}
+
+_scale_to_norm :: proc(v, min_v, max_v: f32, scale: Scale) -> f32 {
+	if max_v <= min_v do return 0
+	switch scale {
+	case .Linear:
+		return clamp((v - min_v) / (max_v - min_v), 0, 1)
+	case .Log:
+		if min_v <= 0 do return clamp((v - min_v) / (max_v - min_v), 0, 1)
+		return clamp(math.ln(clamp(v, min_v, max_v) / min_v) / math.ln(max_v / min_v), 0, 1)
+	case .DB:
+		t := clamp((v - min_v) / (max_v - min_v), 0, 1)
+		return t * t
+	}
+	return 0
+}
+
+_scale_from_norm :: proc(norm, min_v, max_v: f32, scale: Scale) -> f32 {
+	n := clamp(norm, 0, 1)
+	if max_v <= min_v do return min_v
+	switch scale {
+	case .Linear:
+		return min_v + n * (max_v - min_v)
+	case .Log:
+		if min_v <= 0 do return min_v + n * (max_v - min_v)
+		return min_v * math.pow(max_v / min_v, n)
+	case .DB:
+		return min_v + math.sqrt(n) * (max_v - min_v)
+	}
+	return min_v
+}
+
+_parse_leading_f32 :: proc(text: string) -> (f32, bool) {
+	s := strings.trim_space(text)
+	if len(s) == 0 do return 0, false
+	end := 0
+	for end < len(s) {
+		ch := s[end]
+		if (ch >= '0' && ch <= '9') || ch == '.' || ch == '-' || ch == '+' || ch == 'e' || ch == 'E' {
+			end += 1
+		} else {
+			break
+		}
+	}
+	if end == 0 do return 0, false
+	return strconv.parse_f32(s[:end])
+}
+
+bind_f32 :: proc(v: ^f32, min, max: f32, default_val: f32 = 0, scale := Scale.Linear, format := "%.2f") -> Binding {
+	out := Binding{
+		get = proc(bind: ^Binding) -> f32 {
+			d := bind_data(bind, BindF32Data)
+			return _scale_to_norm(d.val^, d.min, d.max, d.scale)
+		},
+		set = proc(bind: ^Binding, norm: f32) {
+			if bind.read_only do return
+			d := bind_data(bind, BindF32Data)
+			d.val^ = _scale_from_norm(norm, d.min, d.max, d.scale)
+		},
+		format = proc(bind: ^Binding, norm: f32, buf: []u8) -> string {
+			d := bind_data(bind, BindF32Data)
+			return fmt.bprintf(buf, d.format, _scale_from_norm(norm, d.min, d.max, d.scale))
+		},
+		parse = proc(bind: ^Binding, text: string) -> (f32, bool) {
+			d := bind_data(bind, BindF32Data)
+			val, ok := _parse_leading_f32(text)
+			if !ok do return 0, false
+			return _scale_to_norm(val, d.min, d.max, d.scale), true
+		},
+		default_value = _scale_to_norm(default_val, min, max, scale),
+		bipolar = min < 0 && max > 0,
+	}
+	bind_data(&out, BindF32Data)^ = {val = v, min = min, max = max, scale = scale, format = format}
+	return out
+}
+
+bind_int :: proc(v: ^int, min, max: int, default_val: int = 0, labels: []string = nil) -> Binding {
+	span := max - min if max > min else 0
+	out := Binding{
+		get = proc(bind: ^Binding) -> f32 {
+			d := bind_data(bind, BindIntData)
+			if d.max <= d.min do return 0
+			return clamp(f32(d.val^ - d.min) / f32(d.max - d.min), 0, 1)
+		},
+		set = proc(bind: ^Binding, norm: f32) {
+			if bind.read_only do return
+			d := bind_data(bind, BindIntData)
+			if d.max <= d.min {
+				d.val^ = d.min
+				return
+			}
+			d.val^ = clamp(d.min + int(math.round(clamp(norm, 0, 1) * f32(d.max - d.min))), d.min, d.max)
+		},
+		format = proc(bind: ^Binding, norm: f32, buf: []u8) -> string {
+			d := bind_data(bind, BindIntData)
+			idx := int(math.round(clamp(norm, 0, 1) * f32(d.max - d.min))) if d.max > d.min else 0
+			if idx >= 0 && idx < len(bind.labels) do return bind.labels[idx]
+			return fmt.bprintf(buf, "%d", d.min + idx)
+		},
+		parse = proc(bind: ^Binding, text: string) -> (f32, bool) {
+			d := bind_data(bind, BindIntData)
+			s := strings.trim_space(text)
+			for label, i in bind.labels {
+				if strings.equal_fold(s, label) {
+					return f32(i) / f32(d.max - d.min) if d.max > d.min else 0, true
+				}
+			}
+			val, ok := strconv.parse_int(s)
+			if !ok do return 0, false
+			if d.max <= d.min do return 0, true
+			return clamp(f32(val - d.min) / f32(d.max - d.min), 0, 1), true
+		},
+		labels = labels,
+		steps = span,
+		default_value = clamp(f32(default_val - min) / f32(span), 0, 1) if span > 0 else 0,
+		bipolar = min < 0 && max > 0,
+	}
+	bind_data(&out, BindIntData)^ = {val = v, min = min, max = max}
+	return out
+}
+
+bind_choice :: proc(v: ^int, labels: []string, default_val: int = 0) -> Binding {
+	return bind_int(v, 0, max(len(labels) - 1, 0), default_val, labels)
+}
+
+bind_bool :: proc(v: ^bool, default_val := false) -> Binding {
+	out := Binding{
+		get = proc(bind: ^Binding) -> f32 {
+			return 1 if bind_data(bind, BindBoolData).val^ else 0
+		},
+		set = proc(bind: ^Binding, norm: f32) {
+			if bind.read_only do return
+			bind_data(bind, BindBoolData).val^ = norm >= 0.5
+		},
+		format = proc(bind: ^Binding, norm: f32, buf: []u8) -> string {
+			return "On" if norm >= 0.5 else "Off"
+		},
+		parse = proc(bind: ^Binding, text: string) -> (f32, bool) {
+			s := strings.trim_space(text)
+			if strings.equal_fold(s, "on") || strings.equal_fold(s, "true") || s == "1" || strings.equal_fold(s, "yes") do return 1, true
+			if strings.equal_fold(s, "off") || strings.equal_fold(s, "false") || s == "0" || strings.equal_fold(s, "no") do return 0, true
+			return 0, false
+		},
+		steps = 1,
+		default_value = 1 if default_val else 0,
+	}
+	bind_data(&out, BindBoolData)^ = {val = v}
+	return out
+}
+
+bind_enum :: proc(v: ^$E, labels: []string = nil, default_val := E(0)) -> Binding where intrinsics.type_is_enum(E) {
+	EnumData :: struct { val: ^E }
+	lo :: int(min(E))
+	hi :: int(max(E))
+	span :: max(hi - lo, 0)
+	out := Binding{
+		get = proc(bind: ^Binding) -> f32 {
+			when span == 0 {
+				return 0
+			} else {
+				return clamp(f32(int(bind_data(bind, EnumData).val^) - lo) / f32(span), 0, 1)
+			}
+		},
+		set = proc(bind: ^Binding, norm: f32) {
+			if bind.read_only do return
+			when span == 0 {
+				bind_data(bind, EnumData).val^ = E(lo)
+			} else {
+				bind_data(bind, EnumData).val^ = E(clamp(lo + int(math.round(clamp(norm, 0, 1) * f32(span))), lo, hi))
+			}
+		},
+		format = proc(bind: ^Binding, norm: f32, buf: []u8) -> string {
+			idx := int(math.round(clamp(norm, 0, 1) * f32(span))) if span > 0 else 0
+			if idx >= 0 && idx < len(bind.labels) do return bind.labels[idx]
+			return fmt.bprintf(buf, "%v", E(lo + idx))
+		},
+		parse = proc(bind: ^Binding, text: string) -> (f32, bool) {
+			s := strings.trim_space(text)
+			for label, i in bind.labels {
+				if strings.equal_fold(s, label) {
+					return f32(i) / f32(span) if span > 0 else 0, true
+				}
+			}
+			tmp: [64]u8
+			for e in E {
+				name := fmt.bprintf(tmp[:], "%v", e)
+				if strings.equal_fold(s, name) {
+					return f32(int(e) - lo) / f32(span) if span > 0 else 0, true
+				}
+			}
+			return 0, false
+		},
+		labels = labels,
+		steps = span,
+		default_value = clamp(f32(int(default_val) - lo) / f32(span), 0, 1) if span > 0 else 0,
+	}
+	bind_data(&out, EnumData)^ = {val = v}
+	return out
+}
+
+bind_param :: proc(plug: ^PluginController, param: $P) -> Binding where intrinsics.type_is_enum(P) || P == ParamIndex {
+	idx := ParamIndex(param)
+	desc := param_desc(plug, idx)
+	out := Binding{
+		get = proc(bind: ^Binding) -> f32 {
+			d := bind_data(bind, BindParamData)
+			return f32(param_get_normalized(d.plug, d.idx))
+		},
+		set = proc(bind: ^Binding, norm: f32) {
+			if bind.read_only do return
+			d := bind_data(bind, BindParamData)
+			param_set_normalized(d.plug, d.idx, f64(clamp(norm, 0, 1)))
+		},
+		begin = proc(bind: ^Binding) {
+			d := bind_data(bind, BindParamData)
+			param_begin_edit(d.plug, d.idx)
+		},
+		end = proc(bind: ^Binding) {
+			d := bind_data(bind, BindParamData)
+			param_end_edit(d.plug, d.idx)
+		},
+		format = proc(bind: ^Binding, norm: f32, buf: []u8) -> string {
+			d := bind_data(bind, BindParamData)
+			desc := param_desc(d.plug, d.idx)
+			return b.param_format_value_with_unit(b.normalized_to_param(f64(clamp(norm, 0, 1)), desc), desc, buf)
+		},
+		parse = proc(bind: ^Binding, text: string) -> (f32, bool) {
+			d := bind_data(bind, BindParamData)
+			desc := param_desc(d.plug, d.idx)
+			val, ok := b.param_parse_value(text, desc)
+			if !ok do return 0, false
+			return f32(b.param_to_normalized(val, desc)), true
+		},
+		param = idx,
+		labels = desc.labels,
+		steps = int(desc.step_count),
+		default_value = f32(b.param_to_normalized(desc.default_value, desc)),
+		bipolar = desc.min < 0 && desc.max > 0,
+		read_only = .ReadOnly in desc.flags,
+	}
+	bind_data(&out, BindParamData)^ = {plug = plug, idx = idx}
+	return out
 }
 
 // p points into the component's theme
@@ -1645,4 +1935,129 @@ test_context_menu_opens_on_right_click_and_closes_on_item_click :: proc(t: ^test
 	testing.expect(t, clicked, "release clicks item")
 	menu, _, _ = frame(&ctx, {pos = {ix, iy}})
 	testing.expect(t, menu == nil, "menu closed after item click")
+}
+
+@(test)
+test_bindings_non_param :: proc(t: ^testing.T) {
+	buf: [64]u8
+
+	// f32 linear + bipolar
+	val: f32 = 0
+	bf := bind_f32(&val, -10, 10, default_val = 0, format = "%.1f")
+	testing.expect(t, bf.bipolar && _approx(bf.default_value, 0.5), "linear bipolar default")
+	testing.expect(t, _approx(bf.get(&bf), 0.5), "linear get")
+	bf.set(&bf, 0.75)
+	testing.expect(t, _approx(val, 5), "linear set")
+	testing.expect_value(t, bf.format(&bf, 0, buf[:]), "-10.0")
+	testing.expect_value(t, bf.format(&bf, 1, buf[:]), "10.0")
+	n, ok := bf.parse(&bf, " -5.0 dB ")
+	testing.expect(t, ok && _approx(n, 0.25), "parse leading float with trailing unit")
+	_, ok = bf.parse(&bf, "abc")
+	testing.expect(t, !ok, "invalid parse fails")
+
+	// f32 log + dB scales
+	freq: f32 = 200
+	blog := bind_f32(&freq, 20, 2000, scale = .Log)
+	blog.set(&blog, 0.5)
+	testing.expect(t, _approx(freq, 200), "log midpoint is geometric mean")
+	testing.expect(t, _approx(blog.get(&blog), 0.5), "log round-trip")
+
+	db: f32 = -60
+	bdb := bind_f32(&db, -60, 0, scale = .DB)
+	bdb.set(&bdb, 0.25)
+	testing.expect(t, _approx(db, -30), "dB taper at 0.25 is halfway in dB")
+	testing.expect(t, _approx(bdb.get(&bdb), 0.25), "dB round-trip")
+
+	// int + choice
+	iv := 2
+	bi := bind_int(&iv, -2, 2, default_val = 0)
+	testing.expect(t, bi.bipolar && bi.steps == 4 && _approx(bi.default_value, 0.5), "int metadata")
+	bi.set(&bi, 0.25)
+	testing.expect_value(t, iv, -1)
+	testing.expect_value(t, bi.format(&bi, 0, buf[:]), "-2")
+	n, ok = bi.parse(&bi, "1")
+	testing.expect(t, ok && _approx(n, 0.75), "int parse")
+
+	ch := 0
+	labels := []string{"Clean", "Warm", "Drive"}
+	bc := bind_choice(&ch, labels, default_val = 1)
+	testing.expect(t, bc.steps == 2 && _approx(bc.default_value, 0.5), "choice metadata")
+	bc.set(&bc, 1)
+	testing.expect_value(t, ch, 2)
+	testing.expect_value(t, bc.format(&bc, 0.5, buf[:]), "Warm")
+	n, ok = bc.parse(&bc, "drive")
+	testing.expect(t, ok && _approx(n, 1), "choice case-insensitive parse")
+
+	// bool
+	flag := false
+	bb := bind_bool(&flag, default_val = true)
+	testing.expect(t, bb.steps == 1 && bb.default_value == 1, "bool metadata")
+	bb.set(&bb, 0.8)
+	testing.expect(t, flag && bb.get(&bb) == 1, "bool set/get")
+	testing.expect_value(t, bb.format(&bb, 0, buf[:]), "Off")
+	testing.expect_value(t, bb.format(&bb, 1, buf[:]), "On")
+	n, ok = bb.parse(&bb, "true")
+	testing.expect(t, ok && n == 1, "bool parse true")
+	n, ok = bb.parse(&bb, "off")
+	testing.expect(t, ok && n == 0, "bool parse off")
+
+	// enum
+	Mode :: enum { Low, Mid, High }
+	m := Mode.Low
+	be := bind_enum(&m, default_val = .Mid)
+	testing.expect(t, be.steps == 2 && _approx(be.default_value, 0.5), "enum metadata")
+	be.set(&be, 1)
+	testing.expect_value(t, m, Mode.High)
+	testing.expect_value(t, be.format(&be, 0.5, buf[:]), "Mid")
+	n, ok = be.parse(&be, "high")
+	testing.expect(t, ok && _approx(n, 1), "enum parse by name")
+}
+
+@(test)
+test_bind_param :: proc(t: ^testing.T) {
+	TestParam :: enum { Gain, Mode, Locked }
+	descs := [TestParam]b.ParamDescriptor{
+		.Gain = {id = "gain", name = "Gain", min = -12, max = 12, default_value = 0, unit = .Decibel},
+		.Mode = {id = "mode", name = "Mode", min = 0, max = 2, default_value = 1, step_count = 2, labels = {"A", "B", "C"}},
+		.Locked = {id = "locked", name = "Locked", min = 0, max = 1, default_value = 0.5, flags = {.ReadOnly}},
+	}
+	vals := [3]f64{0, 1, 0.5}
+	pv := b.ParamValues{values = vals[:]}
+
+	EditLog :: struct {
+		begins, ends, changes: int,
+	}
+	elog: EditLog
+	api := b.HostApi{
+		ctx = b.HostHandle(&elog),
+		param_edit_start = proc(h: b.HostHandle, id: i32) { (^EditLog)(h).begins += 1 },
+		param_edit_change = proc(h: b.HostHandle, id: i32, norm: f64) { (^EditLog)(h).changes += 1 },
+		param_edit_end = proc(h: b.HostHandle, id: i32) { (^EditLog)(h).ends += 1 },
+	}
+	host := b.HostContext{param_descs = param_table(&descs), params = &pv, host_api = &api}
+	plug := PluginController{host = &host}
+	buf: [64]u8
+
+	bg := bind_param(&plug, TestParam.Gain)
+	testing.expect(t, bg.bipolar && !bg.read_only && bg.steps == 0 && _approx(bg.default_value, 0.5), "gain metadata")
+	testing.expect_value(t, bg.param.?, ParamIndex(TestParam.Gain))
+	bg.begin(&bg)
+	bg.set(&bg, 0.75)
+	bg.end(&bg)
+	testing.expect(t, _approx(f32(vals[TestParam.Gain]), 6) && _approx(bg.get(&bg), 0.75), "gain set/get")
+	testing.expect(t, elog.begins == 1 && elog.changes == 1 && elog.ends == 1, "edit gesture forwarded to host")
+	testing.expect_value(t, bg.format(&bg, 0.75, buf[:]), "6.00 dB")
+	n, ok := bg.parse(&bg, "-6 dB")
+	testing.expect(t, ok && _approx(n, 0.25), "gain parse")
+
+	bm := bind_param(&plug, TestParam.Mode)
+	testing.expect(t, bm.steps == 2 && len(bm.labels) == 3, "list param metadata")
+	testing.expect_value(t, bm.format(&bm, 1, buf[:]), "C")
+	n, ok = bm.parse(&bm, "b")
+	testing.expect(t, ok && _approx(n, 0.5), "list param parse")
+
+	bl := bind_param(&plug, TestParam.Locked)
+	testing.expect(t, bl.read_only, "read_only flag carried")
+	bl.set(&bl, 1)
+	testing.expect(t, _approx(f32(vals[TestParam.Locked]), 0.5), "read_only binding ignores set")
 }
