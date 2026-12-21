@@ -69,7 +69,7 @@ AlignY :: enum { Top, Center, Bottom, }
 
 LabelPos :: enum { None, Above, Below, Left, Right, Bubble } // Bubble valid on value_pos
 
-WidgetState :: enum { Hover, Active, Open, Selected, Disabled, ReadOnly, Bipolar, Modulated }
+WidgetState :: enum { Hover, Active, Open, Selected, Disabled, ReadOnly, Bipolar, Modulated, Clipped }
 
 DragMode :: enum { Relative, Absolute }
 ResetGesture :: enum { DoubleClick, ModClick }
@@ -114,6 +114,7 @@ ScrollPaintData :: struct { lo, hi: f32 }
 MeterPaintData :: struct {
 	levels: []f32, // normalized 0..1 per channel, frame-allocated
 	peaks: []f32,
+	clipped: []bool,
 	min_db, max_db: f32,
 }
 

@@ -20,29 +20,6 @@ _SCROLL_MIN_THUMB :: 24
 _METER_HOLD :: 1.5 // seconds
 _METER_FALL_DB :: 24 // per second
 
-FloatBinding :: struct {
-	val: ^f32,
-	min, max: f32,
-}
-
-ParamBinding :: struct {
-	param_idx: ParamIndex,
-}
-
-ValueBinding :: union {
-	FloatBinding,
-	ParamBinding,
-}
-
-ToggleBoolBinding :: struct {
-	val: ^bool,
-}
-
-ToggleBinding :: union {
-	ToggleBoolBinding,
-	ParamBinding,
-}
-
 Scale :: enum { Linear, Log, DB }
 
 BINDING_DATA_SIZE :: 48
@@ -1320,33 +1297,57 @@ _paint_image :: proc(d: ^DrawContext, p: ^PaintArgs) {
 
 MeterState :: struct {
 	bar, peak, hold: f32,
+	clipped: bool,
 }
 
-// level is linear amplitude, drawn on a dB scale with a held peak
-ui_meter :: proc(ctx: ^UIContext, level: f32, min_db: f32 = -60, max_db: f32 = 0, orientation: Orientation = .Vertical, loc := #caller_location) {
+// levels are linear amplitudes per channel, drawn on a shared dB scale with held peaks and click-to-reset clip latch
+ui_meter :: proc(ctx: ^UIContext, levels: []f32, min_db: f32 = -60, max_db: f32 = 0, orientation := Orientation.Vertical, loc := #caller_location) -> (clip_reset: bool) {
 	comp := ui_open_component(ctx, loc)
+	sig := ui_signal(ctx, comp)
 	t := ui_theme(ctx)
-	db := 20 * math.log10(math.max(level, 1e-9))
-	s, _ := ui_retained(ctx, ui_salt_key(comp.id, _SALT_METER), MeterState)
-	_meter_update(s, clamp((db - min_db) / (max_db - min_db), 0, 1), ctx.plugin.frame_dt, _METER_FALL_DB / (max_db - min_db))
-	thick := _painter_size(&t.meter, DEFAULT_THEME.meter.size).x
+	n := len(levels)
+	ch_thick := _painter_size(&t.meter, DEFAULT_THEME.meter.size).x
+	ch_gap :: f32(2)
+	total_thick := ch_thick * f32(max(n, 1)) + ch_gap * f32(max(n - 1, 0))
 	if orientation == .Vertical {
-		comp.layout.w = ui_fixed(thick)
+		comp.layout.w = ui_fixed(total_thick)
 		comp.layout.h = ui_grow(min = 100)
 	} else {
 		comp.layout.w = ui_grow(min = 100)
-		comp.layout.h = ui_fixed(thick)
+		comp.layout.h = ui_fixed(total_thick)
 	}
-	levels := make([]f32, 1, _ui_frame_alloc(ctx))
-	peaks := make([]f32, 1, _ui_frame_alloc(ctx))
-	levels[0], peaks[0] = s.bar, s.peak
+	bars := make([]f32, n, _ui_frame_alloc(ctx))
+	peaks := make([]f32, n, _ui_frame_alloc(ctx))
+	clipped := make([]bool, n, _ui_frame_alloc(ctx))
+	db_span := math.max(max_db - min_db, 1)
+	fall := _METER_FALL_DB / db_span
+	dt := ui_dt(ctx)
+	any_clipped := false
+	max_bar: f32
+	for lvl, i in levels {
+		s, _ := ui_retained(ctx, ui_salt_key(comp.id, _SALT_METER + u64(i)), MeterState)
+		if sig.clicked && s.clipped {
+			s.clipped = false
+			clip_reset = true
+		}
+		db := 20 * math.log10(math.max(lvl, 1e-9))
+		if db >= 0 do s.clipped = true
+		_meter_update(s, clamp((db - min_db) / db_span, 0, 1), dt, fall)
+		bars[i] = s.bar
+		peaks[i] = s.peak
+		clipped[i] = s.clipped
+		if s.clipped do any_clipped = true
+		max_bar = math.max(max_bar, s.bar)
+	}
 	comp.paint_args = {
-		value = s.bar,
+		value = max_bar,
 		orientation = orientation,
-		data = MeterPaintData{levels = levels, peaks = peaks, min_db = min_db, max_db = max_db},
+		data = MeterPaintData{levels = bars, peaks = peaks, clipped = clipped, min_db = min_db, max_db = max_db},
 	}
+	if any_clipped do comp.paint_args.state += {.Clipped}
 	ui_set_painter(comp, &t.meter, paint_meter)
 	ui_close_component(ctx)
+	return
 }
 
 // the bar falls right away, the peak after the hold
@@ -1549,57 +1550,6 @@ ui_number_box_binding :: proc(ctx: ^UIContext, bind: Binding, label := "", loc :
 	return
 }
 
-_ui_value_text :: proc(ctx: ^UIContext, binding: ValueBinding, format: string) -> string {
-	switch v in binding {
-	case ParamBinding:
-		buf := make([]byte, 40, allocator = _ui_frame_alloc(ctx))
-		return b.param_format_value_with_unit(param_get(ctx.plugin, v.param_idx), param_desc(ctx.plugin, v.param_idx), buf)
-	case FloatBinding:
-		return fmt.aprintf(format, v.val^, allocator = _ui_frame_alloc(ctx))
-	}
-	return ""
-}
-
-_ui_value_max_width :: proc(ctx: ^UIContext, binding: ValueBinding, format: string, size: f32) -> f32 {
-	switch v in binding {
-	case ParamBinding:
-		desc := param_desc(ctx.plugin, v.param_idx)
-		buf := make([]byte, 40, allocator = _ui_frame_alloc(ctx))
-		max_width: f32
-		if len(desc.labels) > 0 {
-			for label in desc.labels {
-				max_width = math.max(max_width, draw_measure_text(ctx.plugin.draw, label, size).x)
-			}
-		} else {
-			str := b.param_format_value_with_unit(desc.min, desc, buf)
-			max_width = math.max(max_width, draw_measure_text(ctx.plugin.draw, str, size).x)
-			str = b.param_format_value_with_unit(desc.max, desc, buf)
-			max_width = math.max(max_width, draw_measure_text(ctx.plugin.draw, str, size).x)
-		}
-		return max_width
-	case FloatBinding:
-		lo := fmt.aprintf(format, v.min, allocator = _ui_frame_alloc(ctx))
-		hi := fmt.aprintf(format, v.max, allocator = _ui_frame_alloc(ctx))
-		return math.max(draw_measure_text(ctx.plugin.draw, lo, size).x, draw_measure_text(ctx.plugin.draw, hi, size).x)
-	}
-	return 0
-}
-
-_binding_steps :: proc(ctx: ^UIContext, binding: ValueBinding) -> int {
-	if pb, ok := binding.(ParamBinding); ok do return int(param_desc(ctx.plugin, pb.param_idx).step_count)
-	return 0
-}
-
-// From the value at press, so steps are reached by total distance
-_ui_vertical_drag :: proc(ctx: ^UIContext, sig: Signal, binding: ValueBinding, steps: int) {
-	if _ui_value_drag(ctx, sig, binding) {
-		n := clamp(ctx.drag_anchor_norm - sig.drag_delta.y / math.max(_edit_settings(ui_theme(ctx)).drag_pixels, 1), 0, 1)
-		if steps > 0 do n = math.round(n * f32(steps)) / f32(steps)
-		_binding_set_norm(ctx, binding, n)
-	}
-	_ui_value_drag_end(ctx, sig, binding)
-}
-
 // Last frame's size of the open panel, for switching layout by size
 ui_size :: proc(ctx: ^UIContext) -> (size: Vec2f, ok: bool) {
 	c := ctx.current_component
@@ -1608,83 +1558,6 @@ ui_size :: proc(ctx: ^UIContext) -> (size: Vec2f, ok: bool) {
 	r, found := ctx.retained_map[c.id]
 	if !found || !r.has_rect do return {}, false
 	return {r.rect.w, r.rect.h}, true
-}
-
-_binding_get_norm :: proc(ctx: ^UIContext, binding: ValueBinding) -> f32 {
-	switch v in binding {
-	case FloatBinding: return clamp((v.val^ - v.min) / (v.max - v.min), 0, 1)
-	case ParamBinding: return f32(param_get_normalized(ctx.plugin, v.param_idx))
-	}
-	return 0
-}
-
-_binding_set_norm :: proc(ctx: ^UIContext, binding: ValueBinding, norm: f32) {
-	switch v in binding {
-	case FloatBinding: v.val^ = v.min + norm * (v.max - v.min)
-	case ParamBinding: param_set_normalized(ctx.plugin, v.param_idx, f64(norm))
-	}
-}
-
-// List params quantize by step_count, float bindings by choice count
-_binding_index_to_norm :: proc(ctx: ^UIContext, binding: ValueBinding, index: int, count: int) -> f32 {
-	if pb, ok := binding.(ParamBinding); ok {
-		desc := param_desc(ctx.plugin, pb.param_idx)
-		if desc.step_count > 0 do return f32(index) / f32(desc.step_count)
-		return 0
-	}
-	if count > 1 do return f32(index) / f32(count - 1)
-	return 0
-}
-
-_binding_norm_to_index :: proc(ctx: ^UIContext, binding: ValueBinding, count: int) -> int {
-	norm := _binding_get_norm(ctx, binding)
-	if pb, ok := binding.(ParamBinding); ok {
-		desc := param_desc(ctx.plugin, pb.param_idx)
-		if desc.step_count > 0 do return clamp(int(math.round(norm * f32(desc.step_count))), 0, count - 1)
-		return 0
-	}
-	if count > 1 do return clamp(int(math.round(norm * f32(count - 1))), 0, count - 1)
-	return 0
-}
-
-_binding_begin_edit :: proc(ctx: ^UIContext, binding: ValueBinding) {
-	if pb, ok := binding.(ParamBinding); ok do param_begin_edit(ctx.plugin, pb.param_idx)
-}
-
-_binding_end_edit :: proc(ctx: ^UIContext, binding: ValueBinding) {
-	if pb, ok := binding.(ParamBinding); ok do param_end_edit(ctx.plugin, pb.param_idx)
-}
-
-_binding_reset_to_default :: proc(ctx: ^UIContext, binding: ValueBinding) {
-	if pb, ok := binding.(ParamBinding); ok {
-		param_commit(ctx.plugin, pb.param_idx, param_desc(ctx.plugin, pb.param_idx).default_value)
-	}
-}
-
-// Edit gesture around a drag, double click resets. True while the value follows the mouse
-// Set the value, then call _ui_value_drag_end
-_ui_value_drag :: proc(ctx: ^UIContext, sig: Signal, binding: ValueBinding) -> bool {
-	if sig.double_clicked {
-		_binding_reset_to_default(ctx, binding)
-		ctx.active_id = 0
-		return false
-	}
-	if sig.pressed {
-		if pb, ok := binding.(ParamBinding); ok do _ui_param_edit_begin(ctx, pb.param_idx, sig.key)
-		ctx.drag_anchor_norm = _binding_get_norm(ctx, binding)
-	}
-	return sig.dragging || sig.pressed
-}
-
-_ui_value_drag_end :: proc(ctx: ^UIContext, sig: Signal, binding: ValueBinding) {
-	if !sig.released || sig.double_clicked do return
-	if _, ok := binding.(ParamBinding); ok do _ui_param_edit_end_owner(ctx, sig.key)
-}
-
-_binding_pick :: proc(ctx: ^UIContext, binding: ValueBinding, index, count: int) {
-	_binding_begin_edit(ctx, binding)
-	_binding_set_norm(ctx, binding, _binding_index_to_norm(ctx, binding, index, count))
-	_binding_end_edit(ctx, binding)
 }
 
 _painter_size :: proc(p: ^Painter, default: Vec2f) -> Vec2f {
@@ -2052,22 +1925,46 @@ paint_scrollbar :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	draw_rect(d, r, {fill = _paint_state_fill(p, p.theme.text_dim)}, thick / 2)
 }
 
-// bar up to level, a line at peak. Track is the overlay unless pinned
+// Multi-channel meter with dB ticks, held peaks, and clip latch indicator
 paint_meter :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	md, ok := p.data.(MeterPaintData)
 	if !ok || len(md.levels) == 0 do return
 	t, pt := p.theme, p.painter
 	vert := p.orientation == .Vertical
 	length := p.size.y if vert else p.size.x
-	thick := p.size.x if vert else p.size.y
+	total_thick := p.size.x if vert else p.size.y
+	n := len(md.levels)
+	ch_gap :: f32(2)
+	ch_thick := math.max((total_thick - ch_gap * f32(n - 1)) / f32(n), 1)
 	fill := paint_color(t, pt, .Fill, t.accent)
 	track := t.overlay
 	if pt != nil do track = pt.colors[.Track].? or_else track
-	draw_rect(d, _slider_rect(p, 0, length, thick), {fill = track, border = paint_color(t, pt, .Border, t.overlay), border_width = 0.5}, 2)
-	level := md.levels[0]
-	peak := md.peaks[0] if len(md.peaks) > 0 else 0
-	if level > 0 do draw_rect(d, _slider_rect(p, 0, level * length, thick), {fill = fill}, 2)
-	if peak > 0 do draw_rect(d, _slider_rect(p, math.max(peak * length - 2, 0), 2, thick), {fill = fill})
+	border := paint_color(t, pt, .Border, t.overlay)
+	clip_color := ColorU8{0xe0, 0x48, 0x48, 0xff}
+	db_span := md.max_db - md.min_db
+
+	ch_rect :: proc(vert: bool, size: Vec2f, cross_lo, cross_w, main_lo, main_len: f32) -> RectF32 {
+		if vert do return {cross_lo, size.y - main_lo - main_len, cross_w, main_len}
+		return {main_lo, cross_lo, main_len, cross_w}
+	}
+
+	for i in 0 ..< n {
+		cross := f32(i) * (ch_thick + ch_gap)
+		draw_rect(d, ch_rect(vert, p.size, cross, ch_thick, 0, length), {fill = track, border = border, border_width = 0.5}, 2)
+		if db_span > 0 {
+			for db := math.ceil(md.min_db / 12) * 12; db < md.max_db; db += 12 {
+				if db <= md.min_db do continue
+				pos := (db - md.min_db) / db_span * length
+				draw_rect(d, ch_rect(vert, p.size, cross, ch_thick, pos, 1), {fill = t.border_dim})
+			}
+		}
+		level := md.levels[i]
+		peak := md.peaks[i] if i < len(md.peaks) else 0
+		clipped := md.clipped[i] if i < len(md.clipped) else false
+		if level > 0 do draw_rect(d, ch_rect(vert, p.size, cross, ch_thick, 0, level * length), {fill = fill}, 2)
+		if peak > 0 do draw_rect(d, ch_rect(vert, p.size, cross, ch_thick, math.max(peak * length - 2, 0), 2), {fill = clip_color if clipped else fill})
+		if clipped do draw_rect(d, ch_rect(vert, p.size, cross, ch_thick, math.max(length - 4, 0), 4), {fill = clip_color}, 1)
+	}
 }
 
 // Tests
@@ -2155,18 +2052,53 @@ test_stepped_drag_snaps_by_total_distance :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	ctx := UIContext{theme = DEFAULT_THEME}
 	v: f32
-	bind := FloatBinding{&v, 0, 1}
+	bind := bind_f32(&v, 0, 1)
+	bind.steps = 4
 	_test_signal_frame(&ctx, {pos = {15, 15}})
 	s := _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}, pressed = {.Left}})
-	_ui_vertical_drag(&ctx, s, bind, 4)
+	ui_edit_value(&ctx, s, &bind)
 	for y in ([]f32{13, 11, 9, 7, 5, 3}) {
 		s = _test_signal_frame(&ctx, {pos = {15, y}, down = {.Left}})
-		_ui_vertical_drag(&ctx, s, bind, 4)
+		ui_edit_value(&ctx, s, &bind)
 	}
 	testing.expect_value(t, v, 0)
 	s = _test_signal_frame(&ctx, {pos = {15, -15}, down = {.Left}})
-	_ui_vertical_drag(&ctx, s, bind, 4)
+	ui_edit_value(&ctx, s, &bind)
 	testing.expect_value(t, v, 0.25)
+}
+
+@(test)
+test_meter_multi_channel_and_clip_reset :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	plug := PluginController{frame_dt = 0.05}
+	ctx := UIContext{plugin = &plug, theme = DEFAULT_THEME}
+	frame :: proc(ctx: ^UIContext, mouse: MouseState, levels: []f32) -> (comp: ^Component, reset: bool) {
+		ctx.mouse = mouse
+		_ui_hit_test(ctx)
+		_test_init_ctx(ctx)
+		reset = ui_meter(ctx, levels)
+		comp = ctx.root.first_child
+		_ui_layout_components(ctx)
+		_ui_resolve_clips(ctx)
+		_ui_update_retained(ctx)
+		return
+	}
+
+	lvls := [2]f32{0.5, 1.2}
+	comp, _ := frame(&ctx, {}, lvls[:])
+	md := comp.paint_args.data.(MeterPaintData)
+	testing.expect(t, len(md.levels) == 2 && !md.clipped[0] && md.clipped[1] && .Clipped in comp.paint_args.state, "channel 1 latches clip")
+
+	// Drop level below 0 dB: clip stays latched until clicked
+	lvls = {0.25, 0.25}
+	comp, _ = frame(&ctx, {}, lvls[:])
+	testing.expect(t, .Clipped in comp.paint_args.state, "clip latch persists")
+
+	// Click meter to reset clip latch
+	frame(&ctx, {pos = {4, 10}, down = {.Left}, pressed = {.Left}}, lvls[:])
+	reset: bool
+	comp, reset = frame(&ctx, {pos = {4, 10}, released = {.Left}}, lvls[:])
+	testing.expect(t, reset && .Clipped not_in comp.paint_args.state, "click resets clip latch")
 }
 
 @(test)
