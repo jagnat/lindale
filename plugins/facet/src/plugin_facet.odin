@@ -705,9 +705,9 @@ facet_draw :: proc(plug: ^sdk.PluginController) {
 				sdk.ui_set_next_float(plug.ui, {align_x = .Right, offset = {-SPECTRUM_CONTROLS_INSET, SPECTRUM_CONTROLS_INSET}})
 				if sdk.ui_panel(plug.ui, {gap = 6, align_y = .Center}) {
 					sdk.ui_label(plug.ui, "FFT Size:")
-					sdk.ui_drop_down_param(plug.ui, Param.FFTSize)
+					sdk.ui_choice(plug.ui, Param.FFTSize)
 					sdk.ui_label(plug.ui, "Mode:")
-					sdk.ui_drop_down_param(plug.ui, Param.FFTMode)
+					sdk.ui_choice(plug.ui, Param.FFTMode)
 				}
 			}
 		}

@@ -574,6 +574,7 @@ _SALT_METER :: 0xe4b2f5a294e58a4f
 _SALT_LED :: 0xa6f1e3ed1e7c7e09
 _SALT_POPOVER :: 0x517cc1b727220a95
 _SALT_CONTEXT_MENU :: 0x94d049bb133111eb
+_SALT_CHOICE_DROP :: 0xc6a4a7935bd1e995
 
 _ui_push_key_raw :: proc(ctx: ^UIContext, value: u64) {
 	assert(ctx.key_depth < UI_MAX_DEPTH)

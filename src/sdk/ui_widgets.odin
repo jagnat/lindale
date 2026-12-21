@@ -1090,91 +1090,48 @@ ui_edit_value :: proc(ctx: ^UIContext, sig: Signal, bind: ^Binding, opts := Widg
 	return
 }
 
-ui_drop_down :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, loc := #caller_location) {
-	box := ui_open_component(ctx, loc)
-	sig := ui_signal(ctx, box)
-	if sig.pressed {
-		if _ui_popup_is_open(ctx, box.id) {
-			_ui_popup_close(ctx, box.id)
-		} else {
-			_ui_popup_open(ctx, box.id)
-		}
-		// not held, so items hover during press drag release
-		ctx.active_id = 0
-	}
-	t := ui_theme(ctx)
-	if box.disabled do _ui_popup_close(ctx, box.id)
-	open := _ui_popup_is_open(ctx, box.id)
-	widest: f32
-	for choice in choices {
-		widest = math.max(widest, draw_measure_text(ctx.plugin.draw, choice, _text_size(t, t.text_role)).x)
-	}
-	item_w := widest + t.pad * 3
-	box.layout.w = ui_fixed(item_w + t.control_h / 3 + t.pad)
-	box.layout.h = ui_fixed(t.control_h)
-	selected := _binding_norm_to_index(ctx, binding, len(choices))
-	if open {
-		_ui_popup_keep(ctx, box.id)
-		popup := ui_open_component(ctx)
-		ui_set_painter(popup, &t.popup, paint_popup)
-		popup.layout = {dir = .Vertical, padding = ui_pad(t.gap)}
-		popup.floating = true
-		popup.float = {anchor = .OutsideBottom, flip = true, offset = {0, t.gap}}
-		popup.blocks_input = true
+ChoiceKind :: enum { DropDown, Segmented, Radio, Grid }
+ChoiceStyle :: struct { kind: ChoiceKind, cols: int }
+CHOICE_DROPDOWN :: ChoiceStyle{kind = .DropDown}
+CHOICE_SEGMENTED :: ChoiceStyle{kind = .Segmented}
+CHOICE_RADIO :: ChoiceStyle{kind = .Radio}
+choice_grid :: proc(cols: int) -> ChoiceStyle { return {kind = .Grid, cols = cols} }
 
-		for choice, i in choices {
-			item := ui_open_component(ctx)
-			item_sig := ui_signal(ctx, item)
-			if item_sig.pressed do ctx.active_id = 0
-			// release counts even if the press was on the drop down, so press drag release picks
-			if item_sig.hovered && .Left in ctx.mouse.released {
-				_binding_pick(ctx, binding, i, len(choices))
-				_ui_popup_close(ctx, box.id)
-			}
-			item.layout.w = ui_fixed(item_w)
-			item.layout.h = ui_fixed(t.control_h)
-			item.paint_args.text = choice
-			item.paint_args.text_size = _text_size(t, t.text_role)
-			if i == selected do item.paint_args.state += {.Selected}
-			ui_set_painter(item, &t.item, paint_menu_item)
-			ui_close_component(ctx)
-		}
-		ui_close_component(ctx)
-		// picked this frame, drop the popup now
-		if !_ui_popup_is_open(ctx, box.id) {
-			box.first_child = nil
-			box.last_child = nil
-		}
-	}
-	selected = _binding_norm_to_index(ctx, binding, len(choices))
-	if len(choices) > 0 do box.paint_args.text = choices[clamp(selected, 0, len(choices) - 1)]
-	box.paint_args.text_size = _text_size(t, t.text_role)
-	if _ui_popup_is_open(ctx, box.id) do box.paint_args.state += {.Open}
-	ui_set_painter(box, &t.drop_down, paint_drop_down)
-	ui_close_component(ctx)
-	ctx.last_signal = sig
-	ctx.last_comp = box
+ChoiceDropState :: struct {
+	open: bool,
 }
 
-// Choices come from desc.labels or the param's step_count
-ui_drop_down_param :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
-	param_idx := ParamIndex(param)
-	_ui_push_key_raw(ctx, u64(param_idx))
-	defer ui_pop_key(ctx)
-	ui_drop_down(ctx, _param_choices(ctx, param_idx), ParamBinding{param_idx}, loc)
-}
-
-_param_choices :: proc(ctx: ^UIContext, param_idx: ParamIndex) -> []string {
-	desc := param_desc(ctx.plugin, param_idx)
-	if len(desc.labels) > 0 do return desc.labels
-	count := int(desc.step_count) + 1
+_binding_choices :: proc(ctx: ^UIContext, bind: ^Binding) -> []string {
+	if len(bind.labels) > 0 do return bind.labels
+	count := bind.steps + 1
 	choices := make([]string, count, allocator = _ui_frame_alloc(ctx))
+	buf: [64]u8
 	for i in 0 ..< count {
-		buf := make([]byte, 40, allocator = _ui_frame_alloc(ctx))
-		norm := f64(i) / f64(desc.step_count) if desc.step_count > 0 else 0
-		choices[i] = b.param_format_value_with_unit(b.normalized_to_param(norm, desc), desc, buf)
+		norm := f32(i) / f32(bind.steps) if bind.steps > 0 else 0
+		choices[i] = ui_fmt(ctx, "%s", bind.format(bind, norm, buf[:])) if bind.format != nil else ui_fmt(ctx, "%d", i)
 	}
 	return choices
+}
+
+_binding_index :: proc(bind: ^Binding, count: int) -> int {
+	if count <= 1 do return 0
+	return clamp(int(math.round(bind.get(bind) * f32(count - 1))), 0, count - 1)
+}
+
+_binding_commit_index :: proc(ctx: ^UIContext, sig_key: Id, bind: ^Binding, index, count: int) -> bool {
+	if bind.read_only || count <= 0 do return false
+	norm := f32(index) / f32(count - 1) if count > 1 else 0
+	before := bind.get(bind)
+	if p, ok := bind.param.?; ok {
+		_ui_param_edit_begin(ctx, p, sig_key)
+		bind.set(bind, norm)
+		_ui_param_edit_end_owner(ctx, sig_key)
+	} else {
+		if bind.begin != nil do bind.begin(bind)
+		bind.set(bind, norm)
+		if bind.end != nil do bind.end(bind)
+	}
+	return bind.get(bind) != before
 }
 
 _segmented_inset :: proc(t: ^Theme) -> f32 {
@@ -1182,65 +1139,139 @@ _segmented_inset :: proc(t: ^Theme) -> f32 {
 	return _SEGMENT_INSET
 }
 
-// equal width segments, a click picks one
-ui_segmented :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, loc := #caller_location) {
-	row := ui_open_component(ctx, loc)
-	sig := ui_signal(ctx, row)
+ui_choice :: proc{ui_choice_param, ui_choice_binding}
+
+ui_choice_param :: proc(ctx: ^UIContext, param: $P, style := CHOICE_DROPDOWN, label := "", loc := #caller_location) -> (changed: bool) where intrinsics.type_is_enum(P) || P == ParamIndex {
+	idx := ParamIndex(param)
+	_ui_push_key_raw(ctx, u64(idx))
+	defer ui_pop_key(ctx)
+	return ui_choice_binding(ctx, bind_param(ctx.plugin, idx), style, label, loc)
+}
+
+ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROPDOWN, label := "", loc := #caller_location) -> (changed: bool) {
+	b_val := bind
+	d := _ui_decor_begin(ctx, &b_val, label, .Left, false, false, false, nil, nil, loc)
+	choices := _binding_choices(ctx, &b_val)
 	t := ui_theme(ctx)
 	size := _text_size(t, t.text_role)
-	inset := _segmented_inset(t)
 	widest: f32
 	for choice in choices do widest = math.max(widest, draw_measure_text(ctx.plugin.draw, choice, size).x)
-	row.layout.padding = ui_pad(inset)
-	ui_set_painter(row, &t.segmented, paint_segmented)
-	for choice, i in choices {
-		item := ui_open_component(ctx)
-		if ui_signal(ctx, item).clicked do _binding_pick(ctx, binding, i, len(choices))
-		item.layout.w = ui_grow(min = widest + t.pad * 2)
-		item.layout.h = ui_fixed(t.control_h - inset * 2)
-		item.paint_args = {text = choice, text_size = size, index = i, count = len(choices)}
-		ui_set_painter(item, &t.segment, paint_segment)
+
+	ctrl: ^Component
+	sig: Signal
+
+	switch style.kind {
+	case .DropDown:
+		box := ui_open_component(ctx, loc)
+		sig = ui_signal(ctx, box)
+		ctrl = box
+		st, _ := ui_retained(ctx, ui_salt_key(box.id, _SALT_CHOICE_DROP), ChoiceDropState)
+		if !b_val.read_only && sig.pressed {
+			st.open = !st.open
+			ctx.active_id = 0
+		}
+		if box.disabled || b_val.read_only do st.open = false
+		item_w := widest + t.pad * 3
+		box.layout.w = ui_fixed(item_w + t.control_h / 3 + t.pad)
+		box.layout.h = ui_fixed(t.control_h)
+		selected := _binding_index(&b_val, len(choices))
+		if len(choices) > 0 do box.paint_args.text = choices[selected]
+		box.paint_args.text_size = size
+		if b_val.read_only do box.paint_args.state += {.ReadOnly}
+		ui_set_painter(box, &t.drop_down, paint_drop_down)
+		ui_close_component(ctx)
+
+		ctx.last_signal = sig
+		ctx.last_comp = box
+		if ui_popover(ctx, &st.open, {anchor = .OutsideBottom, flip = true, offset = {0, t.gap}}, {dir = .Vertical, padding = ui_pad(t.gap)}) {
+			for choice, i in choices {
+				item := ui_open_component(ctx)
+				item_sig := ui_signal(ctx, item)
+				if item_sig.pressed do ctx.active_id = 0
+				if item_sig.hovered && .Left in ctx.mouse.released {
+					changed = _binding_commit_index(ctx, box.id, &b_val, i, len(choices))
+					st.open = false
+					_ui_popup_close(ctx, box.id)
+				}
+				item.layout.w = ui_fixed(item_w)
+				item.layout.h = ui_fixed(t.control_h)
+				item.paint_args = {text = choice, text_size = size, index = i, count = len(choices)}
+				if i == selected do item.paint_args.state += {.Selected}
+				ui_set_painter(item, &t.item, paint_menu_item)
+				ui_close_component(ctx)
+			}
+		}
+		if st.open do box.paint_args.state += {.Open}
+		if len(choices) > 0 do box.paint_args.text = choices[_binding_index(&b_val, len(choices))]
+
+	case .Segmented:
+		row := ui_open_component(ctx, loc)
+		sig = ui_signal(ctx, row)
+		ctrl = row
+		inset := _segmented_inset(t)
+		row.layout.padding = ui_pad(inset)
+		ui_set_painter(row, &t.segmented, paint_segmented)
+		for choice, i in choices {
+			item := ui_open_component(ctx)
+			if ui_signal(ctx, item).clicked do changed = _binding_commit_index(ctx, row.id, &b_val, i, len(choices))
+			item.layout.w = ui_grow(min = widest + t.pad * 2)
+			item.layout.h = ui_fixed(t.control_h - inset * 2)
+			item.paint_args = {text = choice, text_size = size, index = i, count = len(choices)}
+			if b_val.read_only do item.paint_args.state += {.ReadOnly}
+			ui_set_painter(item, &t.segment, paint_segment)
+			ui_close_component(ctx)
+		}
+		_ui_mark_selected(row, _binding_index(&b_val, len(choices)))
+		ui_close_component(ctx)
+
+	case .Radio:
+		col := ui_open_component(ctx, loc)
+		sig = ui_signal(ctx, col)
+		ctrl = col
+		col.layout = {dir = .Vertical, gap = t.gap}
+		for choice, i in choices {
+			item := ui_open_component(ctx)
+			if ui_signal(ctx, item).clicked do changed = _binding_commit_index(ctx, col.id, &b_val, i, len(choices))
+			item.layout.w = ui_fixed(t.control_h + draw_measure_text(ctx.plugin.draw, choice, size).x)
+			item.layout.h = ui_fixed(t.control_h)
+			item.paint_args = {text = choice, text_size = size, index = i, count = len(choices)}
+			if b_val.read_only do item.paint_args.state += {.ReadOnly}
+			ui_set_painter(item, &t.radio, paint_radio)
+			ui_close_component(ctx)
+		}
+		_ui_mark_selected(col, _binding_index(&b_val, len(choices)))
+		ui_close_component(ctx)
+
+	case .Grid:
+		grid := ui_open_component(ctx, loc)
+		sig = ui_signal(ctx, grid)
+		ctrl = grid
+		cols := style.cols if style.cols > 0 else 2
+		inset := _segmented_inset(t)
+		grid.layout = {dir = .Grid, cols = cols, gap = t.gap, padding = ui_pad(inset)}
+		ui_set_painter(grid, &t.segmented, paint_segmented)
+		for choice, i in choices {
+			item := ui_open_component(ctx)
+			if ui_signal(ctx, item).clicked do changed = _binding_commit_index(ctx, grid.id, &b_val, i, len(choices))
+			item.layout.w = ui_grow(min = widest + t.pad * 2)
+			item.layout.h = ui_fixed(t.control_h - inset * 2)
+			item.paint_args = {text = choice, text_size = size, index = i, count = len(choices)}
+			if b_val.read_only do item.paint_args.state += {.ReadOnly}
+			ui_set_painter(item, &t.segment, paint_segment)
+			ui_close_component(ctx)
+		}
+		_ui_mark_selected(grid, _binding_index(&b_val, len(choices)))
 		ui_close_component(ctx)
 	}
-	_ui_mark_selected(row, _binding_norm_to_index(ctx, binding, len(choices)))
-	ui_close_component(ctx)
-	ctx.last_signal = sig
-	ctx.last_comp = row
-}
 
-ui_segmented_param :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
-	param_idx := ParamIndex(param)
-	_ui_push_key_raw(ctx, u64(param_idx))
-	defer ui_pop_key(ctx)
-	ui_segmented(ctx, _param_choices(ctx, param_idx), ParamBinding{param_idx}, loc)
-}
-
-ui_radio :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, loc := #caller_location) {
-	col := ui_open_component(ctx, loc)
-	sig := ui_signal(ctx, col)
-	t := ui_theme(ctx)
-	size := _text_size(t, t.text_role)
-	col.layout = {dir = .Vertical, gap = t.gap}
-	for choice, i in choices {
-		item := ui_open_component(ctx)
-		if ui_signal(ctx, item).clicked do _binding_pick(ctx, binding, i, len(choices))
-		item.layout.w = ui_fixed(t.control_h + draw_measure_text(ctx.plugin.draw, choice, size).x)
-		item.layout.h = ui_fixed(t.control_h)
-		item.paint_args = {text = choice, text_size = size, index = i, count = len(choices)}
-		ui_set_painter(item, &t.radio, paint_radio)
-		ui_close_component(ctx)
+	if sig.hovered {
+		if p, ok := b_val.param.?; ok && ctx.plugin != nil {
+			if desc := param_desc(ctx.plugin, p); desc.description != "" do ctx.hover_help = desc.description
+		}
 	}
-	_ui_mark_selected(col, _binding_norm_to_index(ctx, binding, len(choices)))
-	ui_close_component(ctx)
-	ctx.last_signal = sig
-	ctx.last_comp = col
-}
-
-ui_radio_param :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) {
-	param_idx := ParamIndex(param)
-	_ui_push_key_raw(ctx, u64(param_idx))
-	defer ui_pop_key(ctx)
-	ui_radio(ctx, _param_choices(ctx, param_idx), ParamBinding{param_idx}, loc)
+	sig.changed = changed
+	_ui_decor_end(ctx, d, &b_val, ctrl, sig)
+	return
 }
 
 _ui_mark_selected :: proc(parent: ^Component, index: int) {
@@ -1252,22 +1283,17 @@ _ui_mark_selected :: proc(parent: ^Component, index: int) {
 	}
 }
 
-ui_zoom_drop_down :: proc(ctx: ^UIContext, loc := #caller_location) {
+ui_zoom_levels :: proc(plug: ^PluginController) -> []f32 {
 	levels := resolve_view_config(plugin_api().get_plugin_descriptor().view).zoom_levels
-	labels: [ZOOM_LEVELS_MAX]string
-	zoom := ui_zoom(ctx.plugin)
 	count := 0
-	selected: f32
-	for level, i in levels {
-		if level <= 0 do break
-		labels[i] = fmt.aprintf("%d%%", int(math.round(level * 100)), allocator = _ui_frame_alloc(ctx))
-		if abs(level - zoom) < abs(levels[int(selected)] - zoom) do selected = f32(i)
+	for l in levels {
+		if l <= 0 do break
 		count += 1
 	}
-	if count < 2 do return
-	before := selected
-	ui_drop_down(ctx, labels[:count], FloatBinding{&selected, 0, f32(count - 1)}, loc)
-	if selected != before do ui_set_zoom(ctx.plugin, levels[int(math.round(selected))])
+	alloc := plug.host.frame_allocator if (plug != nil && plug.host != nil) else context.temp_allocator
+	out := make([]f32, count, alloc)
+	copy(out, levels[:count])
+	return out
 }
 
 // zero is the image's own size, one zero axis keeps the aspect
@@ -1458,31 +1484,69 @@ ui_knob_binding :: proc(ctx: ^UIContext, bind: Binding, label := "", loc := #cal
 	return
 }
 
-// format is for float bindings
-ui_value_readout :: proc(ctx: ^UIContext, binding: ValueBinding, format := "%.2f", text_align: AlignX = .Center, loc := #caller_location) {
+ui_value_readout :: proc{ui_value_readout_param, ui_value_readout_binding, ui_value_readout_f32}
+
+ui_value_readout_param :: proc(ctx: ^UIContext, param: $P, text_align: AlignX = .Center, loc := #caller_location) where intrinsics.type_is_enum(P) || P == ParamIndex {
+	ui_value_readout_binding(ctx, bind_param(ctx.plugin, param), text_align, loc)
+}
+
+ui_value_readout_binding :: proc(ctx: ^UIContext, bind: Binding, text_align: AlignX = .Center, loc := #caller_location) {
+	b_val := bind
+	if b_val.format == nil do return
 	t := ctx.next.theme if ctx.next.theme != nil else ui_theme(ctx)
 	size := _text_size(t, .Value)
-	str := _ui_value_text(ctx, binding, format)
-	// widest value so layout doesn't shift
-	if ctx.next.w == nil do ui_set_next_w(ctx, ui_fixed(math.max(_ui_value_max_width(ctx, binding, format, size), draw_measure_text(ctx.plugin.draw, str, size).x)))
+	buf: [64]u8
+	str := ui_fmt(ctx, "%s", b_val.format(&b_val, b_val.get(&b_val), buf[:]))
+	max_w := draw_measure_text(ctx.plugin.draw, str, size).x
+	if len(b_val.labels) > 0 {
+		for l in b_val.labels do max_w = math.max(max_w, draw_measure_text(ctx.plugin.draw, l, size).x)
+	} else {
+		max_w = math.max(max_w, draw_measure_text(ctx.plugin.draw, b_val.format(&b_val, 0, buf[:]), size).x)
+		max_w = math.max(max_w, draw_measure_text(ctx.plugin.draw, b_val.format(&b_val, 1, buf[:]), size).x)
+	}
+	if ctx.next.w == nil do ui_set_next_w(ctx, ui_fixed(max_w))
 	ui_label(ctx, str, .Value, text_align, loc)
 }
 
-// drag up and down. format is for float bindings
-ui_number_box :: proc(ctx: ^UIContext, binding: ValueBinding, format := "%.2f", loc := #caller_location) {
+ui_value_readout_f32 :: proc(ctx: ^UIContext, val: f32, format := "%.2f", text_align: AlignX = .Center, loc := #caller_location) {
+	ui_label(ctx, ui_fmt(ctx, format, val), .Value, text_align, loc)
+}
+
+ui_number_box :: proc{ui_number_box_param, ui_number_box_binding}
+
+ui_number_box_param :: proc(ctx: ^UIContext, param: $P, label := "", loc := #caller_location) -> (changed: bool) where intrinsics.type_is_enum(P) || P == ParamIndex {
+	idx := ParamIndex(param)
+	_ui_push_key_raw(ctx, u64(idx))
+	defer ui_pop_key(ctx)
+	return ui_number_box_binding(ctx, bind_param(ctx.plugin, idx), label, loc)
+}
+
+ui_number_box_binding :: proc(ctx: ^UIContext, bind: Binding, label := "", loc := #caller_location) -> (changed: bool) {
+	b_val := bind
+	d := _ui_decor_begin(ctx, &b_val, label, .Left, false, true, true, nil, nil, loc)
 	comp := ui_open_component(ctx, loc)
 	sig := ui_signal(ctx, comp)
 	t := ui_theme(ctx)
-	_ui_vertical_drag(ctx, sig, binding, _binding_steps(ctx, binding))
+	changed = ui_edit_value(ctx, sig, &b_val)
+	sig.changed = changed
 	size := _text_size(t, .Value)
-	str := _ui_value_text(ctx, binding, format)
-	w := math.max(_ui_value_max_width(ctx, binding, format, size), draw_measure_text(ctx.plugin.draw, str, size).x)
+	buf: [64]u8
+	str := ui_fmt(ctx, "%s", b_val.format(&b_val, b_val.get(&b_val), buf[:])) if b_val.format != nil else ""
+	w := draw_measure_text(ctx.plugin.draw, str, size).x
+	if len(b_val.labels) > 0 {
+		for l in b_val.labels do w = math.max(w, draw_measure_text(ctx.plugin.draw, l, size).x)
+	} else if b_val.format != nil {
+		w = math.max(w, draw_measure_text(ctx.plugin.draw, b_val.format(&b_val, 0, buf[:]), size).x)
+		w = math.max(w, draw_measure_text(ctx.plugin.draw, b_val.format(&b_val, 1, buf[:]), size).x)
+	}
 	comp.layout.w = ui_fixed(w + t.pad * 2)
 	comp.layout.h = ui_fixed(t.control_h)
 	comp.paint_args.text = str
 	comp.paint_args.text_size = size
 	ui_set_painter(comp, &t.input, paint_number_box)
 	ui_close_component(ctx)
+	_ui_decor_end(ctx, d, &b_val, comp, sig)
+	return
 }
 
 _ui_value_text :: proc(ctx: ^UIContext, binding: ValueBinding, format: string) -> string {
