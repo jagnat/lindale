@@ -960,7 +960,7 @@ _painter_size :: proc(p: ^Painter, default: Vec2f) -> Vec2f {
 }
 
 paint_panel :: proc(d: ^DrawContext, p: ^PaintArgs) {
-	_paint_box(d, p, p.theme.surface)
+	_paint_box(d, p, p.theme.surface, p.theme.border_dim)
 }
 
 // needs NineSlice params
@@ -990,11 +990,13 @@ paint_popup :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	_paint_box(d, p, p.theme.overlay)
 }
 
-_paint_box :: proc(d: ^DrawContext, p: ^PaintArgs, fill: ColorU8) {
+_paint_box :: proc(d: ^DrawContext, p: ^PaintArgs, fill: ColorU8, border: ColorU8 = {}) {
 	t := p.theme
+	b := border if border != {} else t.border
+	if p.painter != nil do b = p.painter.colors[.Border].? or_else b
 	draw_rect(d, {0, 0, p.size.x, p.size.y}, {
 		fill = paint_color(t, p.painter, .Fill, fill),
-		border = paint_color(t, p.painter, .Border, fill),
+		border = b,
 		border_width = t.stroke,
 	}, t.radius)
 }
@@ -1234,13 +1236,15 @@ paint_radio :: proc(d: ^DrawContext, p: ^PaintArgs) {
 }
 
 paint_separator :: proc(d: ^DrawContext, p: ^PaintArgs) {
-	draw_rect(d, {0, 0, p.size.x, p.size.y}, {fill = paint_color(p.theme, p.painter, .Border, p.theme.border)})
+	color := p.theme.border_dim
+	if p.painter != nil do color = p.painter.colors[.Border].? or_else color
+	draw_rect(d, {0, 0, p.size.x, p.size.y}, {fill = color})
 }
 
 // title at the top left, Text recolors it
 paint_section :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	t := p.theme
-	_paint_box(d, p, t.surface)
+	_paint_box(d, p, t.surface, t.border_dim)
 	color := t.text_dim
 	if p.painter != nil do color = p.painter.colors[.Text].? or_else color
 	draw_text(d, p.text, {t.pad, t.pad * 0.5}, color, p.text_size)

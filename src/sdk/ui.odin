@@ -109,6 +109,7 @@ Theme :: struct {
 	track: ColorU8,
 	overlay: ColorU8,
 	border: ColorU8,
+	border_dim: ColorU8,
 	text: ColorU8,
 	text_dim: ColorU8,
 	accent: ColorU8,
@@ -157,6 +158,7 @@ DEFAULT_THEME :: Theme{
 	track = {0xcc, 0xc5, 0xb9, 0xff},
 	overlay = {0x26, 0x28, 0x23, 0xff},
 	border = {0xe9, 0xe6, 0xde, 0xff},
+	border_dim = {0x50, 0x50, 0x50, 0xff},
 	text = {0xe9, 0xe6, 0xde, 0xff},
 	text_dim = {0x9a, 0x97, 0x8f, 0xff},
 	accent = {0x8d, 0xb3, 0x67, 0xff},
@@ -175,15 +177,9 @@ DEFAULT_THEME :: Theme{
 	text_size = _TEXT_SIZES,
 	drag_pixels = 200,
 
-	panel = {colors = #partial {.Border = ColorU8{0x50, 0x50, 0x50, 0xff}}},
 	knob = {size = {64, 64}},
 	slider = {size = {20, 0}},
-	toggle = {
-		size = {40, 22},
-		colors = #partial {.Fill = ColorU8{0x57, 0x72, 0x77, 0xff}, .Track = ColorU8{0x40, 0x35, 0x44, 0xff}},
-	},
-	separator = {colors = #partial {.Border = ColorU8{0x50, 0x50, 0x50, 0xff}}},
-	section = {colors = #partial {.Border = ColorU8{0x50, 0x50, 0x50, 0xff}}},
+	toggle = {size = {40, 22}},
 	scrollbar = {size = {6, 0}},
 	meter = {size = {8, 0}},
 }
@@ -195,6 +191,23 @@ _mix :: proc(base, toward: ColorU8, t: f32) -> ColorU8 {
 	return c
 }
 
+_luma :: proc(c: ColorU8) -> f32 {
+	return (0.2126 * f32(c.r) + 0.7152 * f32(c.g) + 0.0722 * f32(c.b)) / 255
+}
+
+_mix_contrast :: proc(base, target: ColorU8, t: f32) -> ColorU8 {
+	lb := _luma(base)
+	toward := target
+	if abs(lb - _luma(target)) < 0.2 {
+		toward = ColorU8{0xff, 0xff, 0xff, 0xff} if lb < 0.5 else ColorU8{0x00, 0x00, 0x00, 0xff}
+	}
+	return _mix(base, toward, t)
+}
+
+_disabled_alpha :: proc(t: ^Theme) -> f32 {
+	return t.disabled_alpha if t.disabled_alpha > 0 else DEFAULT_THEME.disabled_alpha
+}
+
 // fill is the painter kind's default when .Fill isn't pinned
 paint_color :: proc(t: ^Theme, p: ^Painter, c: ColorRole, fill: ColorU8) -> ColorU8 {
 	base := fill
@@ -204,9 +217,9 @@ paint_color :: proc(t: ^Theme, p: ^Painter, c: ColorRole, fill: ColorU8) -> Colo
 	}
 	switch c {
 	case .Fill: return base
-	case .FillHover: return _mix(base, t.text, t.hover_mix)
-	case .FillActive: return _mix(base, t.text, t.active_mix)
-	case .FillSelected: return _mix(base, t.accent, t.select_mix)
+	case .FillHover: return _mix_contrast(base, t.text, t.hover_mix)
+	case .FillActive: return _mix_contrast(base, t.text, t.active_mix)
+	case .FillSelected: return _mix_contrast(base, t.accent, t.select_mix)
 	case .Track: return t.track
 	case .Text: return t.text
 	case .Border: return t.border
@@ -1111,7 +1124,7 @@ _ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 				if c.interactive && c.id == ctx.active_id do a.state += {.Active}
 			}
 			draw_push_offset(d, {bounds.x, bounds.y})
-			if a.theme.disabled do draw_push_alpha(d, a.theme.disabled_alpha)
+			if a.theme.disabled do draw_push_alpha(d, _disabled_alpha(a.theme))
 			c.paint(d, a)
 			if a.theme.disabled do draw_pop_transform(d)
 			draw_pop_transform(d)
@@ -1144,7 +1157,7 @@ _ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 					if h.key == ctx.active_id do pa.state += {.Active}
 				}
 				draw_push_offset(d, {hr.rect.x, hr.rect.y})
-				if t.disabled do draw_push_alpha(d, t.disabled_alpha)
+				if t.disabled do draw_push_alpha(d, _disabled_alpha(t))
 				h.paint(d, &pa)
 				if t.disabled do draw_pop_transform(d)
 				draw_pop_transform(d)
@@ -1337,9 +1350,29 @@ test_next_widget_theme_covers_one_subtree :: proc(t: ^testing.T) {
 test_paint_color_pins_and_derives :: proc(t: ^testing.T) {
 	th := DEFAULT_THEME
 	testing.expect_value(t, paint_color(&th, &th.knob, .Fill, th.accent), th.accent)
-	testing.expect_value(t, paint_color(&th, &th.toggle, .Fill, th.accent), ColorU8{0x57, 0x72, 0x77, 0xff})
+	pinned := Painter{colors = #partial {.Fill = ColorU8{0x12, 0x34, 0x56, 0xff}}}
+	testing.expect_value(t, paint_color(&th, &pinned, .Fill, th.accent), ColorU8{0x12, 0x34, 0x56, 0xff})
 	th.raised.a = 0x80
 	testing.expect_value(t, paint_color(&th, &th.button, .FillHover, th.raised).a, u8(0x80))
+
+	// low contrast between base and target flips toward black (light base) or white (dark base)
+	light_base := ColorU8{0xf0, 0xf0, 0xf0, 0xff}
+	light_hover := paint_color(&th, nil, .FillHover, light_base)
+	testing.expect(t, _luma(light_hover) < _luma(light_base), "light base darkens when close to text")
+
+	dark_th := th
+	dark_th.text = {0x18, 0x18, 0x18, 0xff}
+	dark_base := ColorU8{0x20, 0x20, 0x20, 0xff}
+	dark_hover := paint_color(&dark_th, nil, .FillHover, dark_base)
+	testing.expect(t, _luma(dark_hover) > _luma(dark_base), "dark base lightens when close to text")
+
+	sel := paint_color(&th, nil, .FillSelected, th.accent)
+	testing.expect(t, sel != th.accent, "selected accent stays distinct")
+
+	zero_th: Theme
+	testing.expect_value(t, _disabled_alpha(&zero_th), DEFAULT_THEME.disabled_alpha)
+	zero_th.disabled_alpha = 0.25
+	testing.expect_value(t, _disabled_alpha(&zero_th), f32(0.25))
 }
 
 _test_cond_sibling :: proc(ctx: ^UIContext, cond: bool) -> Id {
