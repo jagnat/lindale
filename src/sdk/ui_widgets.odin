@@ -13,6 +13,7 @@ TOGGLE_LED :: Painter{paint = paint_toggle_led, size = {16, 16}}
 TOGGLE_POWER :: Painter{paint = paint_toggle_power, size = {30, 30}}
 
 _SEGMENT_INSET :: 2
+_DEFAULT_KNOB_SIZE :: Vec2f{64, 64}
 _SCROLL_MIN_THUMB :: 24
 _METER_HOLD :: 1.5 // seconds
 _METER_FALL_DB :: 24 // per second
@@ -215,7 +216,7 @@ ui_scroll_area :: proc(ctx: ^UIContext, layout: Layout, loc := #caller_location)
 	_ui_set_layout(ctx, content, l)
 	// before the content, so a list builds the rows the bar scrolled to
 	s := _ui_scroll_state(ctx, content.id)
-	disabled := _comp_theme(ctx, area).disabled
+	disabled := area.disabled
 	for a in l.scroll do _ui_scrollbar_drag(ctx, ui_salt_key(area.id, _SALT_SCROLLBAR + u64(a)), s, a, disabled)
 	return true
 }
@@ -369,7 +370,7 @@ ui_momentary :: proc(ctx: ^UIContext, label: string, binding: ToggleBinding = ni
 	_ui_button_content(ctx, comp, label, icon)
 	comp.paint_args.value = 1 if held else 0
 	comp.paint_args.value_t = ui_animate(ctx, ui_salt_key(comp.id, _SALT_VALUE_ANIM), comp.paint_args.value, 18)
-	ui_set_painter(comp, &ui_theme(ctx).momentary, paint_momentary)
+	ui_set_painter(comp, &ui_theme(ctx).button, paint_momentary)
 	ui_close_component(ctx)
 	return
 }
@@ -384,7 +385,7 @@ ui_selectable :: proc(ctx: ^UIContext, label: string, selected: bool, loc := #ca
 	comp.layout.h = ui_fixed(t.control_h)
 	comp.paint_args = {text = label, text_size = size}
 	if selected do comp.paint_args.state += {.Selected}
-	ui_set_painter(comp, &t.selectable, paint_selectable)
+	ui_set_painter(comp, &t.item, paint_selectable)
 	ui_close_component(ctx)
 	return
 }
@@ -457,7 +458,7 @@ ui_drop_down :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, 
 		ctx.active_id = 0
 	}
 	t := ui_theme(ctx)
-	if t.disabled do _ui_popup_close(ctx, box.id)
+	if box.disabled do _ui_popup_close(ctx, box.id)
 	open := _ui_popup_is_open(ctx, box.id)
 	widest: f32
 	for choice in choices {
@@ -490,7 +491,7 @@ ui_drop_down :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, 
 			item.paint_args.text = choice
 			item.paint_args.text_size = _text_size(t, t.text_role)
 			if i == selected do item.paint_args.state += {.Selected}
-			ui_set_painter(item, &t.menu_item, paint_menu_item)
+			ui_set_painter(item, &t.item, paint_menu_item)
 			ui_close_component(ctx)
 		}
 		ui_close_component(ctx)
@@ -531,21 +532,27 @@ _param_choices :: proc(ctx: ^UIContext, param_idx: ParamIndex) -> []string {
 	return choices
 }
 
+_segmented_inset :: proc(t: ^Theme) -> f32 {
+	if s, ok := t.segmented.params.(SegmentedStyle); ok do return s.inset
+	return _SEGMENT_INSET
+}
+
 // equal width segments, a click picks one
 ui_segmented :: proc(ctx: ^UIContext, choices: []string, binding: ValueBinding, loc := #caller_location) {
 	row := ui_open_component(ctx, loc)
 	sig := ui_signal(ctx, row)
 	t := ui_theme(ctx)
 	size := _text_size(t, t.text_role)
+	inset := _segmented_inset(t)
 	widest: f32
 	for choice in choices do widest = math.max(widest, draw_measure_text(ctx.plugin.draw, choice, size).x)
-	row.layout.padding = ui_pad(_SEGMENT_INSET)
+	row.layout.padding = ui_pad(inset)
 	ui_set_painter(row, &t.segmented, paint_segmented)
 	for choice, i in choices {
 		item := ui_open_component(ctx)
 		if ui_signal(ctx, item).clicked do _binding_pick(ctx, binding, i, len(choices))
 		item.layout.w = ui_grow(min = widest + t.pad * 2)
-		item.layout.h = ui_fixed(t.control_h - _SEGMENT_INSET * 2)
+		item.layout.h = ui_fixed(t.control_h - inset * 2)
 		item.paint_args = {text = choice, text_size = size, index = i, count = len(choices)}
 		ui_set_painter(item, &t.segment, paint_segment)
 		ui_close_component(ctx)
@@ -694,12 +701,12 @@ ui_led :: proc(ctx: ^UIContext, on: bool, loc := #caller_location) {
 	} else {
 		_approach(v, 0, 10, ctx.plugin.frame_dt)
 	}
-	size := _painter_size(&t.led, TOGGLE_LED.size)
+	size := TOGGLE_LED.size
 	comp.layout.w = ui_fixed(size.x)
 	comp.layout.h = ui_fixed(size.y)
 	comp.paint_args.value = 1 if on else 0
 	comp.paint_args.value_t = v^
-	ui_set_painter(comp, &t.led, paint_toggle_led)
+	comp.paint = paint_toggle_led
 	ui_close_component(ctx)
 }
 
@@ -759,7 +766,7 @@ ui_knob :: proc(ctx: ^UIContext, binding: ValueBinding, steps := 0, loc := #call
 			size.y /= f32(fs.frames)
 		}
 	}
-	if size == {} do size = DEFAULT_THEME.knob.size
+	if size == {} do size = _DEFAULT_KNOB_SIZE
 	comp.layout.w = ui_fixed(size.x)
 	comp.layout.h = ui_fixed(size.y)
 	comp.paint_args.value = _binding_get_norm(ctx, binding)
@@ -802,7 +809,7 @@ ui_number_box :: proc(ctx: ^UIContext, binding: ValueBinding, format := "%.2f", 
 	comp.layout.h = ui_fixed(t.control_h)
 	comp.paint_args.text = str
 	comp.paint_args.text_size = size
-	ui_set_painter(comp, &t.number_box, paint_number_box)
+	ui_set_painter(comp, &t.input, paint_number_box)
 	ui_close_component(ctx)
 }
 
@@ -978,11 +985,12 @@ paint_panel_nine_slice :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	ys := [4]f32{0, ins.top * ky, p.size.y - ins.bottom * ky, p.size.y}
 	us := [4]f32{0, ins.left / sz.x, 1 - ins.right / sz.x, 1}
 	vs := [4]f32{0, ins.top / sz.y, 1 - ins.bottom / sz.y, 1}
+	tint := _paint_image_tint(p)
 	for j in 0..<3 {
 		for i in 0..<3 {
 			r := RectF32{xs[i], ys[j], xs[i + 1] - xs[i], ys[j + 1] - ys[j]}
 			if r.w <= 0 || r.h <= 0 do continue
-			draw_image(d, ns.image, r, {us[i], vs[j], us[i + 1] - us[i], vs[j + 1] - vs[j]})
+			draw_image(d, ns.image, r, {us[i], vs[j], us[i + 1] - us[i], vs[j + 1] - vs[j]}, tint)
 		}
 	}
 }
@@ -1002,11 +1010,22 @@ _paint_box :: proc(d: ^DrawContext, p: ^PaintArgs, fill: ColorU8, border: ColorU
 	}, t.radius)
 }
 
-// Fill eased toward FillHover, FillActive while held or open
+// Fill eased toward FillHover, then FillActive
 _paint_state_fill :: proc(p: ^PaintArgs, fill: ColorU8) -> ColorU8 {
 	t, pt := p.theme, p.painter
-	if .Active in p.state || .Open in p.state do return paint_color(t, pt, .FillActive, fill)
-	return color_u8_lerp(paint_color(t, pt, .Fill, fill), paint_color(t, pt, .FillHover, fill), p.hover_t)
+	c := color_u8_lerp(paint_color(t, pt, .Fill, fill), paint_color(t, pt, .FillHover, fill), p.hover_t)
+	at := f32(1) if .Open in p.state else p.active_t
+	return color_u8_lerp(c, paint_color(t, pt, .FillActive, fill), at)
+}
+
+_paint_image_tint :: proc(p: ^PaintArgs) -> ColorU8 {
+	white := ColorU8{255, 255, 255, 255}
+	pt := p.painter
+	if pt == nil do return white
+	if pt.colors[.Fill] != nil || pt.colors[.FillHover] != nil || pt.colors[.FillActive] != nil {
+		return _paint_state_fill(p, white)
+	}
+	return white
 }
 
 paint_label :: proc(d: ^DrawContext, p: ^PaintArgs) {
@@ -1115,7 +1134,7 @@ paint_knob_filmstrip :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	n := f32(fs.frames)
 	i := math.round(clamp(p.value, 0, 1) * (n - 1))
 	uv := RectF32{i / n, 0, 1 / n, 1} if fs.horizontal else RectF32{0, i / n, 1, 1 / n}
-	draw_image(d, fs.image, {0, 0, p.size.x, p.size.y}, uv)
+	draw_image(d, fs.image, {0, 0, p.size.x, p.size.y}, uv, _paint_image_tint(p))
 }
 
 paint_number_box :: proc(d: ^DrawContext, p: ^PaintArgs) {
@@ -1221,7 +1240,7 @@ paint_segment :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	t, pt := p.theme, p.painter
 	selected := .Selected in p.state
 	fill := _paint_state_fill(p, t.accent) if selected else _hovered(p, t.overlay)
-	draw_rect(d, {0, 0, p.size.x, p.size.y}, {fill = fill}, math.max(t.radius - _SEGMENT_INSET, 0))
+	draw_rect(d, {0, 0, p.size.x, p.size.y}, {fill = fill}, math.max(t.radius - _segmented_inset(t), 0))
 	text_size := draw_measure_text(d, p.text, p.text_size)
 	color := t.on_accent if selected else paint_color(t, pt, .Text, t.overlay)
 	draw_text(d, p.text, (p.size - text_size) * 0.5, color, p.text_size)

@@ -10,7 +10,7 @@ import "core:math/linalg"
 
 DRAW_CHUNK_COUNT :: 128
 SCISSOR_STACK_DEPTH :: 32
-TRANSFORM_STACK_DEPTH :: 32
+TRANSFORM_STACK_DEPTH :: 64
 
 RectDrawChunk :: struct {
 	next: ^RectDrawChunk,

@@ -776,7 +776,7 @@ facet_setup_controller :: proc(plug: ^sdk.PluginController) -> rawptr {
 	theme.control_h = LABEL_SIZE + 8
 	theme.raised.a = CONTROL_BG_ALPHA
 	theme.overlay.a = CONTROL_BG_ALPHA
-	theme.menu_item.colors[.FillSelected] = CONTROL_HOVER_COLOR
+	theme.item.colors[.FillSelected] = CONTROL_HOVER_COLOR
 	theme.text = CONTROL_TEXT_COLOR
 	theme.border = GRID_COLOR
 	sdk.ui_set_theme(plug.ui, theme)

@@ -37,12 +37,16 @@ NineSlice :: struct {
 	insets: Padding,
 }
 
+SegmentedStyle :: struct {
+	inset: f32,
+}
+
 CustomParams :: struct {
 	ptr: rawptr,
 	type: typeid,
 }
 
-PainterParams :: union { KnobArc, Filmstrip, NineSlice, CustomParams }
+PainterParams :: union { KnobArc, Filmstrip, NineSlice, SegmentedStyle, CustomParams }
 
 painter_custom :: proc(data: ^$T) -> CustomParams {
 	return {ptr = data, type = typeid_of(T)}
@@ -50,7 +54,7 @@ painter_custom :: proc(data: ^$T) -> CustomParams {
 
 painter_params :: proc(p: ^Painter, $T: typeid) -> ^T {
 	if p == nil do return nil
-	when T == KnobArc || T == Filmstrip || T == NineSlice {
+	when T == KnobArc || T == Filmstrip || T == NineSlice || T == SegmentedStyle {
 		if v, ok := &p.params.(T); ok do return v
 		return nil
 	} else {
@@ -134,12 +138,11 @@ Theme :: struct {
 	control_h: f32,
 	text_style: [TextRole]TextStyle,
 	text_role: TextRole,
-	disabled: bool, // widgets ignore input and draw at disabled_alpha
 	drag_pixels: f32,
 
-	panel, popup, label, button, knob, slider, toggle, drop_down, menu_item, number_box: Painter,
-	selectable, momentary, segmented, segment, radio, separator, section: Painter,
-	tab, scrollbar, meter, led: Painter,
+	panel, popup, label, button, knob, slider, toggle: Painter,
+	drop_down, segmented, segment, radio, item, input: Painter,
+	tab, section, separator, scrollbar, meter: Painter,
 }
 
 KNOB_ARC_DEFAULT :: KnobArc{
@@ -194,7 +197,6 @@ DEFAULT_THEME :: Theme{
 	text_style = _TEXT_STYLES,
 	drag_pixels = 200,
 
-	knob = {size = {64, 64}},
 	slider = {size = {20, 0}},
 	toggle = {size = {40, 22}},
 	scrollbar = {size = {6, 0}},
@@ -244,9 +246,13 @@ paint_color :: proc(t: ^Theme, p: ^Painter, c: ColorRole, fill: ColorU8) -> Colo
 	return base
 }
 
-// Persists across frames; call in setup_controller so theme edits survive hot-reload
+// Persists across frames; mid-frame calls apply starting next frame
 ui_set_theme :: proc(ctx: ^UIContext, theme: Theme) {
-	ctx.theme = theme
+	if ctx.current_component == nil {
+		ctx.theme = theme
+		return
+	}
+	ctx.pending_theme = new_clone(theme, _ui_frame_alloc(ctx))
 }
 
 ui_theme :: proc(ctx: ^UIContext) -> ^Theme {
@@ -303,6 +309,15 @@ ui_set_next_theme :: proc(ctx: ^UIContext) -> ^Theme {
 		ctx.next_pending = true
 	}
 	return ctx.next.theme
+}
+
+@(deferred_in = _ui_disabled_end)
+ui_disabled_scoped :: proc(ctx: ^UIContext, disabled: bool) -> bool {
+	if disabled do ctx.disabled_depth += 1
+	return true
+}
+_ui_disabled_end :: proc(ctx: ^UIContext, disabled: bool) {
+	if disabled do ctx.disabled_depth -= 1
 }
 
 Id :: u64
@@ -365,6 +380,7 @@ HitRegion :: struct {
 Component :: struct {
 	id: Id,
 	interactive: bool, // set by ui_signal
+	disabled: bool,
 	layout: Layout,
 	// overrides parent cross-axis alignment
 	align_self_x: Maybe(AlignX),
@@ -440,8 +456,10 @@ UIContext :: struct {
 	mouse: MouseState,
 	theme: Theme,
 	active_theme: ^Theme, // nil = theme
+	pending_theme: ^Theme, // committed to ctx.theme at frame end
 	theme_stack: [UI_MAX_DEPTH]^Theme,
 	theme_depth: int,
+	disabled_depth: int,
 
 	open_popups: [_MAX_OPEN_POPUPS]OpenPopup,
 	open_popup_count: int,
@@ -604,7 +622,7 @@ ui_animate :: proc(ctx: ^UIContext, key: Id, target: f32, rate: f32 = 14) -> f32
 ui_signal :: proc(ctx: ^UIContext, c: ^Component) -> Signal {
 	c.interactive = true
 	c.retained = _ui_retained_get(ctx, c.id)
-	s := _ui_signal_rect(ctx, c.id, c.retained.rect, _comp_theme(ctx, c).disabled)
+	s := _ui_signal_rect(ctx, c.id, c.retained.rect, c.disabled)
 	ctx.last_signal = s
 	ctx.last_comp = c
 	return s
@@ -651,7 +669,7 @@ ui_hit_region :: proc(ctx: ^UIContext, key: Id, rect: RectF32) -> Signal {
 		c.regions = h
 	}
 	c.regions_tail = h
-	return _ui_signal_rect(ctx, k, _ui_retained_get(ctx, k).rect, _comp_theme(ctx, c).disabled)
+	return _ui_signal_rect(ctx, k, _ui_retained_get(ctx, k).rect, c.disabled)
 }
 
 ui_dt :: proc(ctx: ^UIContext) -> f32 {
@@ -848,6 +866,7 @@ ui_open_component :: proc(ctx: ^UIContext, loc := #caller_location) -> ^Componen
 	comp := _ui_alloc_component(ctx)
 	if ctx.next.theme != nil do _ui_push_theme_ptr(ctx, ctx.next.theme)
 	comp.theme = ctx.active_theme
+	comp.disabled = ctx.disabled_depth > 0
 	parent := ctx.current_component
 	_ui_add_child_component(parent, comp)
 	comp.id = _ui_make_key(ctx, parent.id, loc)
@@ -979,6 +998,8 @@ ui_frame_begin :: proc(ctx: ^UIContext) {
 	ctx.override_count = 0
 	ctx.theme_depth = 0
 	ctx.active_theme = nil
+	ctx.pending_theme = nil
+	ctx.disabled_depth = 0
 	ctx.next = {}
 	ctx.next_pending = false
 	ctx.last_comp = nil
@@ -1001,11 +1022,17 @@ ui_frame_end :: proc(ctx: ^UIContext) {
 	assert(ctx.override_count == 0, "component left open at frame end")
 	assert(ctx.key_depth == 0, "ui_push_key without ui_pop_key")
 	assert(ctx.theme_depth == 0, "ui_push_theme without ui_pop_theme")
+	assert(ctx.disabled_depth == 0, "ui_disabled_scoped left unbalanced")
 	_ui_layout_components(ctx)
 	_ui_snap_components_to_pixels(ctx)
 	_ui_resolve_clips(ctx)
 	_ui_update_retained(ctx)
 	_ui_generate_draw_calls(ctx)
+	if ctx.pending_theme != nil {
+		ctx.theme = ctx.pending_theme^
+		ctx.pending_theme = nil
+	}
+	ctx.current_component = nil
 }
 
 // Last frame's rects against this frame's mouse, topmost wins
@@ -1064,7 +1091,7 @@ _ui_update_retained :: proc(ctx: ^UIContext) {
 			continue
 		}
 		r := _ui_retained_get(ctx, c.id)
-		disabled := _comp_theme(ctx, c).disabled
+		disabled := c.disabled
 		z += 1
 		r.z = z
 		r.blocks = c.blocks_input
@@ -1134,16 +1161,16 @@ _ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 				a.hover_t = r.hover_t
 				a.active_t = r.active_t
 			}
-			if a.theme.disabled {
+			if c.disabled {
 				a.state += {.Disabled}
 			} else {
 				if c.interactive && c.id == ctx.hovered_id do a.state += {.Hover}
 				if c.interactive && c.id == ctx.active_id do a.state += {.Active}
 			}
 			draw_push_offset(d, {bounds.x, bounds.y})
-			if a.theme.disabled do draw_push_alpha(d, _disabled_alpha(a.theme))
+			if c.disabled do draw_push_alpha(d, _disabled_alpha(a.theme))
 			c.paint(d, a)
-			if a.theme.disabled do draw_pop_transform(d)
+			if c.disabled do draw_pop_transform(d)
 			draw_pop_transform(d)
 		}
 		if c.regions != nil {
@@ -1167,16 +1194,16 @@ _ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 					theme = t,
 					user = c.paint_args.user,
 				}
-				if t.disabled {
+				if c.disabled {
 					pa.state += {.Disabled}
 				} else {
 					if h.key == ctx.hovered_id do pa.state += {.Hover}
 					if h.key == ctx.active_id do pa.state += {.Active}
 				}
 				draw_push_offset(d, {hr.rect.x, hr.rect.y})
-				if t.disabled do draw_push_alpha(d, _disabled_alpha(t))
+				if c.disabled do draw_push_alpha(d, _disabled_alpha(t))
 				h.paint(d, &pa)
-				if t.disabled do draw_pop_transform(d)
+				if c.disabled do draw_pop_transform(d)
 				draw_pop_transform(d)
 			}
 		}
@@ -1705,12 +1732,52 @@ test_disabled_ignores_input_and_releases :: proc(t: ^testing.T) {
 	_test_signal_frame(&ctx, {pos = {15, 15}})
 	s := _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}, pressed = {.Left}})
 	testing.expect(t, s.dragging, "press")
-	ctx.theme.disabled = true
-	s = _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}})
-	testing.expect(t, s.released && !s.clicked && !s.hovered, "disabling mid drag releases without a click")
-	testing.expect_value(t, ctx.active_id, 0)
-	s = _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}, pressed = {.Left}})
-	testing.expect(t, !s.pressed && !s.dragging, "presses are ignored")
+	if ui_disabled_scoped(&ctx, true) {
+		s = _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}})
+		testing.expect(t, s.released && !s.clicked && !s.hovered, "disabling mid drag releases without a click")
+		testing.expect_value(t, ctx.active_id, 0)
+		s = _test_signal_frame(&ctx, {pos = {15, 15}, down = {.Left}, pressed = {.Left}})
+		testing.expect(t, !s.pressed && !s.dragging, "presses are ignored")
+	}
+}
+
+@(test)
+test_disabled_scoped_nesting_and_deferred_set_theme :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	ctx: UIContext
+	base := DEFAULT_THEME
+	next_th := DEFAULT_THEME
+	next_th.accent = _TEST_ACCENT
+	ui_set_theme(&ctx, base)
+	testing.expect_value(t, ctx.theme.accent, base.accent)
+
+	_test_init_ctx(&ctx)
+	before := ui_open_component(&ctx)
+	ui_close_component(&ctx)
+	ui_set_theme(&ctx, next_th)
+	after := ui_open_component(&ctx)
+	ui_close_component(&ctx)
+	testing.expect_value(t, _comp_theme(&ctx, before).accent, base.accent)
+	testing.expect_value(t, _comp_theme(&ctx, after).accent, base.accent)
+	testing.expect(t, ctx.pending_theme != nil && ctx.pending_theme.accent == _TEST_ACCENT, "mid-frame ui_set_theme queues for next frame")
+
+	a, b_comp, c, d: ^Component
+	if ui_disabled_scoped(&ctx, true) {
+		a = ui_open_component(&ctx)
+		ui_close_component(&ctx)
+		if ui_disabled_scoped(&ctx, false) {
+			b_comp = ui_open_component(&ctx)
+			ui_close_component(&ctx)
+		}
+		if ui_disabled_scoped(&ctx, true) {
+			c = ui_open_component(&ctx)
+			ui_close_component(&ctx)
+		}
+	}
+	d = ui_open_component(&ctx)
+	ui_close_component(&ctx)
+	testing.expect(t, a.disabled && b_comp.disabled && c.disabled && !d.disabled, "nested disabled scopes stay disabled until outer ends")
+	testing.expect_value(t, ctx.disabled_depth, 0)
 }
 
 @(test)
