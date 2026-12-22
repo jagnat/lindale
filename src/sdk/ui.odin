@@ -488,6 +488,7 @@ UIContext :: struct {
 
 	// overrides beat the defaults a widget writes in between (applied at close)
 	override_stack: [UI_MAX_DEPTH]ComponentOverrides,
+	saved_last_stack: [UI_MAX_DEPTH]SavedLastWidget,
 	override_count: int,
 
 	// Hit testing
@@ -508,8 +509,6 @@ UIContext :: struct {
 	wheel_consumed: bool,
 	last_signal: Signal,
 	last_comp: ^Component, // of last_signal, hit regions attach to it
-	popup_saved_last: [_MAX_OPEN_POPUPS]SavedLastWidget,
-	popup_saved_depth: int,
 	raw_mouse: MouseState, // unzoomed, drained from plugin.input
 	mouse: MouseState, // zoomed design space
 	theme: Theme,
@@ -742,12 +741,15 @@ ui_fmt :: proc(ctx: ^UIContext, format: string, args: ..any) -> string {
 	return fmt.aprintf(format, ..args, allocator = ui_frame_allocator(ctx))
 }
 
-// Claims this frame's wheel delta if sig is hovered and allowed to take the wheel
-ui_consume_wheel :: proc(ctx: ^UIContext, sig: Signal) -> Vec2f {
+// Claims this frame's wheel delta on the requested axes if sig is hovered and allowed to take the wheel
+ui_consume_wheel :: proc(ctx: ^UIContext, sig: Signal, axes := bit_set[Axis]{.X, .Y}) -> Vec2f {
 	if !sig.hovered || ctx.mouse.down != {} || ctx.wheel_scroll_id != 0 || ctx.wheel_consumed do return {}
-	if ctx.mouse.scroll_delta == {} do return {}
+	d := ctx.mouse.scroll_delta
+	if .X not_in axes do d.x = 0
+	if .Y not_in axes do d.y = 0
+	if d == {} do return {}
 	ctx.wheel_consumed = true
-	return ctx.mouse.scroll_delta
+	return d
 }
 
 // pos is 0..1 across the ui_last_signal component and stays inside it
@@ -789,22 +791,6 @@ ui_last_signal :: proc(ctx: ^UIContext) -> Signal {
 _ui_clear_last :: proc(ctx: ^UIContext) {
 	ctx.last_comp = nil
 	ctx.last_signal = {}
-}
-
-_ui_push_saved_last :: proc(ctx: ^UIContext) {
-	if ctx.popup_saved_depth < len(ctx.popup_saved_last) {
-		ctx.popup_saved_last[ctx.popup_saved_depth] = {comp = ctx.last_comp, sig = ctx.last_signal}
-		ctx.popup_saved_depth += 1
-	}
-}
-
-_ui_pop_saved_last :: proc(ctx: ^UIContext) {
-	if ctx.popup_saved_depth > 0 {
-		ctx.popup_saved_depth -= 1
-		saved := ctx.popup_saved_last[ctx.popup_saved_depth]
-		ctx.last_comp = saved.comp
-		ctx.last_signal = saved.sig
-	}
 }
 
 _WHEEL_SCROLL_LOCK_S :: 0.7
@@ -926,43 +912,40 @@ _ui_is_descendant :: proc(ctx: ^UIContext, key, ancestor: Id) -> bool {
 _MAX_OPEN_POPUPS :: 8
 
 OpenPopup :: struct {
+	popup_id: Id,
 	anchor_id: Id,
 	seen: bool,
 }
 
-_ui_popup_index :: proc(ctx: ^UIContext, anchor_id: Id) -> int {
+_ui_popup_index :: proc(ctx: ^UIContext, popup_id: Id) -> int {
 	for e, i in ctx.open_popups[:ctx.open_popup_count] {
-		if e.anchor_id == anchor_id do return i
+		if e.popup_id == popup_id do return i
 	}
 	return -1
 }
 
-_ui_popup_is_open :: proc(ctx: ^UIContext, anchor_id: Id) -> bool {
-	return _ui_popup_index(ctx, anchor_id) >= 0
+_ui_popup_is_open :: proc(ctx: ^UIContext, popup_id: Id) -> bool {
+	return _ui_popup_index(ctx, popup_id) >= 0
 }
 
-_ui_popup_open :: proc(ctx: ^UIContext, anchor_id: Id) {
-	if _ui_popup_is_open(ctx, anchor_id) || ctx.open_popup_count == _MAX_OPEN_POPUPS do return
-	ctx.open_popups[ctx.open_popup_count] = {anchor_id = anchor_id, seen = true}
+_ui_popup_open :: proc(ctx: ^UIContext, popup_id: Id, anchor_id: Id = 0) {
+	if _ui_popup_is_open(ctx, popup_id) || ctx.open_popup_count == _MAX_OPEN_POPUPS do return
+	ctx.open_popups[ctx.open_popup_count] = {popup_id = popup_id, anchor_id = anchor_id, seen = true}
 	ctx.open_popup_count += 1
 }
 
-_ui_popup_close :: proc(ctx: ^UIContext, anchor_id: Id) {
-	if i := _ui_popup_index(ctx, anchor_id); i >= 0 do ctx.open_popup_count = i
+_ui_popup_close :: proc(ctx: ^UIContext, popup_id: Id) {
+	if i := _ui_popup_index(ctx, popup_id); i >= 0 do ctx.open_popup_count = i
 }
 
-_ui_popup_keep :: proc(ctx: ^UIContext, anchor_id: Id) {
-	if i := _ui_popup_index(ctx, anchor_id); i >= 0 do ctx.open_popups[i].seen = true
+_ui_popup_keep :: proc(ctx: ^UIContext, popup_id: Id) {
+	if i := _ui_popup_index(ctx, popup_id); i >= 0 do ctx.open_popups[i].seen = true
 }
 
 _ui_close_enclosing_popup :: proc(ctx: ^UIContext, c: ^Component) {
 	for p := c; p != nil; p = p.parent {
 		if _ui_popup_is_open(ctx, p.id) {
 			_ui_popup_close(ctx, p.id)
-			return
-		}
-		if p.float_anchor != nil && _ui_popup_is_open(ctx, p.float_anchor.id) {
-			_ui_popup_close(ctx, p.float_anchor.id)
 			return
 		}
 	}
@@ -981,7 +964,9 @@ _ui_update_popups :: proc(ctx: ^UIContext) {
 		e.seen = false
 	}
 	if .Left in ctx.mouse.pressed || .Right in ctx.mouse.pressed {
-		for ctx.open_popup_count > 0 && !_ui_is_descendant(ctx, ctx.hit_id, ctx.open_popups[ctx.open_popup_count - 1].anchor_id) {
+		for ctx.open_popup_count > 0 {
+			top := ctx.open_popups[ctx.open_popup_count - 1]
+			if _ui_is_descendant(ctx, ctx.hit_id, top.popup_id) || (top.anchor_id != 0 && _ui_is_descendant(ctx, ctx.hit_id, top.anchor_id)) do break
 			ctx.open_popup_count -= 1
 		}
 	}
@@ -1037,6 +1022,7 @@ ui_open_component :: proc(ctx: ^UIContext, loc := #caller_location) -> ^Componen
 	comp.id = _ui_make_key(ctx, parent.id, loc)
 	ctx.current_component = comp
 	ctx.override_stack[ctx.override_count] = ctx.next
+	ctx.saved_last_stack[ctx.override_count] = {comp = ctx.last_comp, sig = ctx.last_signal}
 	ctx.override_count += 1
 	ctx.next = {}
 	ctx.next_pending = false
@@ -1055,6 +1041,7 @@ ui_close_component :: proc(ctx: ^UIContext) {
 	comp := ctx.current_component
 	ctx.override_count -= 1
 	over := ctx.override_stack[ctx.override_count]
+	saved_last := ctx.saved_last_stack[ctx.override_count]
 	if w, ok := over.w.?; ok do comp.layout.w = w
 	if h, ok := over.h.?; ok do comp.layout.h = h
 	if x, ok := over.align_x.?; ok do comp.align_self_x = x
@@ -1065,6 +1052,10 @@ ui_close_component :: proc(ctx: ^UIContext) {
 	}
 	if over.paint_user != nil do _ui_set_paint_user(comp, over.paint_user)
 	if over.theme != nil do ui_pop_theme(ctx)
+	if comp.floating && !comp.interactive {
+		ctx.last_comp = saved_last.comp
+		ctx.last_signal = saved_last.sig
+	}
 	ctx.current_component = comp.parent
 }
 
@@ -1172,7 +1163,6 @@ ui_frame_begin :: proc(ctx: ^UIContext) {
 	ctx.next_pending = false
 	ctx.last_comp = nil
 	ctx.last_signal = {}
-	ctx.popup_saved_depth = 0
 	ctx.frame_counter += 1
 	ctx.root = _ui_alloc_component(ctx)
 	size := ctx.plugin.host.platform.get_size(ctx.plugin.host.renderer)
@@ -2046,14 +2036,14 @@ test_popup_stack_closes_from_the_top :: proc(t: ^testing.T) {
 	ctx.keys.pressed = {.Escape}
 	_ui_update_popups(&ctx)
 	ctx.keys.pressed = {}
-	testing.expect(t, ctx.open_popup_count == 1 && ctx.open_popups[0].anchor_id == 1, "escape closes the top one")
+	testing.expect(t, ctx.open_popup_count == 1 && ctx.open_popups[0].popup_id == 1, "escape closes the top one")
 
 	_ui_popup_open(&ctx, 2)
 	_ui_popup_keep(&ctx, 1)
 	_ui_update_popups(&ctx)
 	_ui_popup_keep(&ctx, 1)
 	_ui_update_popups(&ctx)
-	testing.expect(t, ctx.open_popup_count == 1 && ctx.open_popups[0].anchor_id == 1, "a popup not built for a frame closes")
+	testing.expect(t, ctx.open_popup_count == 1 && ctx.open_popups[0].popup_id == 1, "a popup not built for a frame closes")
 }
 
 @(test)

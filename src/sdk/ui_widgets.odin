@@ -22,6 +22,7 @@ _METER_FALL_DB :: 24 // per second
 
 BINDING_DATA_SIZE :: 64
 
+// data pointers must outlive any open edit (begin/end or momentary hold)
 Binding :: struct #align(16) {
 	data: [BINDING_DATA_SIZE]u8,
 	get: proc(b: ^Binding) -> f32, // normalized 0..1
@@ -271,59 +272,57 @@ bind_enum :: proc(v: ^$E, labels: []string = nil, default_value := E(0)) -> Bind
 }
 
 bind_zoom :: proc(plug: ^PluginController) -> Binding {
+	nearest_index :: proc(levels: []f32, target: f32) -> int {
+		best := 0
+		for zl, i in levels {
+			if abs(zl - target) < abs(levels[best] - target) do best = i
+		}
+		return best
+	}
+	index_to_norm :: proc(i, count: int) -> f32 {
+		return f32(i) / f32(count - 1) if count > 1 else 0
+	}
+	norm_to_index :: proc(norm: f32, count: int) -> int {
+		if count <= 1 do return 0
+		return clamp(int(math.round(clamp(norm, 0, 1) * f32(count - 1))), 0, count - 1)
+	}
+
 	levels := view_zoom_levels(plug)
 	alloc := plug.host.frame_allocator if (plug != nil && plug.host != nil) else context.temp_allocator
 	labels := make([]string, len(levels), alloc)
-	def_idx := 0
 	for zl, i in levels {
 		labels[i] = fmt.aprintf("%d%%", int(math.round(zl * 100)), allocator = alloc)
-		if abs(zl - 1) < abs(levels[def_idx] - 1) do def_idx = i
 	}
-	span := max(len(levels) - 1, 0)
 	out := Binding{
 		get = proc(bind: ^Binding) -> f32 {
 			d := bind_data(bind, BindZoomData)
-			if len(d.levels) <= 1 do return 0
-			cur := view_zoom(d.plug)
-			best := 0
-			for zl, i in d.levels {
-				if abs(zl - cur) < abs(d.levels[best] - cur) do best = i
-			}
-			return f32(best) / f32(len(d.levels) - 1)
+			return index_to_norm(nearest_index(d.levels, view_zoom(d.plug)), len(d.levels))
 		},
 		set = proc(bind: ^Binding, norm: f32) {
 			if bind.read_only do return
 			d := bind_data(bind, BindZoomData)
 			if len(d.levels) == 0 do return
-			idx := clamp(int(math.round(clamp(norm, 0, 1) * f32(len(d.levels) - 1))), 0, len(d.levels) - 1) if len(d.levels) > 1 else 0
-			view_set_zoom(d.plug, d.levels[idx])
+			view_set_zoom(d.plug, d.levels[norm_to_index(norm, len(d.levels))])
 		},
 		format = proc(bind: ^Binding, norm: f32, buf: []u8) -> string {
 			if len(bind.labels) == 0 do return ""
-			idx := clamp(int(math.round(clamp(norm, 0, 1) * f32(len(bind.labels) - 1))), 0, len(bind.labels) - 1) if len(bind.labels) > 1 else 0
-			return bind.labels[idx]
+			return bind.labels[norm_to_index(norm, len(bind.labels))]
 		},
 		parse = proc(bind: ^Binding, text: string) -> (f32, bool) {
 			d := bind_data(bind, BindZoomData)
 			if len(d.levels) == 0 do return 0, false
 			s := strings.trim_space(text)
 			for label, i in bind.labels {
-				if strings.equal_fold(s, label) {
-					return f32(i) / f32(len(d.levels) - 1) if len(d.levels) > 1 else 0, true
-				}
+				if strings.equal_fold(s, label) do return index_to_norm(i, len(d.levels)), true
 			}
 			val, ok := _parse_leading_f32(s)
 			if !ok do return 0, false
 			if val > 10 do val /= 100
-			best := 0
-			for zl, i in d.levels {
-				if abs(zl - val) < abs(d.levels[best] - val) do best = i
-			}
-			return f32(best) / f32(len(d.levels) - 1) if len(d.levels) > 1 else 0, true
+			return index_to_norm(nearest_index(d.levels, val), len(d.levels)), true
 		},
 		labels = labels,
-		steps = span,
-		default_value = f32(def_idx) / f32(span) if span > 0 else 0,
+		steps = max(len(levels) - 1, 0),
+		default_value = index_to_norm(nearest_index(levels, 1), len(levels)),
 	}
 	bind_data(&out, BindZoomData)^ = {plug = plug, levels = levels}
 	return out
@@ -471,8 +470,8 @@ _ui_spacer_on_main_axis :: proc(ctx: ^UIContext, sizing: AxisSizing, loc := #cal
 	} else {
 		comp.layout.h = sizing
 	}
-	ui_close_component(ctx)
 	_ui_clear_last(ctx)
+	ui_close_component(ctx)
 }
 
 ui_separator :: proc(ctx: ^UIContext, loc := #caller_location) {
@@ -485,8 +484,8 @@ ui_separator :: proc(ctx: ^UIContext, loc := #caller_location) {
 		comp.layout.w, comp.layout.h = ui_grow(), thick
 	}
 	ui_set_painter(comp, &t.separator, paint_separator)
-	ui_close_component(ctx)
 	_ui_clear_last(ctx)
+	ui_close_component(ctx)
 }
 
 // a box with a title, w and h size the box and the rest lays out its content
@@ -664,8 +663,8 @@ ui_label :: proc(ctx: ^UIContext, text: string, role: Maybe(TextRole) = nil, tex
 	comp.layout.h = ui_fixed(text_size.y)
 	comp.paint_args = {text = text, text_style = ts, text_align = text_align}
 	ui_set_painter(comp, &t.label, paint_label)
-	ui_close_component(ctx)
 	_ui_clear_last(ctx)
+	ui_close_component(ctx)
 }
 
 // icon takes the text color
@@ -810,26 +809,27 @@ ContextMenuState :: struct {
 @(deferred_in_out = _ui_popover_close)
 ui_popover :: proc(ctx: ^UIContext, open: ^bool, placement := FloatPlacement{side = .OutsideBottom}, layout := Layout{}, loc := #caller_location) -> bool {
 	anchor := ctx.last_comp
-	anchor_id := anchor.id if anchor != nil else _ui_make_key(ctx, ctx.current_component.id, loc)
-	st, _ := ui_retained_state(ctx, ui_salt_id(anchor_id, _SALT_POPOVER), PopoverState)
+	anchor_id := anchor.id if anchor != nil else Id(0)
+	popup_id := _ui_make_key(ctx, anchor.id if anchor != nil else ctx.current_component.id, loc)
+	st, _ := ui_retained_state(ctx, ui_salt_id(popup_id, _SALT_POPOVER), PopoverState)
 	if !open^ || (anchor != nil && anchor.disabled) {
-		_ui_popup_close(ctx, anchor_id)
+		_ui_popup_close(ctx, popup_id)
 		open^ = false
 		st.was_open = false
 		return false
 	}
 	if !st.was_open {
-		_ui_popup_open(ctx, anchor_id)
+		_ui_popup_open(ctx, popup_id, anchor_id)
 		st.was_open = true
-	} else if !_ui_popup_is_open(ctx, anchor_id) {
+	} else if !_ui_popup_is_open(ctx, popup_id) {
 		open^ = false
 		st.was_open = false
 		return false
 	} else {
-		_ui_popup_keep(ctx, anchor_id)
+		_ui_popup_keep(ctx, popup_id)
 	}
 	popup := ui_open_component(ctx, loc)
-	if anchor == nil do popup.id = anchor_id
+	popup.id = popup_id
 	t := ui_theme(ctx)
 	ui_set_painter(popup, &t.popup, paint_popup)
 	l := layout
@@ -843,14 +843,10 @@ ui_popover :: proc(ctx: ^UIContext, open: ^bool, placement := FloatPlacement{sid
 	popup.float = placement
 	popup.float_anchor = anchor
 	popup.blocks_input = true
-	_ui_push_saved_last(ctx)
 	return true
 }
 _ui_popover_close :: proc(ctx: ^UIContext, open: ^bool, placement: FloatPlacement, layout: Layout, loc: runtime.Source_Code_Location, opened: bool) {
-	if opened {
-		ui_close_component(ctx)
-		_ui_pop_saved_last(ctx)
-	}
+	if opened do ui_close_component(ctx)
 }
 
 // Right-click menu for the last widget, positioned at the mouse
@@ -879,14 +875,10 @@ ui_context_menu :: proc(ctx: ^UIContext, loc := #caller_location) -> bool {
 	popup.float = {side = .Inside, offset = st.pos}
 	popup.float_anchor = ctx.root
 	popup.blocks_input = true
-	_ui_push_saved_last(ctx)
 	return true
 }
 _ui_context_menu_close :: proc(ctx: ^UIContext, loc: runtime.Source_Code_Location, opened: bool) {
-	if opened {
-		ui_close_component(ctx)
-		_ui_pop_saved_last(ctx)
-	}
+	if opened do ui_close_component(ctx)
 }
 
 ui_menu_item :: proc(ctx: ^UIContext, label: string, icon := Icon{}, loc := #caller_location) -> (clicked: bool) {
@@ -986,7 +978,7 @@ ui_edit_value :: proc(ctx: ^UIContext, sig: Signal, bind: ^Binding, opts := Widg
 		}
 
 		// Wheel editing: hovered control takes the wheel even at its limit, unless a scroll container holds the wheel lock or a mouse button is down
-		if wheel := ui_consume_wheel(ctx, sig); wheel.y != 0 {
+		if wheel := ui_consume_wheel(ctx, sig, {.Y}); wheel.y != 0 {
 			before := bind.get(bind)
 			dir := f32(1) if wheel.y > 0 else -1
 			next := before
@@ -1113,7 +1105,7 @@ ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROP_D
 				if item_sig.hovered && .Left in ctx.mouse.released {
 					changed = _binding_commit_index(ctx, box.id, &b_val, i, len(choices))
 					st.open = false
-					_ui_popup_close(ctx, box.id)
+					_ui_close_enclosing_popup(ctx, item.parent)
 				}
 				item.layout.w = ui_fixed(item_w)
 				item.layout.h = ui_fixed(t.control_h)
@@ -1249,8 +1241,8 @@ ui_image :: proc(ctx: ^UIContext, img: ImageId, size := Vec2f{}, loc := #caller_
 	comp.layout.h = ui_fixed(sz.y)
 	comp.paint = _paint_image
 	comp.paint_args.icon = {image = img}
-	ui_close_component(ctx)
 	_ui_clear_last(ctx)
+	ui_close_component(ctx)
 }
 
 _paint_image :: proc(d: ^DrawContext, p: ^PaintArgs) {
@@ -1343,8 +1335,8 @@ ui_led :: proc(ctx: ^UIContext, on: bool, loc := #caller_location) {
 	comp.paint_args.value = 1 if on else 0
 	comp.paint_args.value_t = v^
 	ui_set_painter(comp, &t.led, paint_toggle_led)
-	ui_close_component(ctx)
 	_ui_clear_last(ctx)
+	ui_close_component(ctx)
 }
 
 ui_toggle :: proc{ui_toggle_param, ui_toggle_binding}
@@ -2483,6 +2475,21 @@ test_last_widget_passive_and_popover_restore :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, ctx.last_comp == btn, "closing popover restores anchor as last_comp")
 
+	ui_set_next_float(&ctx, {side = .OutsideTop, anchor_to_last = true})
+	if ui_panel(&ctx, {w = ui_fixed(60), h = ui_fixed(20)}) {
+		inner := _test_open_comp(&ctx, ui_fixed(20), ui_fixed(20))
+		ui_make_interactive(&ctx, inner)
+		_test_close_comp(&ctx)
+		testing.expect(t, ctx.last_comp == inner, "inside floating panel, last_comp is inner widget")
+	}
+	testing.expect(t, ctx.last_comp == btn, "closing floating panel restores outer last_comp")
+
+	ui_set_next_float(&ctx, {align_x = .Right})
+	fbtn := _test_open_comp(&ctx, ui_fixed(40), ui_fixed(20))
+	ui_make_interactive(&ctx, fbtn)
+	_test_close_comp(&ctx)
+	testing.expect(t, ctx.last_comp == fbtn, "floating interactive leaf stays last_comp")
+
 	ui_separator(&ctx)
 	testing.expect(t, ctx.last_comp == nil && ctx.last_signal.id == 0, "passive widget clears last_comp")
 }
@@ -2587,4 +2594,45 @@ test_bind_zoom :: proc(t: ^testing.T) {
 	testing.expect(t, _approx(plug.pending_zoom, 2.0), "set queues pending zoom")
 	n, ok := bz.parse(&bz, "150%")
 	testing.expect(t, ok && _approx(n, f32(2) / 3), "parse label")
+}
+
+@(test)
+test_wheel_consume_respects_axes_and_sibling_popovers :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	plug: PluginController
+	ctx := UIContext{plugin = &plug, theme = DEFAULT_THEME}
+
+	// Horizontal wheel is not consumed by ui_edit_value (which only consumes Y)
+	v: f32 = 0.5
+	bind := bind_f32(&v, 0, 1)
+	_test_signal_frame(&ctx, {pos = {15, 15}})
+	s := _test_signal_frame(&ctx, {pos = {15, 15}, scroll_delta = {40, 0}})
+	ui_edit_value(&ctx, s, &bind)
+	testing.expect(t, !ctx.wheel_consumed && _approx(v, 0.5), "horizontal wheel left unconsumed for scroll containers")
+
+	// Two sibling popovers on the same anchor do not collide
+	open_a, open_b := true, false
+	frame :: proc(ctx: ^UIContext, open_a, open_b: ^bool) -> (pop_a, pop_b: ^Component) {
+		_ui_hit_test(ctx)
+		_ui_update_popups(ctx)
+		_test_init_ctx(ctx)
+		btn := _test_open_comp(ctx, ui_fixed(60), ui_fixed(20))
+		ui_make_interactive(ctx, btn)
+		_test_close_comp(ctx)
+		if ui_popover(ctx, open_a, {side = .OutsideBottom}, {w = ui_fixed(80), h = ui_fixed(40)}) {
+			pop_a = ctx.current_component
+		}
+		if ui_popover(ctx, open_b, {side = .OutsideTop}, {w = ui_fixed(80), h = ui_fixed(40)}) {
+			pop_b = ctx.current_component
+		}
+		_ui_layout_components(ctx)
+		_ui_resolve_clips(ctx)
+		_ui_update_retained(ctx)
+		return
+	}
+	pop_a, pop_b := frame(&ctx, &open_a, &open_b)
+	testing.expect(t, open_a && pop_a != nil && pop_b == nil && ctx.open_popup_count == 1, "closed sibling popover does not clear open popover from popup stack")
+	ctx.keys = {pressed = {.Escape}}
+	pop_a, pop_b = frame(&ctx, &open_a, &open_b)
+	testing.expect(t, !open_a && pop_a == nil && pop_b == nil && ctx.open_popup_count == 0, "escape dismisses open popover instead of closed sibling resetting its state")
 }
