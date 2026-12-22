@@ -352,11 +352,11 @@ _draw_clear :: proc(ctx: ^DrawContext) {
 	ctx.batches_last = nil
 	ctx.total_instance_count = 0
 	ctx.scissor_depth = 0
-	ctx.transform = {scale = ui_zoom(ctx.plugin), alpha = 1}
+	ctx.transform = {scale = view_zoom(ctx.plugin), alpha = 1}
 	ctx.transform_depth = 0
 
 	size := ctx.plugin.host.platform.get_size(ctx.plugin.host.renderer)
-	_font_set_scale(&ctx.font_state, size.scale_factor, ui_zoom(ctx.plugin))
+	_font_set_scale(&ctx.font_state, size.scale_factor, view_zoom(ctx.plugin))
 }
 
 _draw_submit :: proc(ctx: ^DrawContext) {
@@ -484,7 +484,7 @@ _image_texture :: proc(ctx: ^DrawContext, id: ImageId) -> TextureHandle {
 	plug := ctx.plugin
 	p, r := plug.host.platform, plug.host.renderer
 	img := &ctx.images[id - 1]
-	v := 1 if img.variants[1].pixels != nil && p.get_size(r).scale_factor * ui_zoom(plug) > 1 else 0
+	v := 1 if img.variants[1].pixels != nil && p.get_size(r).scale_factor * view_zoom(plug) > 1 else 0
 	tex := &plug.image_textures[img.slot]
 	if img.uploaded != v + 1 {
 		px := img.variants[v]
@@ -538,7 +538,7 @@ draw_icon :: proc(ctx: ^DrawContext, icon: Icon, rect: RectF32, tint: ColorU8) {
 }
 
 draw_measure_text_size :: proc(ctx: ^DrawContext, text: string, size: f32 = DEFAULT_FONT_SIZE) -> Vec2f {
-	z := ui_zoom(ctx.plugin)
+	z := view_zoom(ctx.plugin)
 	return _font_measure_bounds(&ctx.font_state, text, size * z) / z
 }
 

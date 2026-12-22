@@ -1772,7 +1772,7 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 		context = view.ctx
 		controller := container_of(view, LindaleController, "view")
 		cur := view.plugin.view_bounds
-		clamp_to_view_config(rect, cur.w, cur.h, sdk.zoom_view_config(controller.rt.view_config, sdk.ui_zoom(view.plugin)))
+		clamp_to_view_config(rect, cur.w, cur.h, sdk.zoom_view_config(controller.rt.view_config, sdk.view_zoom(view.plugin)))
 		// log.debug("lv_checkSizeConstraint -> r:", rect.right, "b:", rect.bottom)
 		return vst3.kResultOk
 	}

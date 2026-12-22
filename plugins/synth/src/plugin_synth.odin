@@ -495,35 +495,41 @@ synth_draw :: proc(plug: ^sdk.PluginController) {
 		}
 	}
 
+	_knob :: proc(ui: ^sdk.UIContext, param: Param) {
+		if sdk.ui_container(ui, {dir = .Vertical, gap = 4, align_x = .Center}) {
+			sdk.ui_label(ui, sdk.param_desc(ui.plugin, param).name)
+			sdk.ui_knob(ui, param)
+			sdk.ui_value_readout(ui, param)
+		}
+	}
+
 	if sdk.ui_frame_scoped(plug.ui) {
-		t := sdk.ui_push_theme_scoped(plug.ui)
-		t.label_pos = .Above
-		t.value_pos = .Below
-		if sdk.ui_box(plug.ui, {dir = .Vertical, w = sdk.ui_grow(), h = sdk.ui_grow(), padding = sdk.ui_pad(10), gap = 40}) {
+		if sdk.ui_panel(plug.ui, {dir = .Vertical, w = sdk.ui_grow(), h = sdk.ui_grow(), padding = sdk.ui_pad(10), gap = 40}) {
 			// Envelope params
-			if sdk.ui_panel(plug.ui, {w = sdk.ui_grow(), gap = 6}) {
-				sdk.ui_knob(plug.ui, Param.Attack)
-				sdk.ui_knob(plug.ui, Param.Decay)
-				sdk.ui_knob(plug.ui, Param.Sustain)
-				sdk.ui_knob(plug.ui, Param.Release)
-				sdk.ui_knob(plug.ui, Param.Gain)
+			if sdk.ui_container(plug.ui, {w = sdk.ui_grow(), gap = 6}) {
+				_knob(plug.ui, .Attack)
+				_knob(plug.ui, .Decay)
+				_knob(plug.ui, .Sustain)
+				_knob(plug.ui, .Release)
+				_knob(plug.ui, .Gain)
 			}
 			// Oscillator param
-			if sdk.ui_panel(plug.ui, {w = sdk.ui_grow(), h = sdk.ui_grow(), gap = 10}) {
-				sdk.ui_knob(plug.ui, Param.Osc1Wave)
-				sdk.ui_knob(plug.ui, Param.Osc2Wave)
-				sdk.ui_knob(plug.ui, Param.OscMix)
-				sdk.ui_knob(plug.ui, Param.Osc2Det)
+			if sdk.ui_container(plug.ui, {w = sdk.ui_grow(), h = sdk.ui_grow(), gap = 10}) {
+				_knob(plug.ui, .Osc1Wave)
+				_knob(plug.ui, .Osc2Wave)
+				_knob(plug.ui, .OscMix)
+				_knob(plug.ui, .Osc2Det)
 			}
 			sdk.ui_canvas(plug.ui, scope_draw, &fft_data)
 			
 			// Arp controls
-			if sdk.ui_panel(plug.ui, {dir = .Vertical, w = sdk.ui_grow(), gap = 6}) {
+			if sdk.ui_container(plug.ui, {dir = .Vertical, w = sdk.ui_grow(), gap = 6}) {
 				sdk.ui_toggle(plug.ui, Param.ArpOn, "Arp On")
-				ht := sdk.ui_push_theme_scoped(plug.ui)
-				ht.label_pos = .Left
-				ht.value_pos = .Right
-				sdk.ui_slider(plug.ui, Param.ArpRate, .Horizontal)
+				if sdk.ui_container(plug.ui, {w = sdk.ui_grow(), gap = 6, align_y = .Center}) {
+					sdk.ui_label(plug.ui, sdk.param_desc(plug, Param.ArpRate).name)
+					sdk.ui_slider(plug.ui, Param.ArpRate, .Horizontal)
+					sdk.ui_value_readout(plug.ui, Param.ArpRate, .Right)
+				}
 			}
 		}
 	}

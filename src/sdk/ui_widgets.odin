@@ -20,15 +20,13 @@ _SCROLL_MIN_THUMB :: 24
 _METER_HOLD :: 1.5 // seconds
 _METER_FALL_DB :: 24 // per second
 
-Scale :: enum { Linear, Log, DB }
-
-BINDING_DATA_SIZE :: 48
+BINDING_DATA_SIZE :: 64
 
 Binding :: struct #align(16) {
 	data: [BINDING_DATA_SIZE]u8,
 	get: proc(b: ^Binding) -> f32, // normalized 0..1
 	set: proc(b: ^Binding, norm: f32),
-	begin, end: proc(b: ^Binding), // nil for non-params
+	begin, end: proc(b: ^Binding),
 	format: proc(b: ^Binding, norm: f32, buf: []u8) -> string,
 	parse: proc(b: ^Binding, text: string) -> (norm: f32, ok: bool),
 	param: Maybe(ParamIndex),
@@ -48,7 +46,8 @@ bind_data :: proc(b: ^Binding, $T: typeid) -> ^T {
 BindF32Data :: struct {
 	val: ^f32,
 	min, max: f32,
-	scale: Scale,
+	curve: ParamCurve,
+	skew: f32,
 	format: string,
 }
 
@@ -66,32 +65,39 @@ BindParamData :: struct {
 	idx: ParamIndex,
 }
 
-_scale_to_norm :: proc(v, min_v, max_v: f32, scale: Scale) -> f32 {
+BindZoomData :: struct {
+	plug: ^PluginController,
+	levels: []f32,
+}
+
+_curve_to_norm :: proc(v, min_v, max_v: f32, curve: ParamCurve, skew: f32) -> f32 {
 	if max_v <= min_v do return 0
-	switch scale {
-	case .Linear:
+	switch curve {
+	case .Auto, .Linear:
 		return clamp((v - min_v) / (max_v - min_v), 0, 1)
 	case .Log:
 		if min_v <= 0 do return clamp((v - min_v) / (max_v - min_v), 0, 1)
 		return clamp(math.ln(clamp(v, min_v, max_v) / min_v) / math.ln(max_v / min_v), 0, 1)
-	case .DB:
+	case .Skew:
 		t := clamp((v - min_v) / (max_v - min_v), 0, 1)
-		return t * t
+		if skew <= 0 do return t
+		return math.pow(t, skew)
 	}
 	return 0
 }
 
-_scale_from_norm :: proc(norm, min_v, max_v: f32, scale: Scale) -> f32 {
+_curve_from_norm :: proc(norm, min_v, max_v: f32, curve: ParamCurve, skew: f32) -> f32 {
 	n := clamp(norm, 0, 1)
 	if max_v <= min_v do return min_v
-	switch scale {
-	case .Linear:
+	switch curve {
+	case .Auto, .Linear:
 		return min_v + n * (max_v - min_v)
 	case .Log:
 		if min_v <= 0 do return min_v + n * (max_v - min_v)
 		return min_v * math.pow(max_v / min_v, n)
-	case .DB:
-		return min_v + math.sqrt(n) * (max_v - min_v)
+	case .Skew:
+		if skew <= 0 do return min_v + n * (max_v - min_v)
+		return min_v + math.pow(n, 1 / skew) * (max_v - min_v)
 	}
 	return min_v
 }
@@ -112,35 +118,35 @@ _parse_leading_f32 :: proc(text: string) -> (f32, bool) {
 	return strconv.parse_f32(s[:end])
 }
 
-bind_f32 :: proc(v: ^f32, min, max: f32, default_val: f32 = 0, scale := Scale.Linear, format := "%.2f") -> Binding {
+bind_f32 :: proc(v: ^f32, min, max: f32, default_value: f32 = 0, curve := ParamCurve.Linear, skew: f32 = 1, format := "%.2f") -> Binding {
 	out := Binding{
 		get = proc(bind: ^Binding) -> f32 {
 			d := bind_data(bind, BindF32Data)
-			return _scale_to_norm(d.val^, d.min, d.max, d.scale)
+			return _curve_to_norm(d.val^, d.min, d.max, d.curve, d.skew)
 		},
 		set = proc(bind: ^Binding, norm: f32) {
 			if bind.read_only do return
 			d := bind_data(bind, BindF32Data)
-			d.val^ = _scale_from_norm(norm, d.min, d.max, d.scale)
+			d.val^ = _curve_from_norm(norm, d.min, d.max, d.curve, d.skew)
 		},
 		format = proc(bind: ^Binding, norm: f32, buf: []u8) -> string {
 			d := bind_data(bind, BindF32Data)
-			return fmt.bprintf(buf, d.format, _scale_from_norm(norm, d.min, d.max, d.scale))
+			return fmt.bprintf(buf, d.format, _curve_from_norm(norm, d.min, d.max, d.curve, d.skew))
 		},
 		parse = proc(bind: ^Binding, text: string) -> (f32, bool) {
 			d := bind_data(bind, BindF32Data)
 			val, ok := _parse_leading_f32(text)
 			if !ok do return 0, false
-			return _scale_to_norm(val, d.min, d.max, d.scale), true
+			return _curve_to_norm(val, d.min, d.max, d.curve, d.skew), true
 		},
-		default_value = _scale_to_norm(default_val, min, max, scale),
+		default_value = _curve_to_norm(default_value, min, max, curve, skew),
 		bipolar = min < 0 && max > 0,
 	}
-	bind_data(&out, BindF32Data)^ = {val = v, min = min, max = max, scale = scale, format = format}
+	bind_data(&out, BindF32Data)^ = {val = v, min = min, max = max, curve = curve, skew = skew, format = format}
 	return out
 }
 
-bind_int :: proc(v: ^int, min, max: int, default_val: int = 0, labels: []string = nil) -> Binding {
+bind_int :: proc(v: ^int, min, max: int, default_value: int = 0, labels: []string = nil) -> Binding {
 	span := max - min if max > min else 0
 	out := Binding{
 		get = proc(bind: ^Binding) -> f32 {
@@ -178,18 +184,18 @@ bind_int :: proc(v: ^int, min, max: int, default_val: int = 0, labels: []string 
 		},
 		labels = labels,
 		steps = span,
-		default_value = clamp(f32(default_val - min) / f32(span), 0, 1) if span > 0 else 0,
+		default_value = clamp(f32(default_value - min) / f32(span), 0, 1) if span > 0 else 0,
 		bipolar = min < 0 && max > 0,
 	}
 	bind_data(&out, BindIntData)^ = {val = v, min = min, max = max}
 	return out
 }
 
-bind_choice :: proc(v: ^int, labels: []string, default_val: int = 0) -> Binding {
-	return bind_int(v, 0, max(len(labels) - 1, 0), default_val, labels)
+bind_choice :: proc(v: ^int, labels: []string, default_value: int = 0) -> Binding {
+	return bind_int(v, 0, max(len(labels) - 1, 0), default_value, labels)
 }
 
-bind_bool :: proc(v: ^bool, default_val := false) -> Binding {
+bind_bool :: proc(v: ^bool, default_value := false) -> Binding {
 	out := Binding{
 		get = proc(bind: ^Binding) -> f32 {
 			return 1 if bind_data(bind, BindBoolData).val^ else 0
@@ -208,13 +214,13 @@ bind_bool :: proc(v: ^bool, default_val := false) -> Binding {
 			return 0, false
 		},
 		steps = 1,
-		default_value = 1 if default_val else 0,
+		default_value = 1 if default_value else 0,
 	}
 	bind_data(&out, BindBoolData)^ = {val = v}
 	return out
 }
 
-bind_enum :: proc(v: ^$E, labels: []string = nil, default_val := E(0)) -> Binding where intrinsics.type_is_enum(E) {
+bind_enum :: proc(v: ^$E, labels: []string = nil, default_value := E(0)) -> Binding where intrinsics.type_is_enum(E) {
 	EnumData :: struct { val: ^E }
 	lo :: int(min(E))
 	hi :: int(max(E))
@@ -258,9 +264,68 @@ bind_enum :: proc(v: ^$E, labels: []string = nil, default_val := E(0)) -> Bindin
 		},
 		labels = labels,
 		steps = span,
-		default_value = clamp(f32(int(default_val) - lo) / f32(span), 0, 1) if span > 0 else 0,
+		default_value = clamp(f32(int(default_value) - lo) / f32(span), 0, 1) if span > 0 else 0,
 	}
 	bind_data(&out, EnumData)^ = {val = v}
+	return out
+}
+
+bind_zoom :: proc(plug: ^PluginController) -> Binding {
+	levels := view_zoom_levels(plug)
+	alloc := plug.host.frame_allocator if (plug != nil && plug.host != nil) else context.temp_allocator
+	labels := make([]string, len(levels), alloc)
+	def_idx := 0
+	for zl, i in levels {
+		labels[i] = fmt.aprintf("%d%%", int(math.round(zl * 100)), allocator = alloc)
+		if abs(zl - 1) < abs(levels[def_idx] - 1) do def_idx = i
+	}
+	span := max(len(levels) - 1, 0)
+	out := Binding{
+		get = proc(bind: ^Binding) -> f32 {
+			d := bind_data(bind, BindZoomData)
+			if len(d.levels) <= 1 do return 0
+			cur := view_zoom(d.plug)
+			best := 0
+			for zl, i in d.levels {
+				if abs(zl - cur) < abs(d.levels[best] - cur) do best = i
+			}
+			return f32(best) / f32(len(d.levels) - 1)
+		},
+		set = proc(bind: ^Binding, norm: f32) {
+			if bind.read_only do return
+			d := bind_data(bind, BindZoomData)
+			if len(d.levels) == 0 do return
+			idx := clamp(int(math.round(clamp(norm, 0, 1) * f32(len(d.levels) - 1))), 0, len(d.levels) - 1) if len(d.levels) > 1 else 0
+			view_set_zoom(d.plug, d.levels[idx])
+		},
+		format = proc(bind: ^Binding, norm: f32, buf: []u8) -> string {
+			if len(bind.labels) == 0 do return ""
+			idx := clamp(int(math.round(clamp(norm, 0, 1) * f32(len(bind.labels) - 1))), 0, len(bind.labels) - 1) if len(bind.labels) > 1 else 0
+			return bind.labels[idx]
+		},
+		parse = proc(bind: ^Binding, text: string) -> (f32, bool) {
+			d := bind_data(bind, BindZoomData)
+			if len(d.levels) == 0 do return 0, false
+			s := strings.trim_space(text)
+			for label, i in bind.labels {
+				if strings.equal_fold(s, label) {
+					return f32(i) / f32(len(d.levels) - 1) if len(d.levels) > 1 else 0, true
+				}
+			}
+			val, ok := _parse_leading_f32(s)
+			if !ok do return 0, false
+			if val > 10 do val /= 100
+			best := 0
+			for zl, i in d.levels {
+				if abs(zl - val) < abs(d.levels[best] - val) do best = i
+			}
+			return f32(best) / f32(len(d.levels) - 1) if len(d.levels) > 1 else 0, true
+		},
+		labels = labels,
+		steps = span,
+		default_value = f32(def_idx) / f32(span) if span > 0 else 0,
+	}
+	bind_data(&out, BindZoomData)^ = {plug = plug, levels = levels}
 	return out
 }
 
@@ -366,25 +431,25 @@ ui_set_layout :: proc(ctx: ^UIContext, c: ^Component, layout: Layout) {
 }
 
 // invisible
-@(deferred_in = _ui_panel_close)
-ui_panel :: proc(ctx: ^UIContext, layout: Layout = {}, loc := #caller_location) -> bool {
+@(deferred_in = _ui_container_close)
+ui_container :: proc(ctx: ^UIContext, layout: Layout = {}, loc := #caller_location) -> bool {
 	comp := ui_open_component(ctx, loc)
 	ui_set_layout(ctx, comp, layout)
 	return true
 }
-_ui_panel_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Source_Code_Location) {
+_ui_container_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Source_Code_Location) {
 	ui_close_component(ctx)
 }
 
 // draws the theme panel background
-@(deferred_in = _ui_box_close)
-ui_box :: proc(ctx: ^UIContext, layout: Layout = {}, loc := #caller_location) -> bool {
+@(deferred_in = _ui_panel_close)
+ui_panel :: proc(ctx: ^UIContext, layout: Layout = {}, loc := #caller_location) -> bool {
 	comp := ui_open_component(ctx, loc)
 	ui_set_layout(ctx, comp, layout)
 	ui_set_painter(comp, &ui_theme(ctx).panel, paint_panel)
 	return true
 }
-_ui_box_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Source_Code_Location) {
+_ui_panel_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Source_Code_Location) {
 	ui_close_component(ctx)
 }
 
@@ -407,6 +472,7 @@ _ui_spacer_on_main_axis :: proc(ctx: ^UIContext, sizing: AxisSizing, loc := #cal
 		comp.layout.h = sizing
 	}
 	ui_close_component(ctx)
+	_ui_clear_last(ctx)
 }
 
 ui_separator :: proc(ctx: ^UIContext, loc := #caller_location) {
@@ -420,6 +486,7 @@ ui_separator :: proc(ctx: ^UIContext, loc := #caller_location) {
 	}
 	ui_set_painter(comp, &t.separator, paint_separator)
 	ui_close_component(ctx)
+	_ui_clear_last(ctx)
 }
 
 // a box with a title, w and h size the box and the rest lays out its content
@@ -554,9 +621,9 @@ _scroll_thumb :: proc(track, lo, hi: f32) -> (pos, length: f32) {
 }
 
 // Rows to build in the open vertical scroll area, each row_h tall. Rows outside become padding
-ui_list_visible :: proc(ctx: ^UIContext, count: int, row_h: f32) -> (first, last: int) {
+ui_list_get_visible_range :: proc(ctx: ^UIContext, count: int, row_h: f32) -> (first, last: int) {
 	c := ctx.current_component
-	assert(.Y in c.layout.scroll, "ui_list_visible needs a vertical scroll area")
+	assert(.Y in c.layout.scroll, "ui_list_get_visible_range needs a vertical scroll area")
 	pitch := row_h + c.layout.gap
 	if count <= 0 || pitch <= 0 do return 0, 0
 	s := _ui_scroll_state(ctx, c.id)
@@ -587,10 +654,10 @@ ui_canvas :: proc(ctx: ^UIContext, paint: PaintProc, user: rawptr = nil, loc := 
 	return sig
 }
 
-ui_label :: proc(ctx: ^UIContext, text: string, role := TextRole.Body, text_align: AlignX = .Left, loc := #caller_location) {
+ui_label :: proc(ctx: ^UIContext, text: string, role: Maybe(TextRole) = nil, text_align: AlignX = .Left, loc := #caller_location) {
 	comp := ui_open_component(ctx, loc)
 	t := ui_theme(ctx)
-	r := role if role != .Body else t.default_text_role
+	r := role.? or_else t.default_text_role
 	ts := theme_text_style(t, r)
 	text_size := draw_measure_text(ctx.plugin.draw, text, ts)
 	comp.layout.w = ui_fixed(text_size.x)
@@ -598,6 +665,7 @@ ui_label :: proc(ctx: ^UIContext, text: string, role := TextRole.Body, text_alig
 	comp.paint_args = {text = text, text_style = ts, text_align = text_align}
 	ui_set_painter(comp, &t.label, paint_label)
 	ui_close_component(ctx)
+	_ui_clear_last(ctx)
 }
 
 // icon takes the text color
@@ -645,7 +713,7 @@ ui_momentary_button_param :: proc(ctx: ^UIContext, param: $P, label := "", icon 
 	idx := ParamIndex(param)
 	_ui_push_key_raw(ctx, u64(idx))
 	defer ui_pop_id(ctx)
-	lbl := label if label != "" else param_desc(ctx.plugin, idx).name
+	lbl := param_desc(ctx.plugin, idx).name if (label == "" && icon.image == 0) else label
 	return ui_momentary_button_binding(ctx, bind_param(ctx.plugin, idx), lbl, icon, loc)
 }
 
@@ -653,29 +721,14 @@ ui_momentary_button_binding :: proc(ctx: ^UIContext, bind: Binding, label := "",
 	b_val := bind
 	comp := ui_open_component(ctx, loc)
 	sig := ui_make_interactive(ctx, comp)
-	if sig.hovered || sig.dragging {
-		if p, ok := b_val.param.?; ok && ctx.plugin != nil {
-			if desc := param_desc(ctx.plugin, p); desc.description != "" do ctx.hover_help = desc.description
-		}
-	}
 	if !b_val.read_only {
 		held = sig.dragging || sig.pressed
 		if sig.pressed {
-			if p, ok := b_val.param.?; ok {
-				_ui_param_edit_begin(ctx, p, sig.id, reset_to_zero = true)
-				b_val.set(&b_val, 1)
-			} else {
-				if b_val.begin != nil do b_val.begin(&b_val)
-				b_val.set(&b_val, 1)
-			}
+			_ui_edit_begin(ctx, b_val, sig.id, reset_to_zero = true)
+			b_val.set(&b_val, 1)
 		}
 		if sig.released {
-			if _, ok := b_val.param.?; ok {
-				_ui_param_edit_end_owner(ctx, sig.id)
-			} else {
-				b_val.set(&b_val, 0)
-				if b_val.end != nil do b_val.end(&b_val)
-			}
+			_ui_edit_end_owner(ctx, sig.id)
 		}
 	}
 	_ui_button_content(ctx, comp, label, icon)
@@ -688,7 +741,7 @@ ui_momentary_button_binding :: proc(ctx: ^UIContext, bind: Binding, label := "",
 }
 
 // selected only changes the look
-ui_selectable :: proc(ctx: ^UIContext, label: string, selected: bool, loc := #caller_location) -> (clicked: bool) {
+ui_selectable_item :: proc(ctx: ^UIContext, label: string, selected: bool, loc := #caller_location) -> (clicked: bool) {
 	comp := ui_open_component(ctx, loc)
 	clicked = ui_make_interactive(ctx, comp).clicked
 	t := ui_theme(ctx)
@@ -702,125 +755,47 @@ ui_selectable :: proc(ctx: ^UIContext, label: string, selected: bool, loc := #ca
 	return
 }
 
-_ui_binding_readout :: proc(ctx: ^UIContext, bind: ^Binding, text_align := AlignX.Center) {
-	if bind.format == nil do return
-	t := ui_theme(ctx)
-	ts := theme_text_style(t, .Value)
-	buf: [64]u8
-	cur := ui_fmt(ctx, "%s", bind.format(bind, bind.get(bind), buf[:]))
-	max_w := draw_measure_text(ctx.plugin.draw, cur, ts).x
-	if len(bind.labels) > 0 {
-		for l in bind.labels do max_w = math.max(max_w, draw_measure_text(ctx.plugin.draw, l, ts).x)
-	} else {
-		lo := bind.format(bind, 0, buf[:])
-		max_w = math.max(max_w, draw_measure_text(ctx.plugin.draw, lo, ts).x)
-		hi := bind.format(bind, 1, buf[:])
-		max_w = math.max(max_w, draw_measure_text(ctx.plugin.draw, hi, ts).x)
-	}
-	ui_set_next_w(ctx, ui_fixed(max_w))
-	ui_label(ctx, cur, .Value, text_align)
-}
-
-ControlDecor :: struct {
-	label: string,
-	lpos, vpos: LabelPos,
-	wrapped: bool,
-	horiz: bool,
-}
-
-_ui_decor_begin :: proc(
-	ctx: ^UIContext,
-	bind: ^Binding,
-	label: string,
-	default_label_pos: LabelPos,
-	auto_label: bool,
-	allow_value: bool,
-	bubble_only: bool,
-	wrapper_w: Maybe(AxisSizing),
-	wrapper_h: Maybe(AxisSizing),
-	loc: runtime.Source_Code_Location,
-) -> ControlDecor {
-	t := ctx.next.theme if ctx.next.theme != nil else ui_theme(ctx)
-	lbl := label
-	if auto_label && lbl == "" && t.label_pos != .None {
-		if p, ok := bind.param.?; ok && ctx.plugin != nil do lbl = param_desc(ctx.plugin, p).name
-	}
-	lpos := t.label_pos
-	if lbl != "" && (lpos == .None || lpos == .Bubble) do lpos = default_label_pos
-	if lbl == "" do lpos = .None
-	vpos := t.value_pos if allow_value else .None
-	if bubble_only && vpos != .Bubble do vpos = .None
-
-	has_outer := lpos != .None || (vpos != .None && vpos != .Bubble)
-	horiz := (lpos == .Left || lpos == .Right || vpos == .Left || vpos == .Right) && lpos != .Above && lpos != .Below && vpos != .Above && vpos != .Below
-	d := ControlDecor{label = lbl, lpos = lpos, vpos = vpos, wrapped = has_outer, horiz = horiz}
-	if has_outer {
-		lay := Layout{dir = .Horizontal if horiz else .Vertical, gap = t.gap}
-		if horiz {
-			lay.align_y = .Center
-		} else {
-			lay.align_x = .Center
-		}
-		if w, ok := wrapper_w.?; ok do lay.w = w
-		if h, ok := wrapper_h.?; ok do lay.h = h
-		_ui_open_composite(ctx, lay, loc)
-		if lpos == .Above || lpos == .Left do ui_label(ctx, lbl)
-		if vpos == .Above || vpos == .Left do _ui_binding_readout(ctx, bind, .Left if horiz else .Center)
-	}
-	return d
-}
-
-_ui_decor_end :: proc(ctx: ^UIContext, d: ControlDecor, bind: ^Binding, ctrl: ^Component, sig: Signal) {
-	if d.wrapped {
-		if d.lpos == .Below || d.lpos == .Right do ui_label(ctx, d.label)
-		if d.vpos == .Below || d.vpos == .Right do _ui_binding_readout(ctx, bind, .Right if d.horiz else .Center)
-		ui_close_component(ctx)
-	}
-	if d.vpos == .Bubble && sig.dragging do _ui_value_bubble(ctx, ctrl, bind)
-	ctx.last_signal = sig
-	ctx.last_comp = ctrl
-}
-
 ui_slider :: proc{ui_slider_param, ui_slider_binding}
 
-ui_slider_param :: proc(ctx: ^UIContext, param: $P, orientation := Orientation.Vertical, label := "", loc := #caller_location) -> (changed: bool) where intrinsics.type_is_enum(P) || P == ParamIndex {
+ui_slider_param :: proc(ctx: ^UIContext, param: $P, orientation := Orientation.Vertical, loc := #caller_location) -> (changed: bool) where intrinsics.type_is_enum(P) || P == ParamIndex {
 	idx := ParamIndex(param)
 	_ui_push_key_raw(ctx, u64(idx))
 	defer ui_pop_id(ctx)
-	return ui_slider_binding(ctx, bind_param(ctx.plugin, idx), orientation, label, loc)
+	return ui_slider_binding(ctx, bind_param(ctx.plugin, idx), orientation, loc)
 }
 
-ui_slider_binding :: proc(ctx: ^UIContext, bind: Binding, orientation := Orientation.Vertical, label := "", loc := #caller_location) -> (changed: bool) {
+ui_slider_binding :: proc(ctx: ^UIContext, bind: Binding, orientation := Orientation.Vertical, loc := #caller_location) -> (changed: bool) {
 	b_val := bind
-	def_lpos := LabelPos.Below if orientation == .Vertical else .Left
-	ww := Maybe(AxisSizing)(ui_grow()) if orientation == .Horizontal else nil
-	wh := Maybe(AxisSizing)(ui_grow()) if orientation == .Vertical else nil
-	d := _ui_decor_begin(ctx, &b_val, label, def_lpos, true, true, false, ww, wh, loc)
 	comp := ui_open_component(ctx, loc)
 	sig := ui_make_interactive(ctx, comp)
 	t := ui_theme(ctx)
-	thumb_w := _painter_size(&t.slider, DEFAULT_THEME.slider.size).x
+	sz := _painter_size(&t.slider, DEFAULT_THEME.slider.size)
+	thumb_w := sz.x
+	length := ui_fixed(sz.y) if sz.y > 0 else ui_grow(min = 60)
 	changed = ui_edit_value(ctx, sig, &b_val, {orientation = orientation, drag_mode = .Absolute, thumb_inset = thumb_w * 0.5})
 	sig.changed = changed
 	if orientation == .Vertical {
 		comp.layout.w = ui_fixed(thumb_w)
-		comp.layout.h = ui_grow(min = 200, max = 500)
+		comp.layout.h = length
 	} else {
-		comp.layout.w = ui_grow(min = 100, max = 500)
+		comp.layout.w = length
 		comp.layout.h = ui_fixed(thumb_w)
 	}
-	comp.paint_args.value = b_val.get(&b_val)
+	val := b_val.get(&b_val)
+	comp.paint_args.value = val
+	comp.paint_args.value_t = ui_animate(ctx, ui_salt_id(comp.id, _SALT_VALUE_ANIM), val, 18)
+	if b_val.format != nil {
+		buf: [64]u8
+		comp.paint_args.text = ui_fmt(ctx, "%s", b_val.format(&b_val, val, buf[:]))
+	}
+	comp.paint_args.text_style = theme_text_style(t, .Value)
 	comp.paint_args.orientation = orientation
 	comp.paint_args.steps = b_val.steps
 	ui_set_painter(comp, &t.slider, paint_slider)
 	ui_close_component(ctx)
-	_ui_decor_end(ctx, d, &b_val, comp, sig)
+	ctx.last_signal = sig
+	ctx.last_comp = comp
 	return
-}
-
-_ui_open_composite :: proc(ctx: ^UIContext, layout: Layout, loc := #caller_location) {
-	comp := ui_open_component(ctx, loc)
-	comp.layout = layout
 }
 
 PopoverState :: struct {
@@ -868,10 +843,14 @@ ui_popover :: proc(ctx: ^UIContext, open: ^bool, placement := FloatPlacement{sid
 	popup.float = placement
 	popup.float_anchor = anchor
 	popup.blocks_input = true
+	_ui_push_saved_last(ctx)
 	return true
 }
 _ui_popover_close :: proc(ctx: ^UIContext, open: ^bool, placement: FloatPlacement, layout: Layout, loc: runtime.Source_Code_Location, opened: bool) {
-	if opened do ui_close_component(ctx)
+	if opened {
+		ui_close_component(ctx)
+		_ui_pop_saved_last(ctx)
+	}
 }
 
 // Right-click menu for the last widget, positioned at the mouse
@@ -900,10 +879,14 @@ ui_context_menu :: proc(ctx: ^UIContext, loc := #caller_location) -> bool {
 	popup.float = {side = .Inside, offset = st.pos}
 	popup.float_anchor = ctx.root
 	popup.blocks_input = true
+	_ui_push_saved_last(ctx)
 	return true
 }
 _ui_context_menu_close :: proc(ctx: ^UIContext, loc: runtime.Source_Code_Location, opened: bool) {
-	if opened do ui_close_component(ctx)
+	if opened {
+		ui_close_component(ctx)
+		_ui_pop_saved_last(ctx)
+	}
 }
 
 ui_menu_item :: proc(ctx: ^UIContext, label: string, icon := Icon{}, loc := #caller_location) -> (clicked: bool) {
@@ -933,75 +916,43 @@ ui_menu_separator :: proc(ctx: ^UIContext, loc := #caller_location) {
 	ui_close_component(ctx)
 }
 
-ui_param_menu_items :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) || P == ParamIndex {
-	idx := ParamIndex(param)
-	desc := param_desc(ctx.plugin, idx)
-	if .ReadOnly in desc.flags do return
+ui_value_menu_items :: proc{ui_value_menu_items_param, ui_value_menu_items_binding}
+
+ui_value_menu_items_param :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) where intrinsics.type_is_enum(P) || P == ParamIndex {
+	ui_value_menu_items_binding(ctx, bind_param(ctx.plugin, param), loc)
+}
+
+ui_value_menu_items_binding :: proc(ctx: ^UIContext, bind: Binding, loc := #caller_location) {
+	b_val := bind
+	if b_val.read_only do return
 	if ui_menu_item(ctx, "Reset", loc = loc) {
-		param_commit(ctx.plugin, idx, desc.default_value)
+		owner := ctx.last_comp.id if ctx.last_comp != nil else ctx.current_component.id
+		_ui_edit_begin(ctx, b_val, owner)
+		b_val.set(&b_val, b_val.default_value)
+		_ui_edit_end_owner(ctx, owner)
 	}
 }
 
 _RESET_MOD :: b.KeyModifiers.Super when ODIN_OS == .Darwin else b.KeyModifiers.Ctrl
 
-_ui_value_bubble :: proc(ctx: ^UIContext, anchor: ^Component, bind: ^Binding) {
-	if bind.format == nil do return
-	buf: [64]u8
-	text := bind.format(bind, bind.get(bind), buf[:])
-	if text == "" do return
-	t := ui_theme(ctx)
-	ts := theme_text_style(t, .Value)
-	str := ui_fmt(ctx, "%s", text)
-	pop := ui_open_component(ctx)
-	ui_set_painter(pop, &t.popup, paint_popup)
-	pop.layout = {padding = ui_pad(t.pad * 0.5, t.gap)}
-	pop.floating = true
-	pop.float = {side = .OutsideTop, align_x = .Center, offset = {0, t.gap}}
-	pop.float_anchor = anchor
-	lbl := ui_open_component(ctx)
-	ms := draw_measure_text(ctx.plugin.draw, str, ts)
-	lbl.layout.w = ui_fixed(ms.x)
-	lbl.layout.h = ui_fixed(ms.y)
-	lbl.paint_args = {text = str, text_style = ts}
-	ui_set_painter(lbl, &t.label, paint_label)
-	ui_close_component(ctx)
-	ui_close_component(ctx)
-}
-
 ui_edit_value :: proc(ctx: ^UIContext, sig: Signal, bind: ^Binding, opts := WidgetEditArgs{}) -> (changed: bool) {
 	t := ui_theme(ctx)
 	ed := _edit_settings(t)
-
-	if sig.hovered || sig.dragging {
-		if p, ok := bind.param.?; ok && ctx.plugin != nil {
-			if desc := param_desc(ctx.plugin, p); desc.description != "" do ctx.hover_help = desc.description
-		}
-	}
 
 	if !bind.read_only {
 		mod_click := .KeyModClick in ed.reset_gestures && sig.pressed && _RESET_MOD in sig.key_mods
 		dbl_click := .DoubleClick in ed.reset_gestures && sig.double_clicked
 		if mod_click || dbl_click {
 			before := bind.get(bind)
-			if p, ok := bind.param.?; ok {
-				_ui_param_edit_begin(ctx, p, sig.id)
-				bind.set(bind, bind.default_value)
-				_ui_param_edit_end_owner(ctx, sig.id)
-			} else {
-				if bind.begin != nil do bind.begin(bind)
-				bind.set(bind, bind.default_value)
-				if bind.end != nil do bind.end(bind)
-			}
+			_ui_edit_begin(ctx, bind^, sig.id)
+			bind.set(bind, bind.default_value)
+			_ui_edit_end_owner(ctx, sig.id)
 			ctx.active_id = 0
 			changed = bind.get(bind) != before
 		} else {
 			mode := opts.drag_mode.? or_else ed.drag_mode
 			if sig.pressed {
-				if p, ok := bind.param.?; ok {
-					_ui_param_edit_begin(ctx, p, sig.id)
-				} else if bind.begin != nil {
-					bind.begin(bind)
-				}
+				_ui_edit_begin(ctx, bind^, sig.id)
 				ctx.drag_anchor_norm = bind.get(bind)
 				ctx.drag_accum_norm = ctx.drag_anchor_norm
 				ctx.drag_last_pos = ctx.mouse.pos
@@ -1030,11 +981,7 @@ ui_edit_value :: proc(ctx: ^UIContext, sig: Signal, bind: ^Binding, opts := Widg
 				}
 			}
 			if sig.released {
-				if _, ok := bind.param.?; ok {
-					_ui_param_edit_end_owner(ctx, sig.id)
-				} else if bind.end != nil {
-					bind.end(bind)
-				}
+				_ui_edit_end_owner(ctx, sig.id)
 			}
 		}
 
@@ -1050,16 +997,9 @@ ui_edit_value :: proc(ctx: ^UIContext, sig: Signal, bind: ^Binding, opts := Widg
 				scale := ed.fine_scale if (ed.fine_key_mod != {} && ed.fine_key_mod <= sig.key_mods) else 1
 				next = clamp(before + notches * ed.wheel_step * scale, 0, 1)
 			}
-			if p, ok := bind.param.?; ok {
-				_ui_param_edit_begin(ctx, p, sig.id, false, ctx.now + f64(ed.gesture_idle_ms) * 0.001)
-				if next != before {
-					bind.set(bind, next)
-					changed = true
-				}
-			} else if next != before {
-				if bind.begin != nil do bind.begin(bind)
+			_ui_edit_begin(ctx, bind^, sig.id, false, ctx.now + f64(ed.gesture_idle_ms) * 0.001)
+			if next != before {
 				bind.set(bind, next)
-				if bind.end != nil do bind.end(bind)
 				changed = true
 			}
 		}
@@ -1080,10 +1020,10 @@ ui_edit_value :: proc(ctx: ^UIContext, sig: Signal, bind: ^Binding, opts := Widg
 
 ChoiceKind :: enum { DropDown, Segmented, Radio, Grid }
 ChoiceStyle :: struct { kind: ChoiceKind, cols: int }
-CHOICE_DROPDOWN :: ChoiceStyle{kind = .DropDown}
+CHOICE_DROP_DOWN :: ChoiceStyle{kind = .DropDown}
 CHOICE_SEGMENTED :: ChoiceStyle{kind = .Segmented}
 CHOICE_RADIO :: ChoiceStyle{kind = .Radio}
-choice_grid :: proc(cols: int) -> ChoiceStyle { return {kind = .Grid, cols = cols} }
+ui_choice_grid :: proc(cols: int) -> ChoiceStyle { return {kind = .Grid, cols = cols} }
 
 ChoiceDropState :: struct {
 	open: bool,
@@ -1110,15 +1050,9 @@ _binding_commit_index :: proc(ctx: ^UIContext, sig_key: Id, bind: ^Binding, inde
 	if bind.read_only || count <= 0 do return false
 	norm := f32(index) / f32(count - 1) if count > 1 else 0
 	before := bind.get(bind)
-	if p, ok := bind.param.?; ok {
-		_ui_param_edit_begin(ctx, p, sig_key)
-		bind.set(bind, norm)
-		_ui_param_edit_end_owner(ctx, sig_key)
-	} else {
-		if bind.begin != nil do bind.begin(bind)
-		bind.set(bind, norm)
-		if bind.end != nil do bind.end(bind)
-	}
+	_ui_edit_begin(ctx, bind^, sig_key)
+	bind.set(bind, norm)
+	_ui_edit_end_owner(ctx, sig_key)
 	return bind.get(bind) != before
 }
 
@@ -1129,16 +1063,15 @@ _segmented_inset :: proc(t: ^Theme) -> f32 {
 
 ui_choice :: proc{ui_choice_param, ui_choice_binding}
 
-ui_choice_param :: proc(ctx: ^UIContext, param: $P, style := CHOICE_DROPDOWN, label := "", loc := #caller_location) -> (changed: bool) where intrinsics.type_is_enum(P) || P == ParamIndex {
+ui_choice_param :: proc(ctx: ^UIContext, param: $P, style := CHOICE_DROP_DOWN, loc := #caller_location) -> (changed: bool) where intrinsics.type_is_enum(P) || P == ParamIndex {
 	idx := ParamIndex(param)
 	_ui_push_key_raw(ctx, u64(idx))
 	defer ui_pop_id(ctx)
-	return ui_choice_binding(ctx, bind_param(ctx.plugin, idx), style, label, loc)
+	return ui_choice_binding(ctx, bind_param(ctx.plugin, idx), style, loc)
 }
 
-ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROPDOWN, label := "", loc := #caller_location) -> (changed: bool) {
+ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROP_DOWN, loc := #caller_location) -> (changed: bool) {
 	b_val := bind
-	d := _ui_decor_begin(ctx, &b_val, label, .Left, false, false, false, nil, nil, loc)
 	choices := _binding_choices(ctx, &b_val)
 
 	ctrl: ^Component
@@ -1171,6 +1104,7 @@ ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROPDO
 
 		ctx.last_signal = sig
 		ctx.last_comp = box
+		if box.theme != nil do _ui_push_theme_ptr(ctx, box.theme)
 		if ui_popover(ctx, &st.open, {side = .OutsideBottom, offset = {0, t.gap}}, {dir = .Vertical, padding = ui_pad(t.gap)}) {
 			for choice, i in choices {
 				item := ui_open_component(ctx)
@@ -1189,6 +1123,7 @@ ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROPDO
 				ui_close_component(ctx)
 			}
 		}
+		if box.theme != nil do ui_pop_theme(ctx)
 		if st.open do box.paint_args.state += {.Open}
 		if len(choices) > 0 do box.paint_args.text = choices[_binding_index(&b_val, len(choices))]
 
@@ -1205,7 +1140,10 @@ ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROPDO
 		ui_set_painter(row, &t.segmented_frame, paint_segmented)
 		for choice, i in choices {
 			item := ui_open_component(ctx)
-			if ui_make_interactive(ctx, item).clicked do changed = _binding_commit_index(ctx, row.id, &b_val, i, len(choices))
+			item_sig := ui_make_interactive(ctx, item)
+			sig.hovered ||= item_sig.hovered
+			sig.right_clicked ||= item_sig.right_clicked
+			if item_sig.clicked do changed = _binding_commit_index(ctx, row.id, &b_val, i, len(choices))
 			item.layout.w = ui_grow(min = widest + t.pad * 2)
 			item.layout.h = ui_fixed(t.control_h - inset * 2)
 			item.paint_args = {text = choice, text_style = ts, index = i, count = len(choices)}
@@ -1225,7 +1163,10 @@ ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROPDO
 		col.layout = {dir = .Vertical, gap = t.gap}
 		for choice, i in choices {
 			item := ui_open_component(ctx)
-			if ui_make_interactive(ctx, item).clicked do changed = _binding_commit_index(ctx, col.id, &b_val, i, len(choices))
+			item_sig := ui_make_interactive(ctx, item)
+			sig.hovered ||= item_sig.hovered
+			sig.right_clicked ||= item_sig.right_clicked
+			if item_sig.clicked do changed = _binding_commit_index(ctx, col.id, &b_val, i, len(choices))
 			item.layout.w = ui_fixed(t.control_h + draw_measure_text(ctx.plugin.draw, choice, ts).x)
 			item.layout.h = ui_fixed(t.control_h)
 			item.paint_args = {text = choice, text_style = ts, index = i, count = len(choices)}
@@ -1250,7 +1191,10 @@ ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROPDO
 		ui_set_painter(grid, &t.segmented_frame, paint_segmented)
 		for choice, i in choices {
 			item := ui_open_component(ctx)
-			if ui_make_interactive(ctx, item).clicked do changed = _binding_commit_index(ctx, grid.id, &b_val, i, len(choices))
+			item_sig := ui_make_interactive(ctx, item)
+			sig.hovered ||= item_sig.hovered
+			sig.right_clicked ||= item_sig.right_clicked
+			if item_sig.clicked do changed = _binding_commit_index(ctx, grid.id, &b_val, i, len(choices))
 			item.layout.w = ui_grow(min = widest + t.pad * 2)
 			item.layout.h = ui_fixed(t.control_h - inset * 2)
 			item.paint_args = {text = choice, text_style = ts, index = i, count = len(choices)}
@@ -1262,13 +1206,9 @@ ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROPDO
 		ui_close_component(ctx)
 	}
 
-	if sig.hovered {
-		if p, ok := b_val.param.?; ok && ctx.plugin != nil {
-			if desc := param_desc(ctx.plugin, p); desc.description != "" do ctx.hover_help = desc.description
-		}
-	}
 	sig.changed = changed
-	_ui_decor_end(ctx, d, &b_val, ctrl, sig)
+	ctx.last_signal = sig
+	ctx.last_comp = ctrl
 	return
 }
 
@@ -1281,7 +1221,7 @@ _ui_mark_selected :: proc(parent: ^Component, index: int) {
 	}
 }
 
-ui_zoom_levels :: proc(plug: ^PluginController) -> []f32 {
+view_zoom_levels :: proc(plug: ^PluginController) -> []f32 {
 	levels := resolve_view_config(plugin_api().get_plugin_descriptor().view).zoom_levels
 	count := 0
 	for l in levels {
@@ -1310,6 +1250,7 @@ ui_image :: proc(ctx: ^UIContext, img: ImageId, size := Vec2f{}, loc := #caller_
 	comp.paint = _paint_image
 	comp.paint_args.icon = {image = img}
 	ui_close_component(ctx)
+	_ui_clear_last(ctx)
 }
 
 _paint_image :: proc(d: ^DrawContext, p: ^PaintArgs) {
@@ -1327,14 +1268,16 @@ ui_meter :: proc(ctx: ^UIContext, levels: []f32, min_db: f32 = -60, max_db: f32 
 	sig := ui_make_interactive(ctx, comp)
 	t := ui_theme(ctx)
 	n := len(levels)
-	ch_thick := _painter_size(&t.meter, DEFAULT_THEME.meter.size).x
+	sz := _painter_size(&t.meter, DEFAULT_THEME.meter.size)
+	ch_thick := sz.x
+	length := ui_fixed(sz.y) if sz.y > 0 else ui_grow(min = 60)
 	ch_gap :: f32(2)
 	total_thick := ch_thick * f32(max(n, 1)) + ch_gap * f32(max(n - 1, 0))
 	if orientation == .Vertical {
 		comp.layout.w = ui_fixed(total_thick)
-		comp.layout.h = ui_grow(min = 100)
+		comp.layout.h = length
 	} else {
-		comp.layout.w = ui_grow(min = 100)
+		comp.layout.w = length
 		comp.layout.h = ui_fixed(total_thick)
 	}
 	bars := make([]f32, n, ui_frame_allocator(ctx))
@@ -1401,6 +1344,7 @@ ui_led :: proc(ctx: ^UIContext, on: bool, loc := #caller_location) {
 	comp.paint_args.value_t = v^
 	ui_set_painter(comp, &t.led, paint_toggle_led)
 	ui_close_component(ctx)
+	_ui_clear_last(ctx)
 }
 
 ui_toggle :: proc{ui_toggle_param, ui_toggle_binding}
@@ -1418,24 +1362,13 @@ ui_toggle_binding :: proc(ctx: ^UIContext, bind: Binding, label := "", loc := #c
 	sig := ui_make_interactive(ctx, comp)
 	t := ui_theme(ctx)
 	size := _painter_size(&t.toggle, DEFAULT_THEME.toggle.size)
-	if sig.hovered {
-		if p, ok := b_val.param.?; ok && ctx.plugin != nil {
-			if desc := param_desc(ctx.plugin, p); desc.description != "" do ctx.hover_help = desc.description
-		}
-	}
 	on := b_val.get(&b_val) >= 0.5
 	if !b_val.read_only && sig.clicked {
 		on = !on
 		next := f32(1) if on else 0
-		if p, ok := b_val.param.?; ok {
-			_ui_param_edit_begin(ctx, p, sig.id)
-			b_val.set(&b_val, next)
-			_ui_param_edit_end_owner(ctx, sig.id)
-		} else {
-			if b_val.begin != nil do b_val.begin(&b_val)
-			b_val.set(&b_val, next)
-			if b_val.end != nil do b_val.end(&b_val)
-		}
+		_ui_edit_begin(ctx, b_val, sig.id)
+		b_val.set(&b_val, next)
+		_ui_edit_end_owner(ctx, sig.id)
 		changed = true
 		sig.changed = true
 	}
@@ -1471,16 +1404,15 @@ ui_toggle_binding :: proc(ctx: ^UIContext, bind: Binding, label := "", loc := #c
 
 ui_knob :: proc{ui_knob_param, ui_knob_binding}
 
-ui_knob_param :: proc(ctx: ^UIContext, param: $P, label := "", loc := #caller_location) -> (changed: bool) where intrinsics.type_is_enum(P) || P == ParamIndex {
+ui_knob_param :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) -> (changed: bool) where intrinsics.type_is_enum(P) || P == ParamIndex {
 	idx := ParamIndex(param)
 	_ui_push_key_raw(ctx, u64(idx))
 	defer ui_pop_id(ctx)
-	return ui_knob_binding(ctx, bind_param(ctx.plugin, idx), label, loc)
+	return ui_knob_binding(ctx, bind_param(ctx.plugin, idx), loc)
 }
 
-ui_knob_binding :: proc(ctx: ^UIContext, bind: Binding, label := "", loc := #caller_location) -> (changed: bool) {
+ui_knob_binding :: proc(ctx: ^UIContext, bind: Binding, loc := #caller_location) -> (changed: bool) {
 	b_val := bind
-	d := _ui_decor_begin(ctx, &b_val, label, .Below, true, true, false, nil, nil, loc)
 	comp := ui_open_component(ctx, loc)
 	sig := ui_make_interactive(ctx, comp)
 	t := ui_theme(ctx)
@@ -1499,10 +1431,18 @@ ui_knob_binding :: proc(ctx: ^UIContext, bind: Binding, label := "", loc := #cal
 	if size == {} do size = _DEFAULT_KNOB_SIZE
 	comp.layout.w = ui_fixed(size.x)
 	comp.layout.h = ui_fixed(size.y)
-	comp.paint_args.value = b_val.get(&b_val)
+	val := b_val.get(&b_val)
+	comp.paint_args.value = val
+	comp.paint_args.value_t = ui_animate(ctx, ui_salt_id(comp.id, _SALT_VALUE_ANIM), val, 18)
+	if b_val.format != nil {
+		buf: [64]u8
+		comp.paint_args.text = ui_fmt(ctx, "%s", b_val.format(&b_val, val, buf[:]))
+	}
+	comp.paint_args.text_style = theme_text_style(t, .Value)
 	ui_set_painter(comp, &t.knob, paint_knob)
 	ui_close_component(ctx)
-	_ui_decor_end(ctx, d, &b_val, comp, sig)
+	ctx.last_signal = sig
+	ctx.last_comp = comp
 	return
 }
 
@@ -1536,16 +1476,15 @@ ui_value_readout_f32 :: proc(ctx: ^UIContext, val: f32, format := "%.2f", text_a
 
 ui_number_box :: proc{ui_number_box_param, ui_number_box_binding}
 
-ui_number_box_param :: proc(ctx: ^UIContext, param: $P, label := "", loc := #caller_location) -> (changed: bool) where intrinsics.type_is_enum(P) || P == ParamIndex {
+ui_number_box_param :: proc(ctx: ^UIContext, param: $P, loc := #caller_location) -> (changed: bool) where intrinsics.type_is_enum(P) || P == ParamIndex {
 	idx := ParamIndex(param)
 	_ui_push_key_raw(ctx, u64(idx))
 	defer ui_pop_id(ctx)
-	return ui_number_box_binding(ctx, bind_param(ctx.plugin, idx), label, loc)
+	return ui_number_box_binding(ctx, bind_param(ctx.plugin, idx), loc)
 }
 
-ui_number_box_binding :: proc(ctx: ^UIContext, bind: Binding, label := "", loc := #caller_location) -> (changed: bool) {
+ui_number_box_binding :: proc(ctx: ^UIContext, bind: Binding, loc := #caller_location) -> (changed: bool) {
 	b_val := bind
-	d := _ui_decor_begin(ctx, &b_val, label, .Left, false, true, true, nil, nil, loc)
 	comp := ui_open_component(ctx, loc)
 	sig := ui_make_interactive(ctx, comp)
 	t := ui_theme(ctx)
@@ -1567,7 +1506,8 @@ ui_number_box_binding :: proc(ctx: ^UIContext, bind: Binding, label := "", loc :
 	comp.paint_args.text_style = ts
 	ui_set_painter(comp, &t.input, paint_number_box)
 	ui_close_component(ctx)
-	_ui_decor_end(ctx, d, &b_val, comp, sig)
+	ctx.last_signal = sig
+	ctx.last_comp = comp
 	return
 }
 
@@ -2056,7 +1996,7 @@ test_list_builds_only_visible_rows :: proc(t: ^testing.T) {
 	list.layout.scroll = {.Y}
 	s := _ui_scroll_state(&ctx, list.id)
 	s.offset.y, s.view.y = 250, 100
-	first, last := ui_list_visible(&ctx, 100, 20)
+	first, last := ui_list_get_visible_range(&ctx, 100, 20)
 	rows: [dynamic]^Component
 	defer delete(rows)
 	for _ in first ..< last do append(&rows, _test_leaf(&ctx, ui_fixed(100), ui_fixed(20)))
@@ -2264,7 +2204,7 @@ test_bindings_non_param :: proc(t: ^testing.T) {
 
 	// f32 linear + bipolar
 	val: f32 = 0
-	bf := bind_f32(&val, -10, 10, default_val = 0, format = "%.1f")
+	bf := bind_f32(&val, -10, 10, default_value = 0, format = "%.1f")
 	testing.expect(t, bf.bipolar && _approx(bf.default_value, 0.5), "linear bipolar default")
 	testing.expect(t, _approx(bf.get(&bf), 0.5), "linear get")
 	bf.set(&bf, 0.75)
@@ -2276,22 +2216,22 @@ test_bindings_non_param :: proc(t: ^testing.T) {
 	_, ok = bf.parse(&bf, "abc")
 	testing.expect(t, !ok, "invalid parse fails")
 
-	// f32 log + dB scales
+	// f32 log + skew curves
 	freq: f32 = 200
-	blog := bind_f32(&freq, 20, 2000, scale = .Log)
+	blog := bind_f32(&freq, 20, 2000, curve = .Log)
 	blog.set(&blog, 0.5)
 	testing.expect(t, _approx(freq, 200), "log midpoint is geometric mean")
 	testing.expect(t, _approx(blog.get(&blog), 0.5), "log round-trip")
 
 	db: f32 = -60
-	bdb := bind_f32(&db, -60, 0, scale = .DB)
+	bdb := bind_f32(&db, -60, 0, curve = .Skew, skew = 2)
 	bdb.set(&bdb, 0.25)
-	testing.expect(t, _approx(db, -30), "dB taper at 0.25 is halfway in dB")
-	testing.expect(t, _approx(bdb.get(&bdb), 0.25), "dB round-trip")
+	testing.expect(t, _approx(db, -30), "skew=2 taper at 0.25 is halfway")
+	testing.expect(t, _approx(bdb.get(&bdb), 0.25), "skew round-trip")
 
 	// int + choice
 	iv := 2
-	bi := bind_int(&iv, -2, 2, default_val = 0)
+	bi := bind_int(&iv, -2, 2, default_value = 0)
 	testing.expect(t, bi.bipolar && bi.steps == 4 && _approx(bi.default_value, 0.5), "int metadata")
 	bi.set(&bi, 0.25)
 	testing.expect_value(t, iv, -1)
@@ -2301,7 +2241,7 @@ test_bindings_non_param :: proc(t: ^testing.T) {
 
 	ch := 0
 	labels := []string{"Clean", "Warm", "Drive"}
-	bc := bind_choice(&ch, labels, default_val = 1)
+	bc := bind_choice(&ch, labels, default_value = 1)
 	testing.expect(t, bc.steps == 2 && _approx(bc.default_value, 0.5), "choice metadata")
 	bc.set(&bc, 1)
 	testing.expect_value(t, ch, 2)
@@ -2311,7 +2251,7 @@ test_bindings_non_param :: proc(t: ^testing.T) {
 
 	// bool
 	flag := false
-	bb := bind_bool(&flag, default_val = true)
+	bb := bind_bool(&flag, default_value = true)
 	testing.expect(t, bb.steps == 1 && bb.default_value == 1, "bool metadata")
 	bb.set(&bb, 0.8)
 	testing.expect(t, flag && bb.get(&bb) == 1, "bool set/get")
@@ -2325,7 +2265,7 @@ test_bindings_non_param :: proc(t: ^testing.T) {
 	// enum
 	Mode :: enum { Low, Mid, High }
 	m := Mode.Low
-	be := bind_enum(&m, default_val = .Mid)
+	be := bind_enum(&m, default_value = .Mid)
 	testing.expect(t, be.steps == 2 && _approx(be.default_value, 0.5), "enum metadata")
 	be.set(&be, 1)
 	testing.expect_value(t, m, Mode.High)
@@ -2388,7 +2328,7 @@ test_edit_value_relative_fine_stepped_and_reset :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	ctx := UIContext{theme = DEFAULT_THEME}
 	val: f32 = 0.5
-	bind := bind_f32(&val, 0, 1, default_val = 0.25)
+	bind := bind_f32(&val, 0, 1, default_value = 0.25)
 
 	// Relative drag up 100px of 200px -> +0.5
 	_test_signal_frame(&ctx, {pos = {15, 15}})
@@ -2487,11 +2427,10 @@ test_edit_value_wheel_and_scroll_arbitration :: proc(t: ^testing.T) {
 	s := _test_signal_frame(&ctx, {pos = {15, 15}, scroll_delta = {0, 40}})
 	ui_edit_value(&ctx, s, &bind)
 	testing.expect(t, ctx.wheel_consumed && elog.begins == 1 && elog.ends == 0, "hovered control consumes wheel even at limit")
-	testing.expect_value(t, ui_hover_help(&ctx), "Output gain")
 
 	// Idle timeout closes wheel gesture
 	ctx.now += 0.6
-	_ui_param_edit_expire(&ctx)
+	_ui_edit_expire(&ctx)
 	testing.expect(t, elog.ends == 1 && len(ctx.in_progress_edits) == 0, "idle timeout ends wheel gesture")
 
 	// Wheel ignored while mouse button is held
@@ -2512,8 +2451,8 @@ test_edit_value_wheel_and_scroll_arbitration :: proc(t: ^testing.T) {
 	_ui_update_wheel_lock(&ctx)
 	testing.expect_value(t, ctx.wheel_scroll_id, 0)
 
-	// Auto paint wiring: Bipolar + Modulated + mod_value
-	param_set_display_mod(&plug, TestParam.Gain, 0.25)
+	// Auto paint wiring: Bipolar + Modulated + modulation_value
+	param_set_display_modulation(&plug, TestParam.Gain, 0.25)
 	_test_init_ctx(&ctx)
 	comp := _test_open_comp(&ctx, ui_fixed(40), ui_fixed(40))
 	cs := ui_make_interactive(&ctx, comp)
@@ -2521,4 +2460,131 @@ test_edit_value_wheel_and_scroll_arbitration :: proc(t: ^testing.T) {
 	_test_close_comp(&ctx)
 	testing.expect(t, .Bipolar in comp.paint_args.state && .Modulated in comp.paint_args.state, "auto paint flags wired")
 	testing.expect(t, _approx(comp.paint_args.modulation_value, 0.75), "modulation_value = norm + offset")
+}
+
+@(test)
+test_last_widget_passive_and_popover_restore :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	plug: PluginController
+	ctx := UIContext{plugin = &plug}
+	open := true
+
+	_test_init_ctx(&ctx)
+	btn := _test_open_comp(&ctx, ui_fixed(60), ui_fixed(20))
+	ui_make_interactive(&ctx, btn)
+	_test_close_comp(&ctx)
+	testing.expect(t, ctx.last_comp == btn, "interactive widget sets last_comp")
+
+	if ui_popover(&ctx, &open, {side = .OutsideBottom}, {w = ui_fixed(80), h = ui_fixed(40)}) {
+		inner := _test_open_comp(&ctx, ui_fixed(30), ui_fixed(20))
+		ui_make_interactive(&ctx, inner)
+		_test_close_comp(&ctx)
+		testing.expect(t, ctx.last_comp == inner, "inside popover, last_comp is inner widget")
+	}
+	testing.expect(t, ctx.last_comp == btn, "closing popover restores anchor as last_comp")
+
+	ui_separator(&ctx)
+	testing.expect(t, ctx.last_comp == nil && ctx.last_signal.id == 0, "passive widget clears last_comp")
+}
+
+@(test)
+test_non_param_binding_edit_cleanup :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	host := b.HostContext{session_allocator = context.temp_allocator, frame_allocator = context.temp_allocator}
+	plug := PluginController{host = &host}
+	ctx := UIContext{plugin = &plug, theme = DEFAULT_THEME}
+
+	HookState :: struct { val: f32, begins, ends: int }
+	hs: HookState
+	bind := Binding{
+		get = proc(bind: ^Binding) -> f32 { return (^HookState)(bind_data(bind, ^HookState)^).val },
+		set = proc(bind: ^Binding, norm: f32) { (^HookState)(bind_data(bind, ^HookState)^).val = norm },
+		begin = proc(bind: ^Binding) { (^HookState)(bind_data(bind, ^HookState)^).begins += 1 },
+		end = proc(bind: ^Binding) { (^HookState)(bind_data(bind, ^HookState)^).ends += 1 },
+	}
+	bind_data(&bind, ^HookState)^ = &hs
+
+	_ui_retained_get(&ctx, 1)^ = {key = 1, rect = {10, 10, 40, 40}, clip = {0, 0, 200, 200}, z = 1, interactive = true}
+	ctx.mouse = {pos = {20, 20}, down = {.Left}, pressed = {.Left}}
+	_ui_hit_test(&ctx)
+	s := _ui_signal_rect(&ctx, 1, {10, 10, 40, 40}, false)
+	ui_edit_value(&ctx, s, &bind)
+	testing.expect(t, hs.begins == 1 && hs.ends == 0 && len(ctx.in_progress_edits) == 1, "non-param binding tracked")
+
+	// Owner disappears -> cleanup calls end
+	_test_init_ctx(&ctx)
+	_ui_layout_components(&ctx)
+	_ui_update_retained(&ctx)
+	testing.expect(t, hs.ends == 1 && len(ctx.in_progress_edits) == 0, "disappearing owner ends non-param binding edit")
+}
+
+@(test)
+test_label_explicit_body_overrides_default_role :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	draw: DrawContext
+	_font_init(&draw.font_state, _font_ttf, context.temp_allocator)
+	plug := PluginController{draw = &draw}
+	draw.plugin = &plug
+	ctx := UIContext{plugin = &plug, theme = DEFAULT_THEME}
+	ctx.theme.default_text_role = .Small
+	_test_init_ctx(&ctx)
+	ui_label(&ctx, "Default")
+	c_default := ctx.root.last_child
+	ui_label(&ctx, "Explicit Body", .Body)
+	c_body := ctx.root.last_child
+	testing.expect_value(t, c_default.paint_args.text_style.size, theme_text_style(&ctx.theme, .Small).size)
+	testing.expect_value(t, c_body.paint_args.text_style.size, theme_text_style(&ctx.theme, .Body).size)
+}
+
+@(test)
+test_choice_segmented_aggregates_child_signals :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	draw: DrawContext
+	_font_init(&draw.font_state, _font_ttf, context.temp_allocator)
+	plug := PluginController{draw = &draw}
+	draw.plugin = &plug
+	ctx := UIContext{plugin = &plug, theme = DEFAULT_THEME}
+	val := 0
+	labels := []string{"A", "B", "C"}
+	frame :: proc(ctx: ^UIContext, val: ^int, labels: []string) {
+		_test_init_ctx(ctx)
+		ui_choice(ctx, bind_choice(val, labels), CHOICE_SEGMENTED)
+		_ui_layout_components(ctx)
+		_ui_resolve_clips(ctx)
+		_ui_update_retained(ctx)
+	}
+
+	// First frame builds layout & retained hitboxes
+	frame(&ctx, &val, labels)
+
+	// Right-click on the second segment
+	row := ctx.root.first_child
+	seg1 := row.first_child.next_sibling
+	mid := Vec2f{seg1.calc_bounds.x + seg1.calc_bounds.w * 0.5, seg1.calc_bounds.y + seg1.calc_bounds.h * 0.5}
+	ctx.mouse = {pos = mid, pressed = {.Right}}
+	_ui_hit_test(&ctx)
+	frame(&ctx, &val, labels)
+	sig := ui_last_signal(&ctx)
+	testing.expect(t, sig.hovered && sig.right_clicked, "segmented choice aggregates child hover and right_clicked")
+}
+
+@(test)
+test_bind_zoom :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	prev := _active_plugin
+	defer _active_plugin = prev
+	_active_plugin.get_plugin_descriptor = proc() -> PluginDescriptor {
+		return {view = {zoom_levels = {0 = 0.75, 1 = 1.0, 2 = 1.5, 3 = 2.0}}}
+	}
+	host := b.HostContext{frame_allocator = context.temp_allocator}
+	plug := PluginController{host = &host, zoom = 1.0}
+	bz := bind_zoom(&plug)
+	testing.expect(t, bz.steps == 3 && len(bz.labels) == 4, "4 zoom levels -> 3 steps")
+	testing.expect_value(t, bz.labels[1], "100%")
+	testing.expect(t, _approx(bz.default_value, f32(1) / 3), "100% is default")
+	testing.expect(t, _approx(bz.get(&bz), f32(1) / 3), "get matches current zoom")
+	bz.set(&bz, 1)
+	testing.expect(t, _approx(plug.pending_zoom, 2.0), "set queues pending zoom")
+	n, ok := bz.parse(&bz, "150%")
+	testing.expect(t, ok && _approx(n, f32(2) / 3), "parse label")
 }

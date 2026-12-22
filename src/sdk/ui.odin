@@ -62,8 +62,6 @@ painter_get_params :: proc(p: ^Painter, $T: typeid) -> ^T {
 AlignX :: enum { Left, Center, Right, }
 AlignY :: enum { Top, Center, Bottom, }
 
-LabelPos :: enum { None, Above, Below, Left, Right, Bubble } // Bubble valid on value_pos
-
 WidgetState :: enum { Hover, Active, Open, Selected, Disabled, ReadOnly, Bipolar, Modulated, Clipped }
 
 DragMode :: enum { Relative, Absolute }
@@ -176,8 +174,6 @@ Theme :: struct {
 	control_h: f32,
 	text_style: [TextRole]TextStyle,
 	default_text_role: TextRole,
-	label_pos: LabelPos,
-	value_pos: LabelPos,
 	edit_settings: WidgetEditSettings,
 
 	panel, popup, label, button, knob, slider, toggle, led: Painter,
@@ -419,7 +415,7 @@ HitRegion :: struct {
 
 Component :: struct {
 	id: Id,
-	interactive: bool, // set by ui_signal
+	interactive: bool, // set by ui_make_interactive
 	disabled: bool,
 	layout: Layout,
 	// overrides parent cross-axis alignment
@@ -466,11 +462,16 @@ UIComponentChunk :: struct {
 	pool: [UI_CHUNK_SIZE]Component,
 }
 
-InProgressParamEdit :: struct {
-	param: ParamIndex,
-	owner_key: Id,       // widget or hit-region key; 0 if manual
+InProgressEdit :: struct {
+	bind: Binding,
+	owner_id: Id, // widget or hit-region id; 0 if manual
 	reset_to_zero: bool, // momentary controls
-	idle_until: f64,     // > 0 for wheel/key gestures that close after gesture_idle_ms
+	idle_until: f64, // > 0 for wheel/key gestures that close after gesture_idle_ms
+}
+
+SavedLastWidget :: struct {
+	comp: ^Component,
+	sig: Signal,
 }
 
 UIContext :: struct {
@@ -499,15 +500,16 @@ UIContext :: struct {
 	drag_anchor_norm: f32,
 	drag_accum_norm: f32,
 	drag_anchor_pos: Vec2f,
-	in_progress_edits: [dynamic]InProgressParamEdit,
+	in_progress_edits: [dynamic]InProgressEdit,
 	now: f64, // accumulated seconds from frame_dt
-	hover_help: string,
 	wheel_scroll_id: Id,
 	wheel_scroll_pos: Vec2f,
 	wheel_scroll_until: f64,
 	wheel_consumed: bool,
 	last_signal: Signal,
 	last_comp: ^Component, // of last_signal, hit regions attach to it
+	popup_saved_last: [_MAX_OPEN_POPUPS]SavedLastWidget,
+	popup_saved_depth: int,
 	raw_mouse: MouseState, // unzoomed, drained from plugin.input
 	mouse: MouseState, // zoomed design space
 	theme: Theme,
@@ -784,16 +786,34 @@ ui_last_signal :: proc(ctx: ^UIContext) -> Signal {
 	return ctx.last_signal
 }
 
-ui_hover_help :: proc(ctx: ^UIContext) -> string {
-	return ctx.hover_help
+_ui_clear_last :: proc(ctx: ^UIContext) {
+	ctx.last_comp = nil
+	ctx.last_signal = {}
+}
+
+_ui_push_saved_last :: proc(ctx: ^UIContext) {
+	if ctx.popup_saved_depth < len(ctx.popup_saved_last) {
+		ctx.popup_saved_last[ctx.popup_saved_depth] = {comp = ctx.last_comp, sig = ctx.last_signal}
+		ctx.popup_saved_depth += 1
+	}
+}
+
+_ui_pop_saved_last :: proc(ctx: ^UIContext) {
+	if ctx.popup_saved_depth > 0 {
+		ctx.popup_saved_depth -= 1
+		saved := ctx.popup_saved_last[ctx.popup_saved_depth]
+		ctx.last_comp = saved.comp
+		ctx.last_signal = saved.sig
+	}
 }
 
 _WHEEL_SCROLL_LOCK_S :: 0.7
 _WHEEL_SCROLL_MOVE_PX :: 6.0
 
-_ui_param_edit_begin :: proc(ctx: ^UIContext, param: ParamIndex, owner_key: Id, reset_to_zero := false, idle_until: f64 = 0) {
+_ui_edit_begin :: proc(ctx: ^UIContext, bind: Binding, owner_id: Id, reset_to_zero := false, idle_until: f64 = 0) {
+	if bind.begin == nil && bind.end == nil && !reset_to_zero do return
 	for &e in ctx.in_progress_edits {
-		if e.param == param && e.owner_key == owner_key {
+		if e.owner_id == owner_id && e.bind.data == bind.data && e.bind.end == bind.end {
 			e.reset_to_zero = reset_to_zero
 			e.idle_until = idle_until
 			return
@@ -802,36 +822,36 @@ _ui_param_edit_begin :: proc(ctx: ^UIContext, param: ParamIndex, owner_key: Id, 
 	if ctx.in_progress_edits.allocator.procedure == nil {
 		ctx.in_progress_edits.allocator = _ui_session_alloc(ctx)
 	}
-	if ctx.plugin != nil && ctx.plugin.host != nil do param_begin_edit(ctx.plugin, param)
-	append(&ctx.in_progress_edits, InProgressParamEdit{param = param, owner_key = owner_key, reset_to_zero = reset_to_zero, idle_until = idle_until})
+	b_val := bind
+	if b_val.begin != nil do b_val.begin(&b_val)
+	append(&ctx.in_progress_edits, InProgressEdit{bind = b_val, owner_id = owner_id, reset_to_zero = reset_to_zero, idle_until = idle_until})
 }
 
-_ui_param_edit_finish :: proc(ctx: ^UIContext, e: InProgressParamEdit) {
-	if ctx.plugin != nil && ctx.plugin.host != nil {
-		if e.reset_to_zero do param_set_normalized(ctx.plugin, e.param, 0)
-		param_end_edit(ctx.plugin, e.param)
-	}
+_ui_edit_finish :: proc(ctx: ^UIContext, e: InProgressEdit) {
+	e := e
+	if e.reset_to_zero && e.bind.set != nil do e.bind.set(&e.bind, 0)
+	if e.bind.end != nil do e.bind.end(&e.bind)
 }
 
-_ui_param_edit_end_owner :: proc(ctx: ^UIContext, owner_key: Id) {
+_ui_edit_end_owner :: proc(ctx: ^UIContext, owner_id: Id) {
 	for i := len(ctx.in_progress_edits) - 1; i >= 0; i -= 1 {
-		if ctx.in_progress_edits[i].owner_key == owner_key {
-			_ui_param_edit_finish(ctx, ctx.in_progress_edits[i])
+		if ctx.in_progress_edits[i].owner_id == owner_id {
+			_ui_edit_finish(ctx, ctx.in_progress_edits[i])
 			unordered_remove(&ctx.in_progress_edits, i)
 		}
 	}
 }
 
-_ui_param_edit_end_all :: proc(ctx: ^UIContext) {
-	for e in ctx.in_progress_edits do _ui_param_edit_finish(ctx, e)
+_ui_edit_end_all :: proc(ctx: ^UIContext) {
+	for e in ctx.in_progress_edits do _ui_edit_finish(ctx, e)
 	clear(&ctx.in_progress_edits)
 }
 
-_ui_param_edit_expire :: proc(ctx: ^UIContext) {
+_ui_edit_expire :: proc(ctx: ^UIContext) {
 	for i := len(ctx.in_progress_edits) - 1; i >= 0; i -= 1 {
 		e := ctx.in_progress_edits[i]
 		if e.idle_until > 0 && ctx.now >= e.idle_until {
-			_ui_param_edit_finish(ctx, e)
+			_ui_edit_finish(ctx, e)
 			unordered_remove(&ctx.in_progress_edits, i)
 		}
 	}
@@ -1126,14 +1146,13 @@ _ui_drain_input :: proc(q: ^b.InputQueue, mouse: ^MouseState, keys: ^KeyState) {
 
 ui_frame_begin :: proc(ctx: ^UIContext) {
 	_ui_drain_input(&ctx.plugin.input, &ctx.raw_mouse, &ctx.plugin.keys)
-	zoom := ui_zoom(ctx.plugin)
+	zoom := view_zoom(ctx.plugin)
 	ctx.mouse = ctx.raw_mouse
 	ctx.mouse.pos /= zoom
 	ctx.mouse.scroll_delta /= zoom
 	ctx.keys = ctx.plugin.keys
 	ctx.now += f64(ui_frame_dt(ctx))
-	ctx.hover_help = ""
-	_ui_param_edit_expire(ctx)
+	_ui_edit_expire(ctx)
 	_ui_update_wheel_lock(ctx)
 	_ui_hit_test(ctx)
 	_ui_update_edit(ctx)
@@ -1153,6 +1172,7 @@ ui_frame_begin :: proc(ctx: ^UIContext) {
 	ctx.next_pending = false
 	ctx.last_comp = nil
 	ctx.last_signal = {}
+	ctx.popup_saved_depth = 0
 	ctx.frame_counter += 1
 	ctx.root = _ui_alloc_component(ctx)
 	size := ctx.plugin.host.platform.get_size(ctx.plugin.host.renderer)
@@ -1288,15 +1308,15 @@ _ui_update_retained :: proc(ctx: ^UIContext) {
 		}
 	}
 	if !active_seen {
-		if ctx.active_id != 0 do _ui_param_edit_end_owner(ctx, ctx.active_id)
+		if ctx.active_id != 0 do _ui_edit_end_owner(ctx, ctx.active_id)
 		ctx.active_id = 0
 	}
 	for i := len(ctx.in_progress_edits) - 1; i >= 0; i -= 1 {
 		e := ctx.in_progress_edits[i]
-		if e.owner_key == 0 || e.idle_until > 0 do continue
-		r, ok := ctx.retained_map[e.owner_key]
+		if e.owner_id == 0 || e.idle_until > 0 do continue
+		r, ok := ctx.retained_map[e.owner_id]
 		if !ok || r.z == 0 {
-			_ui_param_edit_finish(ctx, e)
+			_ui_edit_finish(ctx, e)
 			unordered_remove(&ctx.in_progress_edits, i)
 		}
 	}

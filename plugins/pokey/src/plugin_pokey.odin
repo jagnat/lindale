@@ -521,57 +521,62 @@ timbre_audc_waveform :: proc(t: PokeyTimbre) -> u8 {
 	return 0
 }
 
+_knob :: proc(ui: ^sdk.UIContext, param: Param, paint: sdk.PaintProc = nil) {
+	if sdk.ui_container(ui, {dir = .Vertical, gap = 4, align_x = .Center}) {
+		sdk.ui_label(ui, sdk.param_desc(ui.plugin, param).name)
+		if paint != nil do sdk.ui_edit_next_theme(ui).knob.paint = paint
+		sdk.ui_knob(ui, param)
+		sdk.ui_value_readout(ui, param)
+	}
+}
+
 // UI
 pokey_draw :: proc(plug: ^sdk.PluginController) {
 	pokey_update_scope(plug)
 
 	ui := plug.ui
 	if sdk.ui_frame_scoped(ui) {
-		t := sdk.ui_push_theme_scoped(ui)
-		t.label_pos = .Above
-		t.value_pos = .Below
-		if sdk.ui_panel(ui, {dir = .Vertical, w = sdk.ui_grow(), h = sdk.ui_grow(), padding = sdk.ui_pad(14), gap = 14}) {
-			if sdk.ui_panel(ui, {w = sdk.ui_grow(), gap = 14}) {
-				if sdk.ui_box(ui, {dir = .Vertical, h = sdk.ui_grow(), padding = sdk.ui_pad(12), gap = 8, align_y = .Center}) {
-					sdk.ui_edit_next_theme(ui).knob.paint = pokey_paint_timbre_knob
-					sdk.ui_knob(ui, Param.Timbre)
+		if sdk.ui_container(ui, {dir = .Vertical, w = sdk.ui_grow(), h = sdk.ui_grow(), padding = sdk.ui_pad(14), gap = 14}) {
+			if sdk.ui_container(ui, {w = sdk.ui_grow(), gap = 14}) {
+				if sdk.ui_panel(ui, {dir = .Vertical, h = sdk.ui_grow(), padding = sdk.ui_pad(12), gap = 8, align_y = .Center}) {
+					_knob(ui, .Timbre, pokey_paint_timbre_knob)
 				}
-				if sdk.ui_box(ui, {dir = .Vertical, padding = sdk.ui_pad(12), gap = 8, align_x = .Center}) {
+				if sdk.ui_panel(ui, {dir = .Vertical, padding = sdk.ui_pad(12), gap = 8, align_x = .Center}) {
 					sdk.ui_label(ui, "Envelope")
-					if sdk.ui_panel(ui, {gap = 10}) {
-						sdk.ui_knob(ui, Param.Attack)
-						sdk.ui_knob(ui, Param.Decay)
-						sdk.ui_knob(ui, Param.Sustain)
-						sdk.ui_knob(ui, Param.Release)
+					if sdk.ui_container(ui, {gap = 10}) {
+						_knob(ui, .Attack)
+						_knob(ui, .Decay)
+						_knob(ui, .Sustain)
+						_knob(ui, .Release)
 					}
 				}
 				sdk.ui_canvas(ui, pokey_draw_waveform_canvas, plug.state)
 			}
 			// grow spacers split the leftover width evenly, half gaps keep the 14 minimum
-			if sdk.ui_panel(ui, {w = sdk.ui_grow(), gap = 7}) {
-				if sdk.ui_box(ui, {dir = .Vertical, padding = sdk.ui_pad(12), gap = 8, align_x = .Center}) {
+			if sdk.ui_container(ui, {w = sdk.ui_grow(), gap = 7}) {
+				if sdk.ui_panel(ui, {dir = .Vertical, padding = sdk.ui_pad(12), gap = 8, align_x = .Center}) {
 					sdk.ui_label(ui, "Arpeggio")
-					if sdk.ui_panel(ui, {gap = 10}) {
-						sdk.ui_knob(ui, Param.ArpRate)
-						sdk.ui_knob(ui, Param.ArpStep1)
-						sdk.ui_knob(ui, Param.ArpStep2)
+					if sdk.ui_container(ui, {gap = 10}) {
+						_knob(ui, .ArpRate)
+						_knob(ui, .ArpStep1)
+						_knob(ui, .ArpStep2)
 					}
 				}
 				sdk.ui_spacer(ui)
-				if sdk.ui_box(ui, {dir = .Vertical, padding = sdk.ui_pad(12), gap = 8, align_x = .Center}) {
+				if sdk.ui_panel(ui, {dir = .Vertical, padding = sdk.ui_pad(12), gap = 8, align_x = .Center}) {
 					sdk.ui_label(ui, "Vibrato")
-					if sdk.ui_panel(ui, {gap = 10}) {
-						sdk.ui_knob(ui, Param.VibDepth)
-						sdk.ui_knob(ui, Param.VibSpeed)
-						sdk.ui_knob(ui, Param.VibDelay)
+					if sdk.ui_container(ui, {gap = 10}) {
+						_knob(ui, .VibDepth)
+						_knob(ui, .VibSpeed)
+						_knob(ui, .VibDelay)
 					}
 				}
 				sdk.ui_spacer(ui)
-				if sdk.ui_box(ui, {dir = .Vertical, padding = sdk.ui_pad(12), gap = 8, align_x = .Center}) {
+				if sdk.ui_panel(ui, {dir = .Vertical, padding = sdk.ui_pad(12), gap = 8, align_x = .Center}) {
 					sdk.ui_label(ui, "Tune")
-					if sdk.ui_panel(ui, {gap = 10}) {
-						sdk.ui_knob(ui, Param.Detune)
-						sdk.ui_knob(ui, Param.Machine)
+					if sdk.ui_container(ui, {gap = 10}) {
+						_knob(ui, .Detune)
+						_knob(ui, .Machine)
 					}
 				}
 			}

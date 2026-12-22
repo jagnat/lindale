@@ -692,18 +692,18 @@ facet_draw :: proc(plug: ^sdk.PluginController) {
 	a := &state.analysis
 
 	if sdk.ui_frame_scoped(plug.ui) {
-		if sdk.ui_panel(plug.ui, {dir = .Vertical, w = sdk.ui_grow(), h = sdk.ui_grow(), padding = sdk.ui_pad(10), gap = 10}) {
-			if sdk.ui_panel(plug.ui, {w = sdk.ui_grow(), h = sdk.ui_grow(1.1), gap = 10}) {
+		if sdk.ui_container(plug.ui, {dir = .Vertical, w = sdk.ui_grow(), h = sdk.ui_grow(), padding = sdk.ui_pad(10), gap = 10}) {
+			if sdk.ui_container(plug.ui, {w = sdk.ui_grow(), h = sdk.ui_grow(1.1), gap = 10}) {
 				sdk.ui_canvas(plug.ui, draw_goniometer_canvas, a)
 				sdk.ui_set_next_w(plug.ui, sdk.ui_grow(2))
 				sdk.ui_canvas(plug.ui, draw_hilbert_canvas, a)
 				sdk.ui_set_next_w(plug.ui, sdk.ui_fixed(60))
 				sdk.ui_canvas(plug.ui, draw_meter_canvas, a)
 			}
-			if sdk.ui_panel(plug.ui, {w = sdk.ui_grow(), h = sdk.ui_grow(0.9), gap = 10}) {
+			if sdk.ui_container(plug.ui, {w = sdk.ui_grow(), h = sdk.ui_grow(0.9), gap = 10}) {
 				sdk.ui_canvas(plug.ui, draw_spectrum_analyzer_canvas, a)
 				sdk.ui_set_next_float(plug.ui, {align_x = .Right, offset = {-SPECTRUM_CONTROLS_INSET, SPECTRUM_CONTROLS_INSET}})
-				if sdk.ui_panel(plug.ui, {gap = 6, align_y = .Center}) {
+				if sdk.ui_container(plug.ui, {gap = 6, align_y = .Center}) {
 					sdk.ui_label(plug.ui, "FFT Size:")
 					sdk.ui_choice(plug.ui, Param.FFTSize)
 					sdk.ui_label(plug.ui, "Mode:")

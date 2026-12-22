@@ -102,7 +102,7 @@ ui_pad :: proc {ui_pad_all, ui_pad_xy}
 
 // Endpoint-round to physical pixels so siblings stay flush
 _ui_snap_components_to_pixels :: proc(ctx: ^UIContext) {
-	s := ctx.plugin.host.platform.get_size(ctx.plugin.host.renderer).scale_factor * ui_zoom(ctx.plugin)
+	s := ctx.plugin.host.platform.get_size(ctx.plugin.host.renderer).scale_factor * view_zoom(ctx.plugin)
 	it := _ui_iterate_pre_order(ctx)
 	for c in _ui_next_pre_order(&it) {
 		x0 := math.round(c.calc_bounds.x * s) / s

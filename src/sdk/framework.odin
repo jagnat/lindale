@@ -115,7 +115,7 @@ PluginController :: struct {
 	keys: b.KeyState,
 	input: b.InputQueue, // drained into ui.raw_mouse and keys by ui_frame_begin
 	view_bounds: RectI32,
-	zoom: f32, // 0 means 1, read through ui_zoom
+	zoom: f32, // 0 means 1, read through view_zoom
 	pending_zoom: f32, // applied before the next draw
 	design_size: [2]i32,
 	image_textures: [dynamic]ImageTexture,
@@ -239,7 +239,7 @@ framework_view_attached :: proc(plug: ^PluginController) {
 framework_view_removed :: proc(plug: ^PluginController) {
 	if plug.ui != nil {
 		ui_keyboard_release(plug.ui)
-		_ui_param_edit_end_all(plug.ui)
+		_ui_edit_end_all(plug.ui)
 		plug.ui.active_id = 0
 		plug.ui.open_popup_count = 0
 		plug.ui.raw_mouse = {}
@@ -264,21 +264,21 @@ framework_state_changed :: proc(plug: ^PluginController) {
 
 ZOOM_STATE_KEY :: b.RESERVED_ID_PREFIX + "zoom"
 
-ui_zoom :: proc(plug: ^PluginController) -> f32 {
+view_zoom :: proc(plug: ^PluginController) -> f32 {
 	return plug.zoom if plug.zoom > 0 else 1
 }
 
 _MAX_VIEW_SIZE :: 16384
 
 // Applied next frame, saved with the instance if the host takes the resize
-ui_set_zoom :: proc(plug: ^PluginController, zoom: f32) {
+view_set_zoom :: proc(plug: ^PluginController, zoom: f32) {
 	if !(zoom > 0) do return
 	plug.pending_zoom = zoom
 }
 
 // set before the request, hosts check size constraints inside it
 _zoom_apply :: proc(plug: ^PluginController, zoom: f32) -> bool {
-	old := ui_zoom(plug)
+	old := view_zoom(plug)
 	if !(zoom > 0) || zoom == old do return false
 	design := _design_size(plug)
 	wf := math.round(f32(design.x) * zoom)
@@ -299,7 +299,7 @@ _zoom_apply :: proc(plug: ^PluginController, zoom: f32) -> bool {
 }
 
 _design_size :: proc(plug: ^PluginController) -> [2]i32 {
-	z := ui_zoom(plug)
+	z := view_zoom(plug)
 	d := plug.design_size
 	if i32(math.round(f32(d.x) * z)) == plug.view_bounds.w && i32(math.round(f32(d.y) * z)) == plug.view_bounds.h do return d
 	return {i32(math.round(f32(plug.view_bounds.w) / z)), i32(math.round(f32(plug.view_bounds.h) / z))}
@@ -428,7 +428,7 @@ param_commit :: proc(plug: ^PluginController, param: $P, value: f64) where intri
 	param_end_edit(plug, param)
 }
 
-param_set_display_mod :: proc(plug: ^PluginController, param: $P, norm_offset: f32) where intrinsics.type_is_enum(P) || P == ParamIndex {
+param_set_display_modulation :: proc(plug: ^PluginController, param: $P, norm_offset: f32) where intrinsics.type_is_enum(P) || P == ParamIndex {
 	idx := int(ParamIndex(param))
 	if idx < 0 do return
 	if plug.display_mod.allocator.procedure == nil {
@@ -617,7 +617,7 @@ test_zoom_resizes_from_design_size :: proc(t: ^testing.T) {
 	testing.expect_value(t, plug.view_bounds, RectI32{0, 0, 1200, 900})
 	_zoom_apply(&plug, 1.25)
 	testing.expect_value(t, plug.view_bounds, RectI32{0, 0, 1000, 750})
-	testing.expect_value(t, ui_zoom(&plug), 1.25)
+	testing.expect_value(t, view_zoom(&plug), 1.25)
 	testing.expect(t, !_zoom_apply(&plug, math.nan_f32()) && !_zoom_apply(&plug, math.inf_f32(1)) && !_zoom_apply(&plug, 1e30) && !_zoom_apply(&plug, 1e-30), "invalid zooms rejected")
 	testing.expect_value(t, plug.view_bounds, RectI32{0, 0, 1000, 750})
 
