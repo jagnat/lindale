@@ -533,7 +533,7 @@ pokey_draw :: proc(plug: ^sdk.PluginController) {
 		if sdk.ui_panel(ui, {dir = .Vertical, w = sdk.ui_grow(), h = sdk.ui_grow(), padding = sdk.ui_pad(14), gap = 14}) {
 			if sdk.ui_panel(ui, {w = sdk.ui_grow(), gap = 14}) {
 				if sdk.ui_box(ui, {dir = .Vertical, h = sdk.ui_grow(), padding = sdk.ui_pad(12), gap = 8, align_y = .Center}) {
-					sdk.ui_set_next_theme(ui).knob.paint = pokey_paint_timbre_knob
+					sdk.ui_edit_next_theme(ui).knob.paint = pokey_paint_timbre_knob
 					sdk.ui_knob(ui, Param.Timbre)
 				}
 				if sdk.ui_box(ui, {dir = .Vertical, padding = sdk.ui_pad(12), gap = 8, align_x = .Center}) {
@@ -582,14 +582,14 @@ pokey_draw :: proc(plug: ^sdk.PluginController) {
 // One dot per timbre class, pointer snaps to the selected one
 pokey_paint_timbre_knob :: proc(d: ^sdk.DrawContext, p: ^sdk.PaintArgs) {
 	t := p.theme
-	arc := sdk.KNOB_ARC_DEFAULT
+	arc := sdk.DEFAULT_KNOB_ARC
 	steps := len(PokeyTimbre)
 	selected := int(p.value * f32(steps - 1) + 0.5)
 	center := p.size * 0.5
 	ring := min(p.size.x, p.size.y) * 0.5 - 4
 	body := ring - 9
-	fill := sdk.color_u8_lerp(sdk.paint_color(t, p.painter, .Fill, t.raised), sdk.paint_color(t, p.painter, .FillHover, t.raised), p.hover_t)
-	sdk.draw_circle(d, center, body, {fill = fill, border = t.border, border_width = t.stroke})
+	fill := sdk.color_u8_lerp(sdk.paint_get_color(t, p.painter, .Fill, t.control_bg), sdk.paint_get_color(t, p.painter, .FillHover, t.control_bg), p.hover_t)
+	sdk.draw_circle(d, center, body, {fill = fill, border = t.border, border_width = t.border_width})
 	for i in 0 ..< steps {
 		a := arc.start_angle + arc.sweep * f32(i) / f32(steps - 1)
 		dir := sdk.Vec2f{math.cos(a), math.sin(a)}
@@ -602,7 +602,7 @@ pokey_paint_timbre_knob :: proc(d: ^sdk.DrawContext, p: ^sdk.PaintArgs) {
 }
 
 pokey_draw_waveform_canvas :: proc(d: ^sdk.DrawContext, p: ^sdk.PaintArgs) {
-	state := cast(^PokeyControlState)p.user
+	state := cast(^PokeyControlState)p.user_ptr
 	r := sdk.RectF32{0, 0, p.size.x, p.size.y}
 	sdk.draw_rect(d, r, {border = {80, 80, 80, 255}, border_width = 1.2}, 10)
 	if state.view_len <= 0 || state.sample_count < 2 do return

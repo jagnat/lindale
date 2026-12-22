@@ -412,7 +412,7 @@ _ui_spacer_on_main_axis :: proc(ctx: ^UIContext, sizing: AxisSizing, loc := #cal
 ui_separator :: proc(ctx: ^UIContext, loc := #caller_location) {
 	comp := ui_open_component(ctx, loc)
 	t := ui_theme(ctx)
-	thick := ui_fixed(math.max(t.stroke, 1))
+	thick := ui_fixed(math.max(t.border_width, 1))
 	if comp.parent.layout.dir == .Horizontal || comp.parent.layout.dir == .Auto {
 		comp.layout.w, comp.layout.h = thick, ui_grow()
 	} else {
@@ -427,10 +427,10 @@ ui_separator :: proc(ctx: ^UIContext, loc := #caller_location) {
 ui_section :: proc(ctx: ^UIContext, title: string, layout: Layout = {}, loc := #caller_location) -> bool {
 	box := ui_open_component(ctx, loc)
 	t := ui_theme(ctx)
-	size := _text_size(t, .Small)
-	title_h := draw_measure_text(ctx.plugin.draw, title, size).y if title != "" else 0
+	ts := theme_text_style(t, .Small)
+	title_h := draw_measure_text(ctx.plugin.draw, title, ts).y if title != "" else 0
 	box.layout = {dir = .Vertical, w = layout.w, h = layout.h, padding = {t.pad, t.pad + title_h, t.pad, t.pad}}
-	box.paint_args = {text = title, text_size = size}
+	box.paint_args = {text = title, text_style = ts}
 	ui_set_painter(box, &t.section, paint_section)
 	content := ui_open_component(ctx)
 	l := layout
@@ -452,13 +452,13 @@ ui_tabs :: proc(ctx: ^UIContext, page: ^int, labels: []string, layout: Layout = 
 	col.layout = {dir = .Vertical, w = layout.w, h = layout.h}
 	bar := ui_open_component(ctx)
 	bar.layout = {w = ui_grow(), gap = t.gap}
-	size := _text_size(t, t.text_role)
+	ts := theme_text_style(t, t.default_text_role)
 	for label, i in labels {
 		tab := ui_open_component(ctx)
 		if ui_make_interactive(ctx, tab).clicked do page^ = i
-		tab.layout.w = ui_fixed(draw_measure_text(ctx.plugin.draw, label, size).x + t.pad * 2)
+		tab.layout.w = ui_fixed(draw_measure_text(ctx.plugin.draw, label, ts).x + t.pad * 2)
 		tab.layout.h = ui_fixed(t.control_h)
-		tab.paint_args = {text = label, text_size = size, index = i, count = len(labels)}
+		tab.paint_args = {text = label, text_style = ts, index = i, count = len(labels)}
 		ui_set_painter(tab, &t.tab, paint_tab)
 		ui_close_component(ctx)
 	}
@@ -519,7 +519,7 @@ _ui_scroll_area_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Sour
 		}
 		bar.paint_args = {
 			orientation = .Vertical if a == .Y else .Horizontal,
-			data = ScrollPaintData{lo = s.offset[i] / s.content[i], hi = (s.offset[i] + s.view[i]) / s.content[i]},
+			widget_data = ScrollPaintData{lo = s.offset[i] / s.content[i], hi = (s.offset[i] + s.view[i]) / s.content[i]},
 		}
 		ui_set_painter(bar, &t.scrollbar, paint_scrollbar)
 		ui_close_component(ctx)
@@ -574,12 +574,12 @@ ui_list_visible :: proc(ctx: ^UIContext, count: int, row_h: f32) -> (first, last
 	return
 }
 
-// grows on both axes by default, paint gets user as p.user
+// grows on both axes by default, paint gets user as p.user_ptr
 ui_canvas :: proc(ctx: ^UIContext, paint: PaintProc, user: rawptr = nil, loc := #caller_location) -> Signal {
 	comp := ui_open_component(ctx, loc)
 	sig := ui_make_interactive(ctx, comp)
 	comp.paint = paint
-	comp.paint_args.user = user
+	comp.paint_args.user_ptr = user
 	comp.layout.clip = true
 	comp.layout.w = ui_grow()
 	comp.layout.h = ui_grow()
@@ -590,12 +590,12 @@ ui_canvas :: proc(ctx: ^UIContext, paint: PaintProc, user: rawptr = nil, loc := 
 ui_label :: proc(ctx: ^UIContext, text: string, role := TextRole.Body, text_align: AlignX = .Left, loc := #caller_location) {
 	comp := ui_open_component(ctx, loc)
 	t := ui_theme(ctx)
-	r := role if role != .Body else t.text_role
-	size := _text_size(t, r)
-	text_size := draw_measure_text(ctx.plugin.draw, text, size)
+	r := role if role != .Body else t.default_text_role
+	ts := theme_text_style(t, r)
+	text_size := draw_measure_text(ctx.plugin.draw, text, ts)
 	comp.layout.w = ui_fixed(text_size.x)
 	comp.layout.h = ui_fixed(text_size.y)
-	comp.paint_args = {text = text, text_size = size, text_role = r, text_align = text_align}
+	comp.paint_args = {text = text, text_style = ts, text_align = text_align}
 	ui_set_painter(comp, &t.label, paint_label)
 	ui_close_component(ctx)
 }
@@ -612,9 +612,9 @@ ui_button :: proc(ctx: ^UIContext, label: string, icon := Icon{}, loc := #caller
 
 _ui_button_content :: proc(ctx: ^UIContext, comp: ^Component, label: string, icon: Icon) {
 	t := ui_theme(ctx)
-	size := _text_size(t, t.text_role)
-	text_size := draw_measure_text(ctx.plugin.draw, label, size)
-	ascent, descent, _ := _font_get_vertical_metrics(&ctx.plugin.draw.font_state, size)
+	ts := theme_text_style(t, t.default_text_role)
+	text_size := draw_measure_text(ctx.plugin.draw, label, ts)
+	ascent, descent, _ := _font_get_vertical_metrics(&ctx.plugin.draw.font_state, ts.size)
 	content := Vec2f{text_size.x, ascent - descent if label != "" else 0}
 	if icon.image != 0 {
 		isz := icon_size(ctx.plugin, icon)
@@ -623,7 +623,7 @@ _ui_button_content :: proc(ctx: ^UIContext, comp: ^Component, label: string, ico
 	}
 	comp.layout.w = ui_fixed(content.x + t.pad * 2)
 	comp.layout.h = ui_fixed(content.y + t.pad * 2)
-	comp.paint_args = {text = label, text_size = size, icon = icon}
+	comp.paint_args = {text = label, text_style = ts, icon = icon}
 }
 
 ui_momentary_button :: proc{ui_momentary_button_label, ui_momentary_button_param, ui_momentary_button_binding}
@@ -636,7 +636,7 @@ ui_momentary_button_label :: proc(ctx: ^UIContext, label: string, icon := Icon{}
 	_ui_button_content(ctx, comp, label, icon)
 	comp.paint_args.value = 1 if held else 0
 	comp.paint_args.value_t = ui_animate(ctx, ui_salt_id(comp.id, _SALT_VALUE_ANIM), comp.paint_args.value, 18)
-	ui_set_painter(comp, &ui_theme(ctx).button, paint_momentary)
+	ui_set_painter(comp, &ui_theme(ctx).button, paint_momentary_button)
 	ui_close_component(ctx)
 	return
 }
@@ -682,7 +682,7 @@ ui_momentary_button_binding :: proc(ctx: ^UIContext, bind: Binding, label := "",
 	if b_val.read_only do comp.paint_args.state += {.ReadOnly}
 	comp.paint_args.value = 1 if held else 0
 	comp.paint_args.value_t = ui_animate(ctx, ui_salt_id(comp.id, _SALT_VALUE_ANIM), comp.paint_args.value, 18)
-	ui_set_painter(comp, &ui_theme(ctx).button, paint_momentary)
+	ui_set_painter(comp, &ui_theme(ctx).button, paint_momentary_button)
 	ui_close_component(ctx)
 	return
 }
@@ -692,12 +692,12 @@ ui_selectable :: proc(ctx: ^UIContext, label: string, selected: bool, loc := #ca
 	comp := ui_open_component(ctx, loc)
 	clicked = ui_make_interactive(ctx, comp).clicked
 	t := ui_theme(ctx)
-	size := _text_size(t, t.text_role)
-	comp.layout.w = ui_fixed(draw_measure_text(ctx.plugin.draw, label, size).x + t.pad * 2)
+	ts := theme_text_style(t, t.default_text_role)
+	comp.layout.w = ui_fixed(draw_measure_text(ctx.plugin.draw, label, ts).x + t.pad * 2)
 	comp.layout.h = ui_fixed(t.control_h)
-	comp.paint_args = {text = label, text_size = size}
+	comp.paint_args = {text = label, text_style = ts}
 	if selected do comp.paint_args.state += {.Selected}
-	ui_set_painter(comp, &t.item, paint_selectable)
+	ui_set_painter(comp, &t.list_item, paint_selectable)
 	ui_close_component(ctx)
 	return
 }
@@ -705,17 +705,17 @@ ui_selectable :: proc(ctx: ^UIContext, label: string, selected: bool, loc := #ca
 _ui_binding_readout :: proc(ctx: ^UIContext, bind: ^Binding, text_align := AlignX.Center) {
 	if bind.format == nil do return
 	t := ui_theme(ctx)
-	size := _text_size(t, .Value)
+	ts := theme_text_style(t, .Value)
 	buf: [64]u8
 	cur := ui_fmt(ctx, "%s", bind.format(bind, bind.get(bind), buf[:]))
-	max_w := draw_measure_text(ctx.plugin.draw, cur, size).x
+	max_w := draw_measure_text(ctx.plugin.draw, cur, ts).x
 	if len(bind.labels) > 0 {
-		for l in bind.labels do max_w = math.max(max_w, draw_measure_text(ctx.plugin.draw, l, size).x)
+		for l in bind.labels do max_w = math.max(max_w, draw_measure_text(ctx.plugin.draw, l, ts).x)
 	} else {
 		lo := bind.format(bind, 0, buf[:])
-		max_w = math.max(max_w, draw_measure_text(ctx.plugin.draw, lo, size).x)
+		max_w = math.max(max_w, draw_measure_text(ctx.plugin.draw, lo, ts).x)
 		hi := bind.format(bind, 1, buf[:])
-		max_w = math.max(max_w, draw_measure_text(ctx.plugin.draw, hi, size).x)
+		max_w = math.max(max_w, draw_measure_text(ctx.plugin.draw, hi, ts).x)
 	}
 	ui_set_next_w(ctx, ui_fixed(max_w))
 	ui_label(ctx, cur, .Value, text_align)
@@ -800,7 +800,7 @@ ui_slider_binding :: proc(ctx: ^UIContext, bind: Binding, orientation := Orienta
 	sig := ui_make_interactive(ctx, comp)
 	t := ui_theme(ctx)
 	thumb_w := _painter_size(&t.slider, DEFAULT_THEME.slider.size).x
-	changed = ui_edit_value(ctx, sig, &b_val, {orientation = orientation, mode = .Absolute, inset = thumb_w * 0.5})
+	changed = ui_edit_value(ctx, sig, &b_val, {orientation = orientation, drag_mode = .Absolute, thumb_inset = thumb_w * 0.5})
 	sig.changed = changed
 	if orientation == .Vertical {
 		comp.layout.w = ui_fixed(thumb_w)
@@ -910,13 +910,13 @@ ui_menu_item :: proc(ctx: ^UIContext, label: string, icon := Icon{}, loc := #cal
 	item := ui_open_component(ctx, loc)
 	sig := ui_make_interactive(ctx, item)
 	t := ui_theme(ctx)
-	size := _text_size(t, t.text_role)
-	text_w := draw_measure_text(ctx.plugin.draw, label, size).x
+	ts := theme_text_style(t, t.default_text_role)
+	text_w := draw_measure_text(ctx.plugin.draw, label, ts).x
 	icon_w := (icon_size(ctx.plugin, icon).x + t.gap) if icon.image != 0 else 0
 	item.layout.w = ui_grow(min = text_w + icon_w + t.pad * 3)
 	item.layout.h = ui_fixed(t.control_h)
-	item.paint_args = {text = label, text_size = size, icon = icon}
-	ui_set_painter(item, &t.item, paint_menu_item)
+	item.paint_args = {text = label, text_style = ts, icon = icon}
+	ui_set_painter(item, &t.list_item, paint_menu_item)
 	if sig.clicked {
 		_ui_close_enclosing_popup(ctx, item.parent)
 		clicked = true
@@ -928,7 +928,7 @@ ui_menu_item :: proc(ctx: ^UIContext, label: string, icon := Icon{}, loc := #cal
 ui_menu_separator :: proc(ctx: ^UIContext, loc := #caller_location) {
 	comp := ui_open_component(ctx, loc)
 	t := ui_theme(ctx)
-	comp.layout = {w = ui_grow(), h = ui_fixed(math.max(t.stroke, 1) + t.gap * 2), padding = {0, t.gap, 0, t.gap}}
+	comp.layout = {w = ui_grow(), h = ui_fixed(math.max(t.border_width, 1) + t.gap * 2), padding = {0, t.gap, 0, t.gap}}
 	ui_separator(ctx)
 	ui_close_component(ctx)
 }
@@ -950,7 +950,7 @@ _ui_value_bubble :: proc(ctx: ^UIContext, anchor: ^Component, bind: ^Binding) {
 	text := bind.format(bind, bind.get(bind), buf[:])
 	if text == "" do return
 	t := ui_theme(ctx)
-	size := _text_size(t, .Value)
+	ts := theme_text_style(t, .Value)
 	str := ui_fmt(ctx, "%s", text)
 	pop := ui_open_component(ctx)
 	ui_set_painter(pop, &t.popup, paint_popup)
@@ -959,10 +959,10 @@ _ui_value_bubble :: proc(ctx: ^UIContext, anchor: ^Component, bind: ^Binding) {
 	pop.float = {side = .OutsideTop, align_x = .Center, offset = {0, t.gap}}
 	pop.float_anchor = anchor
 	lbl := ui_open_component(ctx)
-	ts := draw_measure_text(ctx.plugin.draw, str, size)
-	lbl.layout.w = ui_fixed(ts.x)
-	lbl.layout.h = ui_fixed(ts.y)
-	lbl.paint_args = {text = str, text_size = size, text_role = .Value}
+	ms := draw_measure_text(ctx.plugin.draw, str, ts)
+	lbl.layout.w = ui_fixed(ms.x)
+	lbl.layout.h = ui_fixed(ms.y)
+	lbl.paint_args = {text = str, text_style = ts}
 	ui_set_painter(lbl, &t.label, paint_label)
 	ui_close_component(ctx)
 	ui_close_component(ctx)
@@ -979,8 +979,8 @@ ui_edit_value :: proc(ctx: ^UIContext, sig: Signal, bind: ^Binding, opts := Widg
 	}
 
 	if !bind.read_only {
-		mod_click := .ModClick in ed.reset && sig.pressed && _RESET_MOD in sig.key_mods
-		dbl_click := .DoubleClick in ed.reset && sig.double_clicked
+		mod_click := .KeyModClick in ed.reset_gestures && sig.pressed && _RESET_MOD in sig.key_mods
+		dbl_click := .DoubleClick in ed.reset_gestures && sig.double_clicked
 		if mod_click || dbl_click {
 			before := bind.get(bind)
 			if p, ok := bind.param.?; ok {
@@ -995,7 +995,7 @@ ui_edit_value :: proc(ctx: ^UIContext, sig: Signal, bind: ^Binding, opts := Widg
 			ctx.active_id = 0
 			changed = bind.get(bind) != before
 		} else {
-			mode := opts.mode.? or_else ed.drag
+			mode := opts.drag_mode.? or_else ed.drag_mode
 			if sig.pressed {
 				if p, ok := bind.param.?; ok {
 					_ui_param_edit_begin(ctx, p, sig.id)
@@ -1011,15 +1011,15 @@ ui_edit_value :: proc(ctx: ^UIContext, sig: Signal, bind: ^Binding, opts := Widg
 				target := before
 				if mode == .Absolute {
 					r_len := sig.size.y if opts.orientation == .Vertical else sig.size.x
-					if range := r_len - opts.inset * 2; range > 0 {
-						pos := (1 - (sig.mouse_local.y - opts.inset) / range) if opts.orientation == .Vertical else ((sig.mouse_local.x - opts.inset) / range)
+					if range := r_len - opts.thumb_inset * 2; range > 0 {
+						pos := (1 - (sig.mouse_local.y - opts.thumb_inset) / range) if opts.orientation == .Vertical else ((sig.mouse_local.x - opts.thumb_inset) / range)
 						target = clamp(pos, 0, 1)
 					}
 				} else {
 					dp := ctx.mouse.pos - ctx.drag_last_pos
 					ctx.drag_last_pos = ctx.mouse.pos
 					delta_px := -dp.y if opts.orientation == .Vertical else dp.x
-					scale := ed.fine_scale if (ed.fine_mod != {} && ed.fine_mod <= sig.key_mods) else 1
+					scale := ed.fine_scale if (ed.fine_key_mod != {} && ed.fine_key_mod <= sig.key_mods) else 1
 					ctx.drag_accum_norm = clamp(ctx.drag_accum_norm + delta_px * scale / ed.drag_pixels, 0, 1)
 					target = ctx.drag_accum_norm
 				}
@@ -1047,7 +1047,7 @@ ui_edit_value :: proc(ctx: ^UIContext, sig: Signal, bind: ^Binding, opts := Widg
 				next = clamp(math.round(before * f32(bind.steps) + dir) / f32(bind.steps), 0, 1)
 			} else {
 				notches := math.max(abs(wheel.y) / 40, 1) * dir
-				scale := ed.fine_scale if (ed.fine_mod != {} && ed.fine_mod <= sig.key_mods) else 1
+				scale := ed.fine_scale if (ed.fine_key_mod != {} && ed.fine_key_mod <= sig.key_mods) else 1
 				next = clamp(before + notches * ed.wheel_step * scale, 0, 1)
 			}
 			if p, ok := bind.param.?; ok {
@@ -1071,7 +1071,7 @@ ui_edit_value :: proc(ctx: ^UIContext, sig: Signal, bind: ^Binding, opts := Widg
 		if p, ok := bind.param.?; ok && ctx.plugin != nil {
 			if mod := _param_display_mod(ctx.plugin, p); mod != 0 {
 				c.paint_args.state += {.Modulated}
-				c.paint_args.mod_value = clamp(bind.get(bind) + mod, 0, 1)
+				c.paint_args.modulation_value = clamp(bind.get(bind) + mod, 0, 1)
 			}
 		}
 	}
@@ -1123,7 +1123,7 @@ _binding_commit_index :: proc(ctx: ^UIContext, sig_key: Id, bind: ^Binding, inde
 }
 
 _segmented_inset :: proc(t: ^Theme) -> f32 {
-	if s, ok := t.segmented.params.(SegmentedStyle); ok do return s.inset
+	if s, ok := t.segmented_frame.params.(SegmentedStyle); ok do return s.inset
 	return _SEGMENT_INSET
 }
 
@@ -1150,9 +1150,9 @@ ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROPDO
 		sig = ui_make_interactive(ctx, box)
 		ctrl = box
 		t := ui_theme(ctx)
-		size := _text_size(t, t.text_role)
+		ts := theme_text_style(t, t.default_text_role)
 		widest: f32
-		for choice in choices do widest = math.max(widest, draw_measure_text(ctx.plugin.draw, choice, size).x)
+		for choice in choices do widest = math.max(widest, draw_measure_text(ctx.plugin.draw, choice, ts).x)
 		st, _ := ui_retained_state(ctx, ui_salt_id(box.id, _SALT_CHOICE_DROP), ChoiceDropState)
 		if !b_val.read_only && sig.pressed {
 			st.open = !st.open
@@ -1164,7 +1164,7 @@ ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROPDO
 		box.layout.h = ui_fixed(t.control_h)
 		selected := _binding_index(&b_val, len(choices))
 		if len(choices) > 0 do box.paint_args.text = choices[selected]
-		box.paint_args.text_size = size
+		box.paint_args.text_style = ts
 		if b_val.read_only do box.paint_args.state += {.ReadOnly}
 		ui_set_painter(box, &t.drop_down, paint_drop_down)
 		ui_close_component(ctx)
@@ -1183,9 +1183,9 @@ ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROPDO
 				}
 				item.layout.w = ui_fixed(item_w)
 				item.layout.h = ui_fixed(t.control_h)
-				item.paint_args = {text = choice, text_size = size, index = i, count = len(choices)}
+				item.paint_args = {text = choice, text_style = ts, index = i, count = len(choices)}
 				if i == selected do item.paint_args.state += {.Selected}
-				ui_set_painter(item, &t.item, paint_menu_item)
+				ui_set_painter(item, &t.list_item, paint_menu_item)
 				ui_close_component(ctx)
 			}
 		}
@@ -1197,18 +1197,18 @@ ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROPDO
 		sig = ui_make_interactive(ctx, row)
 		ctrl = row
 		t := ui_theme(ctx)
-		size := _text_size(t, t.text_role)
+		ts := theme_text_style(t, t.default_text_role)
 		widest: f32
-		for choice in choices do widest = math.max(widest, draw_measure_text(ctx.plugin.draw, choice, size).x)
+		for choice in choices do widest = math.max(widest, draw_measure_text(ctx.plugin.draw, choice, ts).x)
 		inset := _segmented_inset(t)
 		row.layout.padding = ui_pad(inset)
-		ui_set_painter(row, &t.segmented, paint_segmented)
+		ui_set_painter(row, &t.segmented_frame, paint_segmented)
 		for choice, i in choices {
 			item := ui_open_component(ctx)
 			if ui_make_interactive(ctx, item).clicked do changed = _binding_commit_index(ctx, row.id, &b_val, i, len(choices))
 			item.layout.w = ui_grow(min = widest + t.pad * 2)
 			item.layout.h = ui_fixed(t.control_h - inset * 2)
-			item.paint_args = {text = choice, text_size = size, index = i, count = len(choices)}
+			item.paint_args = {text = choice, text_style = ts, index = i, count = len(choices)}
 			if b_val.read_only do item.paint_args.state += {.ReadOnly}
 			ui_set_painter(item, &t.segment, paint_segment)
 			ui_close_component(ctx)
@@ -1221,14 +1221,14 @@ ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROPDO
 		sig = ui_make_interactive(ctx, col)
 		ctrl = col
 		t := ui_theme(ctx)
-		size := _text_size(t, t.text_role)
+		ts := theme_text_style(t, t.default_text_role)
 		col.layout = {dir = .Vertical, gap = t.gap}
 		for choice, i in choices {
 			item := ui_open_component(ctx)
 			if ui_make_interactive(ctx, item).clicked do changed = _binding_commit_index(ctx, col.id, &b_val, i, len(choices))
-			item.layout.w = ui_fixed(t.control_h + draw_measure_text(ctx.plugin.draw, choice, size).x)
+			item.layout.w = ui_fixed(t.control_h + draw_measure_text(ctx.plugin.draw, choice, ts).x)
 			item.layout.h = ui_fixed(t.control_h)
-			item.paint_args = {text = choice, text_size = size, index = i, count = len(choices)}
+			item.paint_args = {text = choice, text_style = ts, index = i, count = len(choices)}
 			if b_val.read_only do item.paint_args.state += {.ReadOnly}
 			ui_set_painter(item, &t.radio, paint_radio)
 			ui_close_component(ctx)
@@ -1241,19 +1241,19 @@ ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROPDO
 		sig = ui_make_interactive(ctx, grid)
 		ctrl = grid
 		t := ui_theme(ctx)
-		size := _text_size(t, t.text_role)
+		ts := theme_text_style(t, t.default_text_role)
 		widest: f32
-		for choice in choices do widest = math.max(widest, draw_measure_text(ctx.plugin.draw, choice, size).x)
+		for choice in choices do widest = math.max(widest, draw_measure_text(ctx.plugin.draw, choice, ts).x)
 		cols := style.cols if style.cols > 0 else 2
 		inset := _segmented_inset(t)
 		grid.layout = {dir = .Grid, cols = cols, gap = t.gap, padding = ui_pad(inset)}
-		ui_set_painter(grid, &t.segmented, paint_segmented)
+		ui_set_painter(grid, &t.segmented_frame, paint_segmented)
 		for choice, i in choices {
 			item := ui_open_component(ctx)
 			if ui_make_interactive(ctx, item).clicked do changed = _binding_commit_index(ctx, grid.id, &b_val, i, len(choices))
 			item.layout.w = ui_grow(min = widest + t.pad * 2)
 			item.layout.h = ui_fixed(t.control_h - inset * 2)
-			item.paint_args = {text = choice, text_size = size, index = i, count = len(choices)}
+			item.paint_args = {text = choice, text_style = ts, index = i, count = len(choices)}
 			if b_val.read_only do item.paint_args.state += {.ReadOnly}
 			ui_set_painter(item, &t.segment, paint_segment)
 			ui_close_component(ctx)
@@ -1363,7 +1363,7 @@ ui_meter :: proc(ctx: ^UIContext, levels: []f32, min_db: f32 = -60, max_db: f32 
 	comp.paint_args = {
 		value = max_bar,
 		orientation = orientation,
-		data = MeterPaintData{levels = bars, peaks = peaks, clipped = clipped, min_db = min_db, max_db = max_db},
+		widget_data = MeterPaintData{levels = bars, peaks = peaks, clipped = clipped, min_db = min_db, max_db = max_db},
 	}
 	if any_clipped do comp.paint_args.state += {.Clipped}
 	ui_set_painter(comp, &t.meter, paint_meter)
@@ -1394,12 +1394,12 @@ ui_led :: proc(ctx: ^UIContext, on: bool, loc := #caller_location) {
 	} else {
 		_approach(v, 0, 10, ctx.plugin.frame_dt)
 	}
-	size := TOGGLE_LED.size
+	size := _painter_size(&t.led, TOGGLE_LED.size)
 	comp.layout.w = ui_fixed(size.x)
 	comp.layout.h = ui_fixed(size.y)
 	comp.paint_args.value = 1 if on else 0
 	comp.paint_args.value_t = v^
-	comp.paint = paint_toggle_led
+	ui_set_painter(comp, &t.led, paint_toggle_led)
 	ui_close_component(ctx)
 }
 
@@ -1516,15 +1516,15 @@ ui_value_readout_binding :: proc(ctx: ^UIContext, bind: Binding, text_align: Ali
 	b_val := bind
 	if b_val.format == nil do return
 	t := ctx.next.theme if ctx.next.theme != nil else ui_theme(ctx)
-	size := _text_size(t, .Value)
+	ts := theme_text_style(t, .Value)
 	buf: [64]u8
 	str := ui_fmt(ctx, "%s", b_val.format(&b_val, b_val.get(&b_val), buf[:]))
-	max_w := draw_measure_text(ctx.plugin.draw, str, size).x
+	max_w := draw_measure_text(ctx.plugin.draw, str, ts).x
 	if len(b_val.labels) > 0 {
-		for l in b_val.labels do max_w = math.max(max_w, draw_measure_text(ctx.plugin.draw, l, size).x)
+		for l in b_val.labels do max_w = math.max(max_w, draw_measure_text(ctx.plugin.draw, l, ts).x)
 	} else {
-		max_w = math.max(max_w, draw_measure_text(ctx.plugin.draw, b_val.format(&b_val, 0, buf[:]), size).x)
-		max_w = math.max(max_w, draw_measure_text(ctx.plugin.draw, b_val.format(&b_val, 1, buf[:]), size).x)
+		max_w = math.max(max_w, draw_measure_text(ctx.plugin.draw, b_val.format(&b_val, 0, buf[:]), ts).x)
+		max_w = math.max(max_w, draw_measure_text(ctx.plugin.draw, b_val.format(&b_val, 1, buf[:]), ts).x)
 	}
 	if ctx.next.w == nil do ui_set_next_w(ctx, ui_fixed(max_w))
 	ui_label(ctx, str, .Value, text_align, loc)
@@ -1551,20 +1551,20 @@ ui_number_box_binding :: proc(ctx: ^UIContext, bind: Binding, label := "", loc :
 	t := ui_theme(ctx)
 	changed = ui_edit_value(ctx, sig, &b_val)
 	sig.changed = changed
-	size := _text_size(t, .Value)
+	ts := theme_text_style(t, .Value)
 	buf: [64]u8
 	str := ui_fmt(ctx, "%s", b_val.format(&b_val, b_val.get(&b_val), buf[:])) if b_val.format != nil else ""
-	w := draw_measure_text(ctx.plugin.draw, str, size).x
+	w := draw_measure_text(ctx.plugin.draw, str, ts).x
 	if len(b_val.labels) > 0 {
-		for l in b_val.labels do w = math.max(w, draw_measure_text(ctx.plugin.draw, l, size).x)
+		for l in b_val.labels do w = math.max(w, draw_measure_text(ctx.plugin.draw, l, ts).x)
 	} else if b_val.format != nil {
-		w = math.max(w, draw_measure_text(ctx.plugin.draw, b_val.format(&b_val, 0, buf[:]), size).x)
-		w = math.max(w, draw_measure_text(ctx.plugin.draw, b_val.format(&b_val, 1, buf[:]), size).x)
+		w = math.max(w, draw_measure_text(ctx.plugin.draw, b_val.format(&b_val, 0, buf[:]), ts).x)
+		w = math.max(w, draw_measure_text(ctx.plugin.draw, b_val.format(&b_val, 1, buf[:]), ts).x)
 	}
 	comp.layout.w = ui_fixed(w + t.pad * 2)
 	comp.layout.h = ui_fixed(t.control_h)
 	comp.paint_args.text = str
-	comp.paint_args.text_size = size
+	comp.paint_args.text_style = ts
 	ui_set_painter(comp, &t.input, paint_number_box)
 	ui_close_component(ctx)
 	_ui_decor_end(ctx, d, &b_val, comp, sig)
@@ -1614,7 +1614,7 @@ paint_panel_nine_slice :: proc(d: ^DrawContext, p: ^PaintArgs) {
 }
 
 paint_popup :: proc(d: ^DrawContext, p: ^PaintArgs) {
-	_paint_box(d, p, p.theme.overlay)
+	_paint_box(d, p, p.theme.popup_bg)
 }
 
 _paint_box :: proc(d: ^DrawContext, p: ^PaintArgs, fill: ColorU8, border: ColorU8 = {}) {
@@ -1622,18 +1622,18 @@ _paint_box :: proc(d: ^DrawContext, p: ^PaintArgs, fill: ColorU8, border: ColorU
 	b := border if border != {} else t.border
 	if p.painter != nil do b = p.painter.colors[.Border].? or_else b
 	draw_rect(d, {0, 0, p.size.x, p.size.y}, {
-		fill = paint_color(t, p.painter, .Fill, fill),
+		fill = paint_get_color(t, p.painter, .Fill, fill),
 		border = b,
-		border_width = t.stroke,
+		border_width = t.border_width,
 	}, t.radius)
 }
 
 // Fill eased toward FillHover, then FillActive
 _paint_state_fill :: proc(p: ^PaintArgs, fill: ColorU8) -> ColorU8 {
 	t, pt := p.theme, p.painter
-	c := color_u8_lerp(paint_color(t, pt, .Fill, fill), paint_color(t, pt, .FillHover, fill), p.hover_t)
+	c := color_u8_lerp(paint_get_color(t, pt, .Fill, fill), paint_get_color(t, pt, .FillHover, fill), p.hover_t)
 	at := f32(1) if .Open in p.state else p.active_t
-	return color_u8_lerp(c, paint_color(t, pt, .FillActive, fill), at)
+	return color_u8_lerp(c, paint_get_color(t, pt, .FillActive, fill), at)
 }
 
 _paint_image_tint :: proc(p: ^PaintArgs) -> ColorU8 {
@@ -1647,19 +1647,21 @@ _paint_image_tint :: proc(p: ^PaintArgs) -> ColorU8 {
 }
 
 paint_label :: proc(d: ^DrawContext, p: ^PaintArgs) {
-	w := draw_measure_text(d, p.text, p.text_size).x
+	w := draw_measure_text(d, p.text, p.text_style).x
 	x := (p.size.x - w) * _align_factor(int(p.text_align))
-	color := _text_color(p.theme, p.text_role)
-	if p.painter != nil do color = p.painter.colors[.Text].? or_else color
-	draw_text(d, p.text, {x, 0}, color, p.text_size)
+	style := p.text_style
+	if p.painter != nil {
+		if pinned, ok := p.painter.colors[.Text].?; ok do style.color = pinned
+	}
+	draw_text(d, p.text, {x, 0}, style)
 }
 
 paint_button :: proc(d: ^DrawContext, p: ^PaintArgs) {
-	_paint_button(d, p, p.theme.raised)
+	_paint_button(d, p, p.theme.control_bg)
 }
 
-paint_momentary :: proc(d: ^DrawContext, p: ^PaintArgs) {
-	_paint_button(d, p, color_u8_lerp(p.theme.raised, p.theme.accent, p.value_t))
+paint_momentary_button :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	_paint_button(d, p, color_u8_lerp(p.theme.control_bg, p.theme.accent, p.value_t))
 }
 
 // nothing until hovered, FillSelected when selected
@@ -1667,14 +1669,16 @@ paint_selectable :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	t, pt := p.theme, p.painter
 	fill: ColorU8
 	if .Selected in p.state {
-		fill = _hovered(p, paint_color(t, pt, .FillSelected, t.overlay))
+		fill = _hovered(p, paint_get_color(t, pt, .FillSelected, t.popup_bg))
 	} else {
-		fill = paint_color(t, pt, .FillHover, t.overlay)
+		fill = paint_get_color(t, pt, .FillHover, t.popup_bg)
 		fill.a = u8(f32(fill.a) * p.hover_t)
 	}
 	if fill.a > 0 do draw_rect(d, {0, 0, p.size.x, p.size.y}, {fill = fill}, t.radius * 0.5)
-	text_h := draw_measure_text(d, p.text, p.text_size).y
-	draw_text(d, p.text, {t.pad, (p.size.y - text_h) * 0.5}, paint_color(t, pt, .Text, t.overlay), p.text_size)
+	text_h := draw_measure_text(d, p.text, p.text_style).y
+	style := p.text_style
+	style.color = paint_get_color(t, pt, .Text, t.popup_bg)
+	draw_text(d, p.text, {t.pad, (p.size.y - text_h) * 0.5}, style)
 }
 
 _hovered :: proc(p: ^PaintArgs, base: ColorU8) -> ColorU8 {
@@ -1685,20 +1689,22 @@ _paint_button :: proc(d: ^DrawContext, p: ^PaintArgs, fill: ColorU8) {
 	t, pt := p.theme, p.painter
 	draw_rect(d, {0, 0, p.size.x, p.size.y}, {
 		fill = _paint_state_fill(p, fill),
-		border = paint_color(t, pt, .Border, fill),
-		border_width = t.stroke,
+		border = paint_get_color(t, pt, .Border, fill),
+		border_width = t.border_width,
 	}, t.radius)
-	text_color := paint_color(t, pt, .Text, fill)
-	text_size := draw_measure_text(d, p.text, p.text_size)
+	text_color := paint_get_color(t, pt, .Text, fill)
+	style := p.text_style
+	style.color = text_color
+	text_size := draw_measure_text(d, p.text, style)
 	if p.icon.image == 0 {
-		draw_text(d, p.text, (p.size - text_size) * 0.5, text_color, p.text_size)
+		draw_text(d, p.text, (p.size - text_size) * 0.5, style)
 		return
 	}
 	isz := icon_size(d.plugin, p.icon)
 	gap := t.gap if p.text != "" else 0
 	x := (p.size.x - isz.x - gap - text_size.x) * 0.5
 	draw_icon(d, p.icon, {x, (p.size.y - isz.y) * 0.5, isz.x, isz.y}, text_color)
-	draw_text(d, p.text, {x + isz.x + gap, (p.size.y - text_size.y) * 0.5}, text_color, p.text_size)
+	draw_text(d, p.text, {x + isz.x + gap, (p.size.y - text_size.y) * 0.5}, style)
 }
 
 // lo is along the value axis from the zero end, thick is centered across it
@@ -1715,11 +1721,11 @@ paint_slider :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	travel := length - thumb
 	pos := p.value * travel
 	draw_rect(d, _slider_rect(p, thumb / 2, travel, RAIL_W), {
-		fill = paint_color(t, pt, .Track, t.accent),
-		border = paint_color(t, pt, .Border, t.accent),
+		fill = paint_get_color(t, pt, .Track, t.accent),
+		border = paint_get_color(t, pt, .Border, t.accent),
 		border_width = 0.8,
 	}, RAIL_W / 2)
-	fill := paint_color(t, pt, .Fill, t.accent)
+	fill := paint_get_color(t, pt, .Fill, t.accent)
 	if .Bipolar in p.state {
 		mid := travel * 0.5
 		lo, hi := min(mid, pos), max(mid, pos)
@@ -1728,24 +1734,24 @@ paint_slider :: proc(d: ^DrawContext, p: ^PaintArgs) {
 		draw_rect(d, _slider_rect(p, thumb / 2, pos, RAIL_W), {fill = fill}, RAIL_W / 2)
 	}
 	if .Modulated in p.state {
-		mpos := p.mod_value * travel
+		mpos := p.modulation_value * travel
 		lo, hi := min(pos, mpos), max(pos, mpos)
 		if hi - lo > 0.5 do draw_rect(d, _slider_rect(p, thumb / 2 + lo, hi - lo, RAIL_W), {fill = t.text}, RAIL_W / 2)
 	}
 	draw_rect(d, _slider_rect(p, pos, thumb, thumb), {
 		fill = _paint_state_fill(p, t.accent),
-		border = paint_color(t, pt, .FillActive, t.accent),
+		border = paint_get_color(t, pt, .FillActive, t.accent),
 		border_width = 0.5,
 	}, thumb / 2)
 }
 
 paint_knob :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	t, pt := p.theme, p.painter
-	arc := pt.params.(KnobArc) or_else KNOB_ARC_DEFAULT
+	arc := pt.params.(KnobArc) or_else DEFAULT_KNOB_ARC
 	color := _paint_state_fill(p, t.accent)
 	center := p.size * 0.5
 	radius := min(p.size.x, p.size.y) * 0.5 - arc.arc_width
-	draw_arc(d, center, radius, arc.start_angle, arc.start_angle + arc.sweep, arc.track_width, {fill = paint_color(t, pt, .Track, t.accent)})
+	draw_arc(d, center, radius, arc.start_angle, arc.start_angle + arc.sweep, arc.track_width, {fill = paint_get_color(t, pt, .Track, t.accent)})
 	angle := arc.start_angle + p.value * arc.sweep
 	if .Bipolar in p.state {
 		mid := arc.start_angle + arc.sweep * 0.5
@@ -1754,7 +1760,7 @@ paint_knob :: proc(d: ^DrawContext, p: ^PaintArgs) {
 		draw_arc(d, center, radius, arc.start_angle, angle, arc.arc_width, {fill = color})
 	}
 	if .Modulated in p.state {
-		mod_angle := arc.start_angle + p.mod_value * arc.sweep
+		mod_angle := arc.start_angle + p.modulation_value * arc.sweep
 		if abs(mod_angle - angle) > 0.005 do draw_arc(d, center, radius, min(angle, mod_angle), max(angle, mod_angle), arc.arc_width * 0.65, {fill = t.text})
 	}
 	dir := Vec2f{math.cos(angle), math.sin(angle)}
@@ -1762,7 +1768,7 @@ paint_knob :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	if p.steps < 1 || p.steps > 24 || radius <= arc.arc_width do return
 	for i in 0..=p.steps {
 		a := arc.start_angle + f32(i) / f32(p.steps) * arc.sweep
-		draw_circle(d, center + Vec2f{math.cos(a), math.sin(a)} * (radius - arc.arc_width), 1.2, {fill = paint_color(t, pt, .Track, t.accent)})
+		draw_circle(d, center + Vec2f{math.cos(a), math.sin(a)} * (radius - arc.arc_width), 1.2, {fill = paint_get_color(t, pt, .Track, t.accent)})
 	}
 }
 
@@ -1780,34 +1786,36 @@ paint_knob_filmstrip :: proc(d: ^DrawContext, p: ^PaintArgs) {
 paint_number_box :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	t, pt := p.theme, p.painter
 	draw_rect(d, {0, 0, p.size.x, p.size.y}, {
-		fill = _paint_state_fill(p, t.overlay),
-		border = paint_color(t, pt, .Border, t.raised),
-		border_width = t.stroke,
+		fill = _paint_state_fill(p, t.inset_bg),
+		border = paint_get_color(t, pt, .Border, t.control_bg),
+		border_width = t.border_width,
 	}, t.radius)
-	text_size := draw_measure_text(d, p.text, p.text_size)
-	draw_text(d, p.text, (p.size - text_size) * 0.5, paint_color(t, pt, .Text, t.text), p.text_size)
+	style := p.text_style
+	style.color = paint_get_color(t, pt, .Text, t.text)
+	text_size := draw_measure_text(d, p.text, style)
+	draw_text(d, p.text, (p.size - text_size) * 0.5, style)
 }
 
 paint_toggle :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	MARGIN :: 3
 	t, pt := p.theme, p.painter
 	r := p.size.y / 2
-	fill := color_u8_lerp(paint_color(t, pt, .Track, t.accent), paint_color(t, pt, .Fill, t.accent), p.value_t)
+	fill := color_u8_lerp(paint_get_color(t, pt, .Track, t.accent), paint_get_color(t, pt, .Fill, t.accent), p.value_t)
 	draw_rect(d, {0, 0, p.size.x, p.size.y}, {fill = fill}, r)
-	if r > MARGIN do draw_circle(d, {r + math.max(p.size.x - p.size.y, 0) * p.value_t, r}, r - MARGIN, {fill = t.on_accent})
+	if r > MARGIN do draw_circle(d, {r + math.max(p.size.x - p.size.y, 0) * p.value_t, r}, r - MARGIN, {fill = t.text_on_accent})
 }
 
 paint_toggle_checkbox :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	t, pt := p.theme, p.painter
 	s := math.min(p.size.x, p.size.y)
 	o := Vec2f{0, (p.size.y - s) * 0.5}
-	on := paint_color(t, pt, .Fill, t.accent)
+	on := paint_get_color(t, pt, .Fill, t.accent)
 	draw_rect(d, {o.x, o.y, s, s}, {
-		fill = color_u8_lerp(_hovered(p, t.overlay), on, p.value_t),
-		border = color_u8_lerp(paint_color(t, pt, .Border, t.overlay), on, p.value_t),
-		border_width = t.stroke,
+		fill = color_u8_lerp(_hovered(p, t.inset_bg), on, p.value_t),
+		border = color_u8_lerp(paint_get_color(t, pt, .Border, t.inset_bg), on, p.value_t),
+		border_width = t.border_width,
 	}, s * 0.2)
-	mark := t.on_accent
+	mark := t.text_on_accent
 	mark.a = u8(f32(mark.a) * p.value_t)
 	if mark.a == 0 do return
 	m0, m1, m2 := o + Vec2f{0.26, 0.52} * s, o + Vec2f{0.43, 0.69} * s, o + Vec2f{0.75, 0.33} * s
@@ -1819,7 +1827,7 @@ paint_toggle_led :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	t, pt := p.theme, p.painter
 	c := p.size * 0.5
 	r := math.min(p.size.x, p.size.y) * 0.5
-	on := paint_color(t, pt, .Fill, t.accent)
+	on := paint_get_color(t, pt, .Fill, t.accent)
 	glow := on
 	glow.a = u8(f32(glow.a) * 0.35 * p.value_t)
 	if glow.a > 0 do draw_circle(d, c, r, {fill = glow})
@@ -1831,9 +1839,9 @@ paint_toggle_power :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	t, pt := p.theme, p.painter
 	c := p.size * 0.5
 	r := math.min(p.size.x, p.size.y) * 0.5
-	fill := color_u8_lerp(_hovered(p, t.raised), paint_color(t, pt, .Fill, t.accent), p.value_t)
-	draw_circle(d, c, r, {fill = fill, border = paint_color(t, pt, .Border, t.raised), border_width = t.stroke})
-	sym := color_u8_lerp(t.text_dim, t.on_accent, p.value_t)
+	fill := color_u8_lerp(_hovered(p, t.control_bg), paint_get_color(t, pt, .Fill, t.accent), p.value_t)
+	draw_circle(d, c, r, {fill = fill, border = paint_get_color(t, pt, .Border, t.control_bg), border_width = t.border_width})
+	sym := color_u8_lerp(t.text_dim, t.text_on_accent, p.value_t)
 	sr, w := r * 0.45, math.max(r * 0.12, 1)
 	top := f32(3 * math.PI / 2)
 	draw_arc(d, c, sr, top + GAP, top + 2 * math.PI - GAP, w, {fill = sym})
@@ -1842,15 +1850,17 @@ paint_toggle_power :: proc(d: ^DrawContext, p: ^PaintArgs) {
 
 paint_drop_down :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	t, pt := p.theme, p.painter
-	fill := t.raised
+	fill := t.control_bg
 	draw_rect(d, {0, 0, p.size.x, p.size.y}, {
 		fill = _paint_state_fill(p, fill),
-		border = paint_color(t, pt, .Border, fill),
-		border_width = t.stroke,
+		border = paint_get_color(t, pt, .Border, fill),
+		border_width = t.border_width,
 	}, t.radius)
-	text_color := paint_color(t, pt, .Text, fill)
-	text_h := draw_measure_text(d, p.text, p.text_size).y
-	draw_text(d, p.text, {t.pad, (p.size.y - text_h) * 0.5}, text_color, p.text_size)
+	text_color := paint_get_color(t, pt, .Text, fill)
+	style := p.text_style
+	style.color = text_color
+	text_h := draw_measure_text(d, p.text, style).y
+	draw_text(d, p.text, {t.pad, (p.size.y - text_h) * 0.5}, style)
 	cs := t.control_h / 3
 	cx := p.size.x - t.pad - cs * 0.5
 	cy := p.size.y * 0.5
@@ -1863,45 +1873,50 @@ paint_drop_down :: proc(d: ^DrawContext, p: ^PaintArgs) {
 paint_menu_item :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	t, pt := p.theme, p.painter
 	if .Hover in p.state {
-		draw_rect(d, {0, 0, p.size.x, p.size.y}, {fill = paint_color(t, pt, .FillSelected, t.overlay)}, t.radius * 0.5)
+		draw_rect(d, {0, 0, p.size.x, p.size.y}, {fill = paint_get_color(t, pt, .FillSelected, t.popup_bg)}, t.radius * 0.5)
 	}
-	text_color := paint_color(t, pt, .Text, t.overlay)
-	text_h := draw_measure_text(d, p.text, p.text_size).y
+	text_color := paint_get_color(t, pt, .Text, t.popup_bg)
+	style := p.text_style
+	style.color = text_color
+	text_h := draw_measure_text(d, p.text, style).y
 	x := t.pad * 1.5
 	if p.icon.image != 0 {
 		isz := icon_size(d.plugin, p.icon)
 		draw_icon(d, p.icon, {t.pad * 0.75, (p.size.y - isz.y) * 0.5, isz.x, isz.y}, text_color)
 		x = t.pad * 0.75 + isz.x + t.gap
 	} else if .Selected in p.state {
-		draw_circle(d, {t.pad * 0.75, p.size.y * 0.5}, p.text_size * 0.15, {fill = text_color})
+		draw_circle(d, {t.pad * 0.75, p.size.y * 0.5}, style.size * 0.15, {fill = text_color})
 	}
-	draw_text(d, p.text, {x, (p.size.y - text_h) * 0.5}, text_color, p.text_size)
+	draw_text(d, p.text, {x, (p.size.y - text_h) * 0.5}, style)
 }
 
 paint_segmented :: proc(d: ^DrawContext, p: ^PaintArgs) {
-	_paint_box(d, p, p.theme.overlay)
+	_paint_box(d, p, p.theme.inset_bg)
 }
 
 // Fill when selected
 paint_segment :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	t, pt := p.theme, p.painter
 	selected := .Selected in p.state
-	fill := _paint_state_fill(p, t.accent) if selected else _hovered(p, t.overlay)
+	fill := _paint_state_fill(p, t.accent) if selected else _hovered(p, t.inset_bg)
 	draw_rect(d, {0, 0, p.size.x, p.size.y}, {fill = fill}, math.max(t.radius - _segmented_inset(t), 0))
-	text_size := draw_measure_text(d, p.text, p.text_size)
-	color := t.on_accent if selected else paint_color(t, pt, .Text, t.overlay)
-	draw_text(d, p.text, (p.size - text_size) * 0.5, color, p.text_size)
+	style := p.text_style
+	style.color = t.text_on_accent if selected else paint_get_color(t, pt, .Text, t.inset_bg)
+	text_size := draw_measure_text(d, p.text, style)
+	draw_text(d, p.text, (p.size - text_size) * 0.5, style)
 }
 
 paint_radio :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	t, pt := p.theme, p.painter
 	c := Vec2f{p.size.y, p.size.y} * 0.5
 	r := p.size.y * 0.3
-	ring := color_u8_lerp(t.text_dim, paint_color(t, pt, .Border, t.overlay), p.hover_t)
-	draw_circle(d, c, r, {border = ring, border_width = t.stroke})
-	if .Selected in p.state do draw_circle(d, c, r * 0.5, {fill = paint_color(t, pt, .Fill, t.accent)})
-	text_h := draw_measure_text(d, p.text, p.text_size).y
-	draw_text(d, p.text, {p.size.y, (p.size.y - text_h) * 0.5}, paint_color(t, pt, .Text, t.overlay), p.text_size)
+	ring := color_u8_lerp(t.text_dim, paint_get_color(t, pt, .Border, t.popup_bg), p.hover_t)
+	draw_circle(d, c, r, {border = ring, border_width = t.border_width})
+	if .Selected in p.state do draw_circle(d, c, r * 0.5, {fill = paint_get_color(t, pt, .Fill, t.accent)})
+	style := p.text_style
+	style.color = paint_get_color(t, pt, .Text, t.popup_bg)
+	text_h := draw_measure_text(d, p.text, style).y
+	draw_text(d, p.text, {p.size.y, (p.size.y - text_h) * 0.5}, style)
 }
 
 paint_separator :: proc(d: ^DrawContext, p: ^PaintArgs) {
@@ -1916,27 +1931,31 @@ paint_section :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	_paint_box(d, p, t.surface, t.border_dim)
 	color := t.text_dim
 	if p.painter != nil do color = p.painter.colors[.Text].? or_else color
-	draw_text(d, p.text, {t.pad, t.pad * 0.5}, color, p.text_size)
+	style := p.text_style
+	style.color = color
+	draw_text(d, p.text, {t.pad, t.pad * 0.5}, style)
 }
 
 paint_tab :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	t, pt := p.theme, p.painter
-	hover := paint_color(t, pt, .FillHover, t.overlay)
+	hover := paint_get_color(t, pt, .FillHover, t.popup_bg)
 	hover.a = u8(f32(hover.a) * p.hover_t)
 	if hover.a > 0 do draw_rect(d, {0, 0, p.size.x, p.size.y}, {fill = hover}, t.radius * 0.5)
-	text := paint_color(t, pt, .Text, t.overlay)
+	text := paint_get_color(t, pt, .Text, t.popup_bg)
 	if .Selected in p.state {
-		draw_rect(d, {0, p.size.y - 2, p.size.x, 2}, {fill = paint_color(t, pt, .Fill, t.accent)})
+		draw_rect(d, {0, p.size.y - 2, p.size.x, 2}, {fill = paint_get_color(t, pt, .Fill, t.accent)})
 	} else {
 		text = color_u8_lerp(t.text_dim, text, p.hover_t)
 	}
-	text_size := draw_measure_text(d, p.text, p.text_size)
-	draw_text(d, p.text, (p.size - text_size) * 0.5, text, p.text_size)
+	style := p.text_style
+	style.color = text
+	text_size := draw_measure_text(d, p.text, style)
+	draw_text(d, p.text, (p.size - text_size) * 0.5, style)
 }
 
 // thumb from lo to hi of the track
 paint_scrollbar :: proc(d: ^DrawContext, p: ^PaintArgs) {
-	sd, ok := p.data.(ScrollPaintData)
+	sd, ok := p.widget_data.(ScrollPaintData)
 	if !ok do return
 	vert := p.orientation == .Vertical
 	length := p.size.y if vert else p.size.x
@@ -1948,7 +1967,7 @@ paint_scrollbar :: proc(d: ^DrawContext, p: ^PaintArgs) {
 
 // Multi-channel meter with dB ticks, held peaks, and clip latch indicator
 paint_meter :: proc(d: ^DrawContext, p: ^PaintArgs) {
-	md, ok := p.data.(MeterPaintData)
+	md, ok := p.widget_data.(MeterPaintData)
 	if !ok || len(md.levels) == 0 do return
 	t, pt := p.theme, p.painter
 	vert := p.orientation == .Vertical
@@ -1957,11 +1976,11 @@ paint_meter :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	n := len(md.levels)
 	ch_gap :: f32(2)
 	ch_thick := math.max((total_thick - ch_gap * f32(n - 1)) / f32(n), 1)
-	fill := paint_color(t, pt, .Fill, t.accent)
-	track := t.overlay
+	fill := paint_get_color(t, pt, .Fill, t.accent)
+	track := t.inset_bg
 	if pt != nil do track = pt.colors[.Track].? or_else track
-	border := paint_color(t, pt, .Border, t.overlay)
-	clip_color := ColorU8{0xe0, 0x48, 0x48, 0xff}
+	border := paint_get_color(t, pt, .Border, t.inset_bg)
+	clip_color := t.danger if t.danger.a > 0 else DEFAULT_THEME.danger
 	db_span := md.max_db - md.min_db
 
 	ch_rect :: proc(vert: bool, size: Vec2f, cross_lo, cross_w, main_lo, main_len: f32) -> RectF32 {
@@ -2107,7 +2126,7 @@ test_meter_multi_channel_and_clip_reset :: proc(t: ^testing.T) {
 
 	lvls := [2]f32{0.5, 1.2}
 	comp, _ := frame(&ctx, {}, lvls[:])
-	md := comp.paint_args.data.(MeterPaintData)
+	md := comp.paint_args.widget_data.(MeterPaintData)
 	testing.expect(t, len(md.levels) == 2 && !md.clipped[0] && md.clipped[1] && .Clipped in comp.paint_args.state, "channel 1 latches clip")
 
 	// Drop level below 0 dB: clip stays latched until clicked
@@ -2426,14 +2445,14 @@ test_edit_value_absolute_and_in_progress_edits_cleanup :: proc(t: ^testing.T) {
 	ctx.mouse = {pos = {60, 15}, down = {.Left}, pressed = {.Left}}
 	_ui_hit_test(&ctx)
 	s := _ui_signal_rect(&ctx, 1, {10, 10, 100, 20}, false)
-	ui_edit_value(&ctx, s, &bind, {orientation = .Horizontal, mode = .Absolute, inset = 10})
+	ui_edit_value(&ctx, s, &bind, {orientation = .Horizontal, drag_mode = .Absolute, thumb_inset = 10})
 	testing.expect(t, elog.begins == 1 && elog.ends == 0 && _approx(f32(vals[0]), 0.5), "absolute press begins edit at midpoint")
 
 	// Move to right inset edge -> 1.0
 	ctx.mouse = {pos = {100, 15}, down = {.Left}}
 	_ui_hit_test(&ctx)
 	s = _ui_signal_rect(&ctx, 1, {10, 10, 100, 20}, false)
-	testing.expect(t, ui_edit_value(&ctx, s, &bind, {orientation = .Horizontal, mode = .Absolute, inset = 10}) && _approx(f32(vals[0]), 1.0), "absolute drag reaches 1")
+	testing.expect(t, ui_edit_value(&ctx, s, &bind, {orientation = .Horizontal, drag_mode = .Absolute, thumb_inset = 10}) && _approx(f32(vals[0]), 1.0), "absolute drag reaches 1")
 
 	// Owner disappears -> _ui_update_retained closes open edit
 	_test_init_ctx(&ctx)
@@ -2501,5 +2520,5 @@ test_edit_value_wheel_and_scroll_arbitration :: proc(t: ^testing.T) {
 	ui_edit_value(&ctx, cs, &bind)
 	_test_close_comp(&ctx)
 	testing.expect(t, .Bipolar in comp.paint_args.state && .Modulated in comp.paint_args.state, "auto paint flags wired")
-	testing.expect(t, _approx(comp.paint_args.mod_value, 0.75), "mod_value = norm + offset")
+	testing.expect(t, _approx(comp.paint_args.modulation_value, 0.75), "modulation_value = norm + offset")
 }

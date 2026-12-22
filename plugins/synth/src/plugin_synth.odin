@@ -465,7 +465,7 @@ synth_draw :: proc(plug: ^sdk.PluginController) {
 	}
 
 	scope_draw :: proc(d: ^sdk.DrawContext, p: ^sdk.PaintArgs) {
-		fft := cast(^FftData)p.user
+		fft := cast(^FftData)p.user_ptr
 		if fft == nil do return
 		bounds := sdk.RectF32{0, 0, p.size.x, p.size.y}
 

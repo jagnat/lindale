@@ -36,24 +36,24 @@ SegmentedStyle :: struct {
 	inset: f32,
 }
 
-CustomParams :: struct {
+CustomPainterParams :: struct {
 	ptr: rawptr,
 	type: typeid,
 }
 
-PainterParams :: union { KnobArc, Filmstrip, NineSlice, SegmentedStyle, CustomParams }
+PainterParams :: union { KnobArc, Filmstrip, NineSlice, SegmentedStyle, CustomPainterParams }
 
-painter_custom :: proc(data: ^$T) -> CustomParams {
+painter_make_custom_params :: proc(data: ^$T) -> CustomPainterParams {
 	return {ptr = data, type = typeid_of(T)}
 }
 
-painter_params :: proc(p: ^Painter, $T: typeid) -> ^T {
+painter_get_params :: proc(p: ^Painter, $T: typeid) -> ^T {
 	if p == nil do return nil
 	when T == KnobArc || T == Filmstrip || T == NineSlice || T == SegmentedStyle {
 		if v, ok := &p.params.(T); ok do return v
 		return nil
 	} else {
-		cp, ok := p.params.(CustomParams)
+		cp, ok := p.params.(CustomPainterParams)
 		if ok && cp.type == typeid_of(T) do return (^T)(cp.ptr)
 		return nil
 	}
@@ -67,31 +67,31 @@ LabelPos :: enum { None, Above, Below, Left, Right, Bubble } // Bubble valid on 
 WidgetState :: enum { Hover, Active, Open, Selected, Disabled, ReadOnly, Bipolar, Modulated, Clipped }
 
 DragMode :: enum { Relative, Absolute }
-ResetGesture :: enum { DoubleClick, ModClick }
+ResetGesture :: enum { DoubleClick, KeyModClick }
 
 WidgetEditSettings :: struct {
-	drag: DragMode,
+	drag_mode: DragMode,
 	drag_pixels: f32,
-	fine_mod: b.KeyModifierSet,
+	fine_key_mod: b.KeyModifierSet,
 	fine_scale: f32,
 	wheel_step: f32,
-	reset: bit_set[ResetGesture],
+	reset_gestures: bit_set[ResetGesture],
 	gesture_idle_ms: f32,
 }
 
 WidgetEditArgs :: struct {
 	orientation: Orientation,
-	mode: Maybe(DragMode), // nil = theme.edit.drag
-	inset: f32, // thumb half-width for .Absolute sliders
+	drag_mode: Maybe(DragMode), // nil = theme.edit_settings.drag_mode
+	thumb_inset: f32, // thumb half-width for .Absolute sliders
 }
 
 _DEFAULT_EDIT_SETTINGS :: WidgetEditSettings{
-	drag = .Relative,
+	drag_mode = .Relative,
 	drag_pixels = 200,
-	fine_mod = {.Shift},
+	fine_key_mod = {.Shift},
 	fine_scale = 0.1,
 	wheel_step = 0.02,
-	reset = {.DoubleClick, .ModClick},
+	reset_gestures = {.DoubleClick, .KeyModClick},
 	gesture_idle_ms = 500,
 }
 
@@ -121,14 +121,13 @@ PaintData :: union {
 // Drawn in local coordinates, from {0, 0} to size
 PaintArgs :: struct {
 	size: Vec2f,
-	mouse: Vec2f,
+	mouse_local: Vec2f,
 	value: f32, // normalized
-	mod_value: f32, // normalized modulated value when .Modulated in state
+	modulation_value: f32, // normalized modulated value when .Modulated in state
 	steps: int, // 0 = continuous
 	index, count: int, // item position inside choices, tabs, lists, menus
 	text: string,
-	text_size: f32,
-	text_role: TextRole,
+	text_style: TextStyle,
 	text_align: AlignX,
 	icon: Icon,
 	orientation: Orientation,
@@ -136,8 +135,8 @@ PaintArgs :: struct {
 	hover_t, active_t, value_t: f32, // animated 0..1
 	theme: ^Theme,
 	painter: ^Painter, // for its colors and params, nil for canvases
-	data: PaintData,
-	user: rawptr, // canvas data
+	widget_data: PaintData,
+	user_ptr: rawptr,
 }
 
 PaintProc :: proc(d: ^DrawContext, p: ^PaintArgs)
@@ -152,39 +151,41 @@ Painter :: struct {
 Theme :: struct {
 	bg: ColorU8,
 	surface: ColorU8,
-	raised: ColorU8,
+	control_bg: ColorU8,
+	inset_bg: ColorU8,
+	popup_bg: ColorU8,
 	track: ColorU8,
-	overlay: ColorU8,
 	border: ColorU8,
 	border_dim: ColorU8,
 	text: ColorU8,
 	text_dim: ColorU8,
+	text_on_accent: ColorU8,
 	accent: ColorU8,
-	on_accent: ColorU8,
+	danger: ColorU8,
 
 	// hover and active mix toward text, selected toward accent
 	hover_mix: f32,
 	active_mix: f32,
-	select_mix: f32,
+	selected_mix: f32,
 	disabled_alpha: f32,
 
 	pad: f32,
 	gap: f32,
 	radius: f32,
-	stroke: f32,
+	border_width: f32,
 	control_h: f32,
 	text_style: [TextRole]TextStyle,
-	text_role: TextRole,
+	default_text_role: TextRole,
 	label_pos: LabelPos,
 	value_pos: LabelPos,
 	edit_settings: WidgetEditSettings,
 
-	panel, popup, label, button, knob, slider, toggle: Painter,
-	drop_down, segmented, segment, radio, item, input: Painter,
+	panel, popup, label, button, knob, slider, toggle, led: Painter,
+	drop_down, segmented_frame, segment, radio, list_item, input: Painter,
 	tab, section, separator, scrollbar, meter: Painter,
 }
 
-KNOB_ARC_DEFAULT :: KnobArc{
+DEFAULT_KNOB_ARC :: KnobArc{
 	start_angle = f32(3 * math.PI / 4),
 	sweep = f32(3 * math.PI / 2),
 	arc_width = 5,
@@ -199,45 +200,49 @@ _TEXT_STYLES :: [TextRole]TextStyle{
 	.Value = {size = DEFAULT_FONT_SIZE},
 }
 
-_text_size :: proc(t: ^Theme, role: TextRole) -> f32 {
-	if s := t.text_style[role].size; s > 0 do return s
-	defaults := _TEXT_STYLES
-	return defaults[role].size
-}
-
-_text_color :: proc(t: ^Theme, role: TextRole) -> ColorU8 {
-	if c, ok := t.text_style[role].color.?; ok do return c
-	return t.text_dim if role == .Caption else t.text
+theme_text_style :: proc(t: ^Theme, role: TextRole) -> TextStyle {
+	s := t.text_style[role]
+	if s.size <= 0 {
+		defaults := _TEXT_STYLES
+		s.size = defaults[role].size
+	}
+	if s.color == nil {
+		s.color = t.text_dim if role == .Caption else t.text
+	}
+	return s
 }
 
 DEFAULT_THEME :: Theme{
 	bg = {0x1b, 0x1c, 0x19, 0xff},
 	surface = {0x1b, 0x1c, 0x19, 0xff},
-	raised = {0x4e, 0x50, 0x52, 0xff},
+	control_bg = {0x4e, 0x50, 0x52, 0xff},
+	inset_bg = {0x14, 0x15, 0x12, 0xff},
+	popup_bg = {0x26, 0x28, 0x23, 0xff},
 	track = {0xcc, 0xc5, 0xb9, 0xff},
-	overlay = {0x26, 0x28, 0x23, 0xff},
 	border = {0xe9, 0xe6, 0xde, 0xff},
 	border_dim = {0x50, 0x50, 0x50, 0xff},
 	text = {0xe9, 0xe6, 0xde, 0xff},
 	text_dim = {0x9a, 0x97, 0x8f, 0xff},
+	text_on_accent = {0xeb, 0xed, 0xe9, 0xff},
 	accent = {0x8d, 0xb3, 0x67, 0xff},
-	on_accent = {0xeb, 0xed, 0xe9, 0xff},
+	danger = {0xe0, 0x48, 0x48, 0xff},
 
 	hover_mix = 0.08,
 	active_mix = 0.16,
-	select_mix = 0.22,
+	selected_mix = 0.22,
 	disabled_alpha = 0.4,
 
 	pad = 10,
 	gap = 4,
 	radius = 10,
-	stroke = 1.2,
+	border_width = 1.2,
 	control_h = 24,
 	text_style = _TEXT_STYLES,
 	edit_settings = _DEFAULT_EDIT_SETTINGS,
 
 	slider = {size = {20, 0}},
 	toggle = {size = {40, 22}},
+	led = TOGGLE_LED,
 	scrollbar = {size = {6, 0}},
 	meter = {size = {8, 0}},
 }
@@ -267,7 +272,7 @@ _disabled_alpha :: proc(t: ^Theme) -> f32 {
 }
 
 // fill is the painter kind's default when .Fill isn't pinned
-paint_color :: proc(t: ^Theme, p: ^Painter, c: ColorRole, fill: ColorU8) -> ColorU8 {
+paint_get_color :: proc(t: ^Theme, p: ^Painter, c: ColorRole, fill: ColorU8) -> ColorU8 {
 	base := fill
 	if p != nil {
 		if pinned, ok := p.colors[c].?; ok do return pinned
@@ -277,7 +282,7 @@ paint_color :: proc(t: ^Theme, p: ^Painter, c: ColorRole, fill: ColorU8) -> Colo
 	case .Fill: return base
 	case .FillHover: return _mix_contrast(base, t.text, t.hover_mix)
 	case .FillActive: return _mix_contrast(base, t.text, t.active_mix)
-	case .FillSelected: return _mix_contrast(base, t.accent, t.select_mix)
+	case .FillSelected: return _mix_contrast(base, t.accent, t.selected_mix)
 	case .Track: return t.track
 	case .Text: return t.text
 	case .Border: return t.border
@@ -342,7 +347,7 @@ _ui_pop_theme_scoped :: proc(ctx: ^UIContext) {
 }
 
 // Applies to the next widget call only, popped when it returns
-ui_set_next_theme :: proc(ctx: ^UIContext) -> ^Theme {
+ui_edit_next_theme :: proc(ctx: ^UIContext) -> ^Theme {
 	if ctx.next.theme == nil {
 		ctx.next.theme = new_clone(ui_theme(ctx)^, ui_frame_allocator(ctx))
 		ctx.next_pending = true
@@ -1019,7 +1024,7 @@ ui_open_component :: proc(ctx: ^UIContext, loc := #caller_location) -> ^Componen
 }
 
 _ui_set_paint_user :: proc(c: ^Component, user: rawptr) {
-	if c.paint_args.user == nil do c.paint_args.user = user
+	if c.paint_args.user_ptr == nil do c.paint_args.user_ptr = user
 	for child := c.first_child; child != nil; child = child.next_sibling {
 		_ui_set_paint_user(child, user)
 	}
@@ -1312,7 +1317,7 @@ _ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 			bounds := c.calc_bounds
 			a := &c.paint_args
 			a.size = {bounds.w, bounds.h}
-			a.mouse = ctx.mouse.pos - {bounds.x, bounds.y}
+			a.mouse_local = ctx.mouse.pos - {bounds.x, bounds.y}
 			a.theme = _comp_theme(ctx, c)
 			if r := c.retained; r != nil {
 				a.hover_t = r.hover_t
@@ -1344,12 +1349,12 @@ _ui_generate_draw_calls :: proc(ctx: ^UIContext) {
 				hr := h.retained
 				pa := PaintArgs{
 					size = {hr.rect.w, hr.rect.h},
-					mouse = ctx.mouse.pos - {hr.rect.x, hr.rect.y},
+					mouse_local = ctx.mouse.pos - {hr.rect.x, hr.rect.y},
 					index = h.index,
 					hover_t = hr.hover_t,
 					active_t = hr.active_t,
 					theme = t,
-					user = c.paint_args.user,
+					user_ptr = c.paint_args.user_ptr,
 				}
 				if c.disabled {
 					pa.state += {.Disabled}
@@ -1536,7 +1541,7 @@ test_next_widget_theme_covers_one_subtree :: proc(t: ^testing.T) {
 	ctx: UIContext
 	_test_init_ctx(&ctx)
 	ctx.theme = DEFAULT_THEME
-	ui_set_next_theme(&ctx).accent = _TEST_ACCENT
+	ui_edit_next_theme(&ctx).accent = _TEST_ACCENT
 	parent := _test_open_comp(&ctx, ui_fit(), ui_fit())
 	child := _test_leaf(&ctx, ui_fixed(10), ui_fixed(10))
 	_test_close_comp(&ctx)
@@ -1550,24 +1555,24 @@ test_next_widget_theme_covers_one_subtree :: proc(t: ^testing.T) {
 @(test)
 test_paint_color_pins_and_derives :: proc(t: ^testing.T) {
 	th := DEFAULT_THEME
-	testing.expect_value(t, paint_color(&th, &th.knob, .Fill, th.accent), th.accent)
+	testing.expect_value(t, paint_get_color(&th, &th.knob, .Fill, th.accent), th.accent)
 	pinned := Painter{colors = #partial {.Fill = ColorU8{0x12, 0x34, 0x56, 0xff}}}
-	testing.expect_value(t, paint_color(&th, &pinned, .Fill, th.accent), ColorU8{0x12, 0x34, 0x56, 0xff})
-	th.raised.a = 0x80
-	testing.expect_value(t, paint_color(&th, &th.button, .FillHover, th.raised).a, u8(0x80))
+	testing.expect_value(t, paint_get_color(&th, &pinned, .Fill, th.accent), ColorU8{0x12, 0x34, 0x56, 0xff})
+	th.control_bg.a = 0x80
+	testing.expect_value(t, paint_get_color(&th, &th.button, .FillHover, th.control_bg).a, u8(0x80))
 
 	// low contrast between base and target flips toward black (light base) or white (dark base)
 	light_base := ColorU8{0xf0, 0xf0, 0xf0, 0xff}
-	light_hover := paint_color(&th, nil, .FillHover, light_base)
+	light_hover := paint_get_color(&th, nil, .FillHover, light_base)
 	testing.expect(t, _luma(light_hover) < _luma(light_base), "light base darkens when close to text")
 
 	dark_th := th
 	dark_th.text = {0x18, 0x18, 0x18, 0xff}
 	dark_base := ColorU8{0x20, 0x20, 0x20, 0xff}
-	dark_hover := paint_color(&dark_th, nil, .FillHover, dark_base)
+	dark_hover := paint_get_color(&dark_th, nil, .FillHover, dark_base)
 	testing.expect(t, _luma(dark_hover) > _luma(dark_base), "dark base lightens when close to text")
 
-	sel := paint_color(&th, nil, .FillSelected, th.accent)
+	sel := paint_get_color(&th, nil, .FillSelected, th.accent)
 	testing.expect(t, sel != th.accent, "selected accent stays distinct")
 
 	zero_th: Theme
@@ -1575,11 +1580,11 @@ test_paint_color_pins_and_derives :: proc(t: ^testing.T) {
 	zero_th.disabled_alpha = 0.25
 	testing.expect_value(t, _disabled_alpha(&zero_th), f32(0.25))
 
-	testing.expect_value(t, _text_color(&th, .Body), th.text)
-	testing.expect_value(t, _text_color(&th, .Caption), th.text_dim)
+	testing.expect_value(t, theme_text_style(&th, .Body).color.?, th.text)
+	testing.expect_value(t, theme_text_style(&th, .Caption).color.?, th.text_dim)
 	th.text_style[.Caption].color = th.accent
-	testing.expect_value(t, _text_color(&th, .Caption), th.accent)
-	testing.expect_value(t, _text_size(&zero_th, .Title), _TEXT_STYLES[.Title].size)
+	testing.expect_value(t, theme_text_style(&th, .Caption).color.?, th.accent)
+	testing.expect_value(t, theme_text_style(&zero_th, .Title).size, _TEXT_STYLES[.Title].size)
 }
 
 _test_cond_sibling :: proc(ctx: ^UIContext, cond: bool) -> Id {
@@ -1808,11 +1813,11 @@ test_drag_point_constraints_and_paint :: proc(t: ^testing.T) {
 	}
 	info: Painted
 	paint_pt :: proc(d: ^DrawContext, p: ^PaintArgs) {
-		out := (^Painted)(p.user)
+		out := (^Painted)(p.user_ptr)
 		out^ = {called = true, size = p.size, state = p.state, hover_t = p.hover_t, active_t = p.active_t}
 	}
 	_test_region_frame(&ctx, {pos = {80, 50}, down = {.Left}}, &pos, constraint, paint_pt)
-	ctx.root.first_child.paint_args.user = &info
+	ctx.root.first_child.paint_args.user_ptr = &info
 	_ui_generate_draw_calls(&ctx)
 	testing.expect(t, info.called && info.size == {20, 20} && .Active in info.state && info.active_t > 0, "drag point painter runs with size and state")
 }
@@ -1823,10 +1828,10 @@ test_painter_params_and_next_paint_user :: proc(t: ^testing.T) {
 	StyleA :: struct { glow: f32 }
 	StyleB :: struct { glow: f32 }
 	a := StyleA{glow = 0.75}
-	p := Painter{params = painter_custom(&a)}
-	testing.expect(t, painter_params(&p, StyleA) == &a, "matching custom params")
-	testing.expect(t, painter_params(&p, StyleB) == nil, "mismatched custom params return nil")
-	testing.expect(t, painter_params(nil, StyleA) == nil, "nil painter returns nil")
+	p := Painter{params = painter_make_custom_params(&a)}
+	testing.expect(t, painter_get_params(&p, StyleA) == &a, "matching custom params")
+	testing.expect(t, painter_get_params(&p, StyleB) == nil, "mismatched custom params return nil")
+	testing.expect(t, painter_get_params(nil, StyleA) == nil, "nil painter returns nil")
 
 	plug := PluginController{frame_dt = 0.016}
 	ctx := UIContext{plugin = &plug}
@@ -1843,8 +1848,8 @@ test_painter_params_and_next_paint_user :: proc(t: ^testing.T) {
 	c2 := ui_open_component(&ctx)
 	ui_close_component(&ctx)
 	ui_close_component(&ctx)
-	testing.expect(t, parent.paint_args.user == &outer_val && c1.paint_args.user == &outer_val, "ui_set_next_paint_user_ptr propagates to children")
-	testing.expect(t, c2.paint_args.user == &inner_val, "child override is preserved")
+	testing.expect(t, parent.paint_args.user_ptr == &outer_val && c1.paint_args.user_ptr == &outer_val, "ui_set_next_paint_user_ptr propagates to children")
+	testing.expect(t, c2.paint_args.user_ptr == &inner_val, "child override is preserved")
 }
 
 @(test)

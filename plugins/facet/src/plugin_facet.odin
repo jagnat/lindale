@@ -404,7 +404,7 @@ spectrum_y :: #force_inline proc(bounds: sdk.RectF32, db: f32) -> f32 {
 draw_spectrum_analyzer_canvas :: proc(d: ^sdk.DrawContext, p: ^sdk.PaintArgs) {
 	draw_canvas_frame(d, p)
 	bounds := sdk.RectF32{0, 0, p.size.x, p.size.y}
-	a := cast(^AnalysisFrame)p.user
+	a := cast(^AnalysisFrame)p.user_ptr
 	if a == nil || a.sample_rate <= 0 do return
 
 	SPECTRUM_OFFSET_X :: 12
@@ -512,7 +512,7 @@ draw_spectrum_analyzer_canvas :: proc(d: ^sdk.DrawContext, p: ^sdk.PaintArgs) {
 	}
 
 	// frequency and dB readout at the mouse position (respects floating popups above the canvas)
-	mp := p.mouse
+	mp := p.mouse_local
 	if .Hover in p.state && mp.x >= bounds.x && mp.x < bounds.x + bounds.w && mp.y >= bounds.y && mp.y < bounds.y + bounds.h {
 		freq := FMIN * math.pow(f32(10), log_span * (mp.x - bounds.x) / bounds.w)
 		db := DB_TOP - (mp.y - bounds.y) / bounds.h * (DB_TOP - DB_FLOOR)
@@ -537,7 +537,7 @@ draw_goniometer_canvas :: proc(d: ^sdk.DrawContext, p: ^sdk.PaintArgs) {
 	draw_canvas_frame(d, p)
 
 	bounds := sdk.RectF32{0, 0, p.size.x, p.size.y}
-	a := cast(^AnalysisFrame)p.user
+	a := cast(^AnalysisFrame)p.user_ptr
 	if a == nil do return
 
 	cx := bounds.x + bounds.w / 2
@@ -590,7 +590,7 @@ draw_goniometer_canvas :: proc(d: ^sdk.DrawContext, p: ^sdk.PaintArgs) {
 draw_hilbert_canvas :: proc(d: ^sdk.DrawContext, p: ^sdk.PaintArgs) {
 	draw_canvas_frame(d, p)
 	bounds := sdk.RectF32{0, 0, p.size.x, p.size.y}
-	a := cast(^AnalysisFrame)p.user
+	a := cast(^AnalysisFrame)p.user_ptr
 	if a == nil do return
 
 	cx := bounds.x + bounds.w / 2
@@ -620,7 +620,7 @@ draw_hilbert_canvas :: proc(d: ^sdk.DrawContext, p: ^sdk.PaintArgs) {
 
 draw_meter_canvas :: proc(d: ^sdk.DrawContext, p: ^sdk.PaintArgs) {
 	bounds := sdk.RectF32{0, 0, p.size.x, p.size.y}
-	a := cast(^AnalysisFrame)p.user
+	a := cast(^AnalysisFrame)p.user_ptr
 	if a == nil do return
 
 	METER_OFFSET_X :: 22
@@ -774,9 +774,10 @@ facet_setup_controller :: proc(plug: ^sdk.PluginController) -> rawptr {
 	theme.text_style[.Body].size = LABEL_SIZE
 	theme.text_style[.Value].size = LABEL_SIZE
 	theme.control_h = LABEL_SIZE + 8
-	theme.raised.a = CONTROL_BG_ALPHA
-	theme.overlay.a = CONTROL_BG_ALPHA
-	theme.item.colors[.FillSelected] = CONTROL_HOVER_COLOR
+	theme.control_bg.a = CONTROL_BG_ALPHA
+	theme.popup_bg.a = CONTROL_BG_ALPHA
+	theme.inset_bg.a = CONTROL_BG_ALPHA
+	theme.list_item.colors[.FillSelected] = CONTROL_HOVER_COLOR
 	theme.text = CONTROL_TEXT_COLOR
 	theme.border = GRID_COLOR
 	sdk.ui_set_theme(plug.ui, theme)
