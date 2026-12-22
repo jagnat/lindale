@@ -7,6 +7,7 @@ import "core:math"
 import "core:strconv"
 import "core:strings"
 import "core:testing"
+import "core:unicode/utf8"
 import b "../bridge"
 
 // for Theme.toggle
@@ -673,6 +674,25 @@ ui_label :: proc(ctx: ^UIContext, text: string, role: Maybe(TextRole) = nil, tex
 	comp.layout.h = ui_fixed(text_size.y)
 	comp.paint_args = {text = text, text_style = ts, text_align = text_align}
 	ui_set_painter(comp, &t.label, paint_label)
+	_ui_clear_last(ctx)
+	ui_close_component(ctx)
+}
+
+ui_text :: proc(ctx: ^UIContext, text: string, role: Maybe(TextRole) = nil, overflow := TextOverflow.Wrap, text_align: AlignX = .Left, loc := #caller_location) {
+	comp := ui_open_component(ctx, loc)
+	t := ui_theme(ctx)
+	r := role.? or_else t.default_text_role
+	ts := theme_text_style(t, r)
+	line_h := draw_measure_text(ctx.plugin.draw, " ", ts).y
+	comp.layout.w = ui_grow()
+	comp.layout.h = ui_fixed(line_h)
+	comp.paint_args = {
+		text = text,
+		text_style = ts,
+		text_align = text_align,
+		widget_data = TextPaintData{overflow = overflow},
+	}
+	ui_set_painter(comp, &t.label, paint_text)
 	_ui_clear_last(ctx)
 	ui_close_component(ctx)
 }
@@ -1588,14 +1608,140 @@ _paint_image_tint :: proc(p: ^PaintArgs) -> ColorU8 {
 	return white
 }
 
+_text_ellipsize :: proc(d: ^DrawContext, text: string, style: TextStyle, max_w: f32, alloc: runtime.Allocator) -> string {
+	ELLIPSIS :: "..."
+	ew := draw_measure_text(d, ELLIPSIS, style).x
+	if max_w <= ew do return ELLIPSIS
+	budget := max_w - ew
+	// Collect UTF-8 rune end offsets so binary search never splits a multibyte rune
+	ends := make([dynamic]int, 0, len(text), alloc)
+	for i := 0; i < len(text); {
+		_, size := utf8.decode_rune_in_string(text[i:])
+		if size <= 0 do size = 1
+		i += size
+		append(&ends, i)
+	}
+	lo, hi := 0, len(ends)
+	for lo < hi {
+		mid := (lo + hi + 1) / 2
+		if draw_measure_text(d, text[:ends[mid - 1]], style).x <= budget {
+			lo = mid
+		} else {
+			hi = mid - 1
+		}
+	}
+	if lo == 0 do return ELLIPSIS
+	return fmt.aprintf("%s%s", strings.trim_right_space(text[:ends[lo - 1]]), ELLIPSIS, allocator = alloc)
+}
+
+_text_wrap_lines :: proc(d: ^DrawContext, text: string, style: TextStyle, max_w: f32, alloc: runtime.Allocator) -> []string {
+	lines := make([dynamic]string, 0, 4, alloc)
+	if text == "" {
+		append(&lines, "")
+		return lines[:]
+	}
+	rest := text
+	for {
+		nl := strings.index_byte(rest, '\n')
+		para := rest if nl < 0 else rest[:nl]
+		if max_w <= 0 || para == "" || draw_measure_text(d, para, style).x <= max_w {
+			append(&lines, para)
+		} else {
+			line_start := 0
+			line_end := 0
+			i := 0
+			for i < len(para) {
+				// Skip leading spaces at start of a wrapped line
+				if line_end == line_start {
+					for i < len(para) && para[i] == ' ' do i += 1
+					line_start = i
+					line_end = i
+					if i >= len(para) do break
+				}
+				word_start := i
+				for i < len(para) && para[i] != ' ' do i += 1
+				word_end := i
+				candidate := para[line_start:word_end]
+				if draw_measure_text(d, candidate, style).x <= max_w {
+					line_end = word_end
+					for i < len(para) && para[i] == ' ' do i += 1
+				} else if line_end > line_start {
+					append(&lines, para[line_start:line_end])
+					line_start = word_start
+					line_end = word_start
+					i = word_start
+				} else {
+					// Single word wider than max_w: break on rune boundaries
+					cut := word_start
+					for cut < word_end {
+						_, rsz := utf8.decode_rune_in_string(para[cut:word_end])
+						if rsz <= 0 do rsz = 1
+						next := cut + rsz
+						if cut > word_start && draw_measure_text(d, para[word_start:next], style).x > max_w do break
+						cut = next
+					}
+					append(&lines, para[word_start:cut])
+					line_start = cut
+					line_end = cut
+					i = cut
+				}
+			}
+			if line_end > line_start do append(&lines, para[line_start:line_end])
+		}
+		if nl < 0 do break
+		rest = rest[nl + 1:]
+	}
+	return lines[:]
+}
+
+_draw_text_fitted :: proc(d: ^DrawContext, text: string, rect: RectF32, style: TextStyle, align: AlignX, overflow: TextOverflow) {
+	if text == "" || rect.w <= 0 do return
+	sz := draw_measure_text(d, text, style)
+	if sz.x <= rect.w {
+		x := rect.x + (rect.w - sz.x) * _align_factor(int(align))
+		draw_text(d, text, {x, rect.y}, style)
+		return
+	}
+	draw_push_scissor(d, rect)
+	if overflow == .Ellipsis {
+		alloc := d.plugin.host.frame_allocator if (d.plugin != nil && d.plugin.host != nil) else context.temp_allocator
+		shown := _text_ellipsize(d, text, style, rect.w, alloc)
+		draw_text(d, shown, {rect.x, rect.y}, style)
+	} else {
+		draw_text(d, text, {rect.x, rect.y}, style)
+	}
+	draw_pop_scissor(d)
+}
+
 paint_label :: proc(d: ^DrawContext, p: ^PaintArgs) {
-	w := draw_measure_text(d, p.text, p.text_style).x
-	x := (p.size.x - w) * _align_factor(int(p.text_align))
 	style := p.text_style
 	if p.painter != nil {
 		if pinned, ok := p.painter.colors[.Text].?; ok do style.color = pinned
 	}
-	draw_text(d, p.text, {x, 0}, style)
+	_draw_text_fitted(d, p.text, {0, 0, p.size.x, p.size.y}, style, p.text_align, p.theme.text_overflow)
+}
+
+paint_text :: proc(d: ^DrawContext, p: ^PaintArgs) {
+	style := p.text_style
+	if p.painter != nil {
+		if pinned, ok := p.painter.colors[.Text].?; ok do style.color = pinned
+	}
+	td, has_td := p.widget_data.(TextPaintData)
+	if !has_td || td.overflow != .Wrap {
+		ov := td.overflow if has_td else p.theme.text_overflow
+		_draw_text_fitted(d, p.text, {0, 0, p.size.x, p.size.y}, style, p.text_align, ov)
+		return
+	}
+	line_h := draw_measure_text(d, " ", style).y
+	y: f32
+	for line in td.lines {
+		if line != "" {
+			w := draw_measure_text(d, line, style).x
+			x := math.max(p.size.x - w, 0) * _align_factor(int(p.text_align))
+			draw_text(d, line, {x, y}, style)
+		}
+		y += line_h
+	}
 }
 
 paint_button :: proc(d: ^DrawContext, p: ^PaintArgs) {
@@ -1620,7 +1766,7 @@ paint_selectable :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	text_h := draw_measure_text(d, p.text, p.text_style).y
 	style := p.text_style
 	style.color = paint_get_color(t, pt, .Text, t.popup_bg)
-	draw_text(d, p.text, {t.pad, (p.size.y - text_h) * 0.5}, style)
+	_draw_text_fitted(d, p.text, {t.pad, (p.size.y - text_h) * 0.5, p.size.x - t.pad * 2, text_h}, style, .Left, t.text_overflow)
 }
 
 _hovered :: proc(p: ^PaintArgs, base: ColorU8) -> ColorU8 {
@@ -1639,14 +1785,21 @@ _paint_button :: proc(d: ^DrawContext, p: ^PaintArgs, fill: ColorU8) {
 	style.color = text_color
 	text_size := draw_measure_text(d, p.text, style)
 	if p.icon.image == 0 {
-		draw_text(d, p.text, (p.size - text_size) * 0.5, style)
+		_draw_text_fitted(d, p.text, {t.pad, (p.size.y - text_size.y) * 0.5, p.size.x - t.pad * 2, text_size.y}, style, .Center, t.text_overflow)
 		return
 	}
 	isz := icon_size(d.plugin, p.icon)
 	gap := t.gap if p.text != "" else 0
-	x := (p.size.x - isz.x - gap - text_size.x) * 0.5
-	draw_icon(d, p.icon, {x, (p.size.y - isz.y) * 0.5, isz.x, isz.y}, text_color)
-	draw_text(d, p.text, {x + isz.x + gap, (p.size.y - text_size.y) * 0.5}, style)
+	avail := p.size.x - t.pad * 2
+	if isz.x + gap + text_size.x <= avail {
+		x := (p.size.x - isz.x - gap - text_size.x) * 0.5
+		draw_icon(d, p.icon, {x, (p.size.y - isz.y) * 0.5, isz.x, isz.y}, text_color)
+		draw_text(d, p.text, {x + isz.x + gap, (p.size.y - text_size.y) * 0.5}, style)
+	} else {
+		x := t.pad
+		draw_icon(d, p.icon, {x, (p.size.y - isz.y) * 0.5, isz.x, isz.y}, text_color)
+		_draw_text_fitted(d, p.text, {x + isz.x + gap, (p.size.y - text_size.y) * 0.5, avail - isz.x - gap, text_size.y}, style, .Left, t.text_overflow)
+	}
 }
 
 // lo is along the value axis from the zero end, thick is centered across it
@@ -1734,8 +1887,8 @@ paint_number_box :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	}, t.radius)
 	style := p.text_style
 	style.color = paint_get_color(t, pt, .Text, t.text)
-	text_size := draw_measure_text(d, p.text, style)
-	draw_text(d, p.text, (p.size - text_size) * 0.5, style)
+	text_h := draw_measure_text(d, p.text, style).y
+	_draw_text_fitted(d, p.text, {t.pad * 0.5, (p.size.y - text_h) * 0.5, p.size.x - t.pad, text_h}, style, .Center, t.text_overflow)
 }
 
 paint_toggle :: proc(d: ^DrawContext, p: ^PaintArgs) {
@@ -1802,8 +1955,8 @@ paint_drop_down :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	style := p.text_style
 	style.color = text_color
 	text_h := draw_measure_text(d, p.text, style).y
-	draw_text(d, p.text, {t.pad, (p.size.y - text_h) * 0.5}, style)
 	cs := t.control_h / 3
+	_draw_text_fitted(d, p.text, {t.pad, (p.size.y - text_h) * 0.5, p.size.x - t.pad * 2 - cs - t.gap, text_h}, style, .Left, t.text_overflow)
 	cx := p.size.x - t.pad - cs * 0.5
 	cy := p.size.y * 0.5
 	tip := cs * 0.25 * (-1 if .Open in p.state else 1)
@@ -1829,7 +1982,7 @@ paint_menu_item :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	} else if .Selected in p.state {
 		draw_circle(d, {t.pad * 0.75, p.size.y * 0.5}, style.size * 0.15, {fill = text_color})
 	}
-	draw_text(d, p.text, {x, (p.size.y - text_h) * 0.5}, style)
+	_draw_text_fitted(d, p.text, {x, (p.size.y - text_h) * 0.5, p.size.x - x - t.pad, text_h}, style, .Left, t.text_overflow)
 }
 
 paint_segmented :: proc(d: ^DrawContext, p: ^PaintArgs) {
@@ -1844,8 +1997,8 @@ paint_segment :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	draw_rect(d, {0, 0, p.size.x, p.size.y}, {fill = fill}, math.max(t.radius - _segmented_inset(t), 0))
 	style := p.text_style
 	style.color = t.text_on_accent if selected else paint_get_color(t, pt, .Text, t.inset_bg)
-	text_size := draw_measure_text(d, p.text, style)
-	draw_text(d, p.text, (p.size - text_size) * 0.5, style)
+	text_h := draw_measure_text(d, p.text, style).y
+	_draw_text_fitted(d, p.text, {t.pad * 0.5, (p.size.y - text_h) * 0.5, p.size.x - t.pad, text_h}, style, .Center, t.text_overflow)
 }
 
 paint_radio :: proc(d: ^DrawContext, p: ^PaintArgs) {
@@ -1858,7 +2011,7 @@ paint_radio :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	style := p.text_style
 	style.color = paint_get_color(t, pt, .Text, t.popup_bg)
 	text_h := draw_measure_text(d, p.text, style).y
-	draw_text(d, p.text, {p.size.y, (p.size.y - text_h) * 0.5}, style)
+	_draw_text_fitted(d, p.text, {p.size.y, (p.size.y - text_h) * 0.5, p.size.x - p.size.y, text_h}, style, .Left, t.text_overflow)
 }
 
 paint_separator :: proc(d: ^DrawContext, p: ^PaintArgs) {
@@ -1875,7 +2028,8 @@ paint_section :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	if p.painter != nil do color = p.painter.colors[.Text].? or_else color
 	style := p.text_style
 	style.color = color
-	draw_text(d, p.text, {t.pad, t.pad * 0.5}, style)
+	text_h := draw_measure_text(d, p.text, style).y
+	_draw_text_fitted(d, p.text, {t.pad, t.pad * 0.5, p.size.x - t.pad * 2, text_h}, style, .Left, t.text_overflow)
 }
 
 paint_tab :: proc(d: ^DrawContext, p: ^PaintArgs) {
@@ -1891,8 +2045,8 @@ paint_tab :: proc(d: ^DrawContext, p: ^PaintArgs) {
 	}
 	style := p.text_style
 	style.color = text
-	text_size := draw_measure_text(d, p.text, style)
-	draw_text(d, p.text, (p.size - text_size) * 0.5, style)
+	text_h := draw_measure_text(d, p.text, style).y
+	_draw_text_fitted(d, p.text, {t.pad * 0.5, (p.size.y - text_h) * 0.5, p.size.x - t.pad, text_h}, style, .Center, t.text_overflow)
 }
 
 // thumb from lo to hi of the track
@@ -2645,4 +2799,40 @@ test_wheel_consume_respects_axes_and_sibling_popovers :: proc(t: ^testing.T) {
 	ctx.keys = {pressed = {.Escape}}
 	pop_a, pop_b = frame(&ctx, &open_a, &open_b)
 	testing.expect(t, !open_a && pop_a == nil && pop_b == nil && ctx.open_popup_count == 0, "escape dismisses open popover instead of closed sibling resetting its state")
+}
+
+@(test)
+test_text_ellipsize_and_wrap :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	draw: DrawContext
+	_font_init(&draw.font_state, _font_ttf, context.temp_allocator)
+	plug := PluginController{draw = &draw}
+	draw.plugin = &plug
+	ctx := UIContext{plugin = &plug, theme = DEFAULT_THEME}
+	style := theme_text_style(&ctx.theme, .Small)
+
+	// Ellipsis fits within budget and ends with "..."
+	full := "A very long control label that must truncate cleanly"
+	budget := draw_measure_text(&draw, "A very long...", style).x
+	el := _text_ellipsize(&draw, full, style, budget, context.temp_allocator)
+	testing.expect(t, strings.has_suffix(el, "...") && len(el) < len(full), "ellipsize shortens and appends ...")
+	testing.expect(t, draw_measure_text(&draw, el, style).x <= budget + 0.5, "ellipsized text fits in budget")
+
+	// ui_text wraps in _ui_wrap_pass and expands parent Fit height
+	_test_init_ctx(&ctx)
+	col := _test_open_comp(&ctx, ui_fixed(120), ui_fit(), .Vertical)
+	ui_text(&ctx, "The quick brown fox jumps over the lazy dog\nSecond paragraph", .Small)
+	tc := col.first_child
+	_test_close_comp(&ctx)
+
+	_ui_layout_components(&ctx)
+
+	td := tc.paint_args.widget_data.(TextPaintData)
+	line_h := draw_measure_text(&draw, " ", style).y
+	testing.expect(t, len(td.lines) >= 3, "wraps into multiple lines plus explicit newline")
+	testing.expect(t, _approx(tc.calc_bounds.h, f32(len(td.lines)) * line_h), "text height matches wrapped line count")
+	testing.expect(t, _approx(col.calc_bounds.h, tc.calc_bounds.h), "fit parent grows to wrapped text height")
+	for line in td.lines {
+		testing.expect(t, draw_measure_text(&draw, line, style).x <= 120.5, "every wrapped line fits width")
+	}
 }

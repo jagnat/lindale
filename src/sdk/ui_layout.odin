@@ -129,9 +129,25 @@ _ui_resolve_clips :: proc(ctx: ^UIContext) {
 _ui_layout_components :: proc(ctx: ^UIContext) {
 	_ui_size_fit_pass(ctx, true)
 	_ui_size_grow_pass(ctx, true)
+	_ui_wrap_pass(ctx)
 	_ui_size_fit_pass(ctx, false)
 	_ui_size_grow_pass(ctx, false)
 	_ui_position_components(ctx)
+}
+
+_ui_wrap_pass :: proc(ctx: ^UIContext) {
+	if ctx.plugin == nil || ctx.plugin.draw == nil do return
+	d := ctx.plugin.draw
+	alloc := ui_frame_allocator(ctx)
+	it := _ui_iterate_pre_order(ctx)
+	for c in _ui_next_pre_order(&it) {
+		td, ok := &c.paint_args.widget_data.(TextPaintData)
+		if !ok || td.overflow != .Wrap do continue
+		style := c.paint_args.text_style
+		td.lines = _text_wrap_lines(d, c.paint_args.text, style, c.calc_bounds.w, alloc)
+		line_h := draw_measure_text(d, " ", style).y
+		c.layout.h = ui_fixed(f32(max(len(td.lines), 1)) * line_h)
+	}
 }
 
 _axis_sizing :: proc(c: ^Component, horiz: bool) -> AxisSizing {
@@ -256,7 +272,6 @@ _grid_fit_track :: proc(ctx: ^UIContext, c: ^Component, horiz: bool, t: int) -> 
 		return _clamp_sizing(ref_w / s.value if s.value > 0 else 0, s)
 	}
 	cols := _grid_cols(c)
-	gap := _grid_gap(c, true)
 	col, row := 0, 0
 	it := _ui_iterate_children(c)
 	for child in _ui_next_child(&it) {
@@ -264,11 +279,7 @@ _grid_fit_track :: proc(ctx: ^UIContext, c: ^Component, horiz: bool, t: int) -> 
 		span := _grid_child_span(child, cols)
 		c_col, c_row := _grid_next_cell(&col, &row, span, cols)
 		if horiz {
-			if t >= c_col && t < c_col + span {
-				cw := _axis_size(child, true)^
-				if span > 1 do cw = math.max((cw - gap * f32(span - 1)) / f32(span), 0)
-				size = math.max(size, cw)
-			}
+			if span == 1 && c_col == t do size = math.max(size, _axis_size(child, true)^)
 		} else {
 			if c_row == t do size = math.max(size, _axis_size(child, false)^)
 		}
@@ -334,8 +345,20 @@ _ui_content_size :: proc(ctx: ^UIContext, c: ^Component, horiz: bool) -> f32 {
 	lo, hi := _axis_padding(c, horiz)
 	if c.layout.dir == .Grid {
 		n := _grid_track_count(c, horiz)
+		gap := _grid_gap(c, horiz)
 		for t in 0 ..< n do size += _grid_fit_track(ctx, c, horiz, t)
-		if n > 1 do size += _grid_gap(c, horiz) * f32(n - 1)
+		if n > 1 do size += gap * f32(n - 1)
+		if horiz {
+			cols := _grid_cols(c)
+			col, row := 0, 0
+			it := _ui_iterate_children(c)
+			for child in _ui_next_child(&it) {
+				if child.floating do continue
+				span := _grid_child_span(child, cols)
+				_grid_next_cell(&col, &row, span, cols)
+				if span > 1 do size = math.max(size, _axis_size(child, true)^)
+			}
+		}
 		return size + lo + hi
 	}
 	along := _along(c, horiz)
@@ -400,6 +423,11 @@ _ui_size_grow_pass :: proc(ctx: ^UIContext, horiz: bool) {
 // Growing children fill their cell (or spanned cells), floating ones the whole grid
 _ui_size_grid_children :: proc(ctx: ^UIContext, comp: ^Component, horiz: bool) {
 	tracks := _grid_tracks(ctx, comp, horiz)
+	if horiz {
+		comp.grid_col_w = tracks
+	} else {
+		comp.grid_row_h = tracks
+	}
 	lo, hi := _axis_padding(comp, horiz)
 	content := _axis_size(comp, horiz)^ - lo - hi
 	cols := _grid_cols(comp)
@@ -458,8 +486,8 @@ _ui_scroll :: proc(ctx: ^UIContext, c: ^Component) {
 
 // Each child aligned within its cell (or spanned cells)
 _ui_place_grid_children :: proc(ctx: ^UIContext, comp: ^Component) {
-	col_w := _grid_tracks(ctx, comp, true)
-	row_h := _grid_tracks(ctx, comp, false)
+	col_w := comp.grid_col_w
+	row_h := comp.grid_row_h
 	col_gap := _grid_gap(comp, true)
 	row_gap := _grid_gap(comp, false)
 	cols := len(col_w)
@@ -1530,4 +1558,24 @@ test_grid_col_span_and_wrap :: proc(t: ^testing.T) {
 	testing.expect(t, _approx(hdr.calc_bounds.x, 0) && _approx(hdr.calc_bounds.w, 210), "span 2 covers 2 cols + col_gap")
 	testing.expect(t, _approx(wide.calc_bounds.x, 0) && _approx(wide.calc_bounds.y, 26) && _approx(wide.calc_bounds.w, 210), "wraps to row 1")
 	testing.expect(t, _approx(tail.calc_bounds.x, 220) && _approx(tail.calc_bounds.y, 26) && _approx(tail.calc_bounds.w, 100), "fills col 2 of row 1")
+
+	// Asymmetric weighted columns with full-width spanned header stay within grid bounds
+	_test_init_ctx(&ctx)
+	g2 := _test_open_comp(&ctx, ui_fixed(546), ui_fixed(200), .Grid)
+	ui_set_layout(&ctx, g2, {
+		dir = .Grid, w = ui_fixed(546), h = ui_fixed(200),
+		cols = 3, col_gap = 12, row_gap = 6,
+		col_sizes = {ui_aspect_height(1), ui_grow(1), ui_grow(2)},
+		row_sizes = {ui_fixed(34), ui_grow()},
+	})
+	ui_set_next_span(&ctx, 3)
+	_test_leaf(&ctx, ui_grow(), ui_grow())
+	_test_leaf(&ctx, ui_grow(), ui_grow())
+	_test_leaf(&ctx, ui_grow(), ui_grow())
+	last := _test_leaf(&ctx, ui_grow(), ui_grow())
+	_test_close_comp(&ctx)
+
+	_ui_layout_components(&ctx)
+
+	testing.expect(t, _approx(last.calc_bounds.x + last.calc_bounds.w, 546), "right edge of last column matches grid width")
 }

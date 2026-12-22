@@ -102,6 +102,8 @@ _edit_settings :: proc(t: ^Theme) -> WidgetEditSettings {
 	return e
 }
 
+TextOverflow :: enum { Clip, Ellipsis, Wrap }
+
 ScrollPaintData :: struct { lo, hi: f32 }
 
 MeterPaintData :: struct {
@@ -111,9 +113,15 @@ MeterPaintData :: struct {
 	min_db, max_db: f32,
 }
 
+TextPaintData :: struct {
+	lines: []string, // frame-allocated when overflow == .Wrap
+	overflow: TextOverflow,
+}
+
 PaintData :: union {
 	ScrollPaintData,
 	MeterPaintData,
+	TextPaintData,
 }
 
 // Drawn in local coordinates, from {0, 0} to size
@@ -174,6 +182,7 @@ Theme :: struct {
 	control_h: f32,
 	text_style: [TextRole]TextStyle,
 	default_text_role: TextRole,
+	text_overflow: TextOverflow,
 	edit_settings: WidgetEditSettings,
 
 	panel, popup, label, button, knob, slider, toggle, led: Painter,
@@ -436,6 +445,7 @@ Component :: struct {
 	spread: f32, // positioning pass scratch, extra gap from distribute
 	clip_rect: RectF32, // after snapping
 	grow_frozen: bool, // grow pass scratch
+	grid_col_w, grid_row_h: []f32, // solved grid tracks, frame-allocated
 	scroll: Vec2f, // positioning pass scratch, this frame's offset
 
 	parent: ^Component,
