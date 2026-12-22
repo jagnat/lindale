@@ -407,6 +407,11 @@ ui_set_next_align_y :: proc(ctx: ^UIContext, align: AlignY) {
 	ctx.next_pending = true
 }
 
+ui_set_next_span :: proc(ctx: ^UIContext, cols: int) {
+	ctx.next.span = cols
+	ctx.next_pending = true
+}
+
 ui_set_next_float :: proc(ctx: ^UIContext, placement: FloatPlacement) {
 	ctx.next.float = placement
 	ctx.next_pending = true
@@ -417,7 +422,7 @@ ui_set_next_paint_user_ptr :: proc(ctx: ^UIContext, user: rawptr) {
 	ctx.next_pending = true
 }
 
-// Copies col_sizes, since a literal there may not live until layout at frame end
+// Copies col_sizes and row_sizes, since literals there may not live until layout at frame end
 ui_set_layout :: proc(ctx: ^UIContext, c: ^Component, layout: Layout) {
 	l := layout
 	if l.dir == .Auto do l.dir = .Horizontal
@@ -425,6 +430,11 @@ ui_set_layout :: proc(ctx: ^UIContext, c: ^Component, layout: Layout) {
 	if len(layout.col_sizes) > 0 {
 		l.col_sizes = make([]AxisSizing, len(layout.col_sizes), ui_frame_allocator(ctx))
 		copy(l.col_sizes, layout.col_sizes)
+	}
+	l.row_sizes = nil
+	if len(layout.row_sizes) > 0 {
+		l.row_sizes = make([]AxisSizing, len(layout.row_sizes), ui_frame_allocator(ctx))
+		copy(l.row_sizes, layout.row_sizes)
 	}
 	c.layout = l
 }
@@ -465,10 +475,10 @@ ui_spacer :: proc {ui_spacer_grow, ui_spacer_fixed}
 
 _ui_spacer_on_main_axis :: proc(ctx: ^UIContext, sizing: AxisSizing, loc := #caller_location) {
 	comp := ui_open_component(ctx, loc)
-	if comp.parent.layout.dir == .Horizontal || comp.parent.layout.dir == .Auto {
-		comp.layout.w = sizing
-	} else {
-		comp.layout.h = sizing
+	switch comp.parent.layout.dir {
+	case .Horizontal, .Auto: comp.layout.w = sizing
+	case .Vertical: comp.layout.h = sizing
+	case .Stack, .Grid:
 	}
 	_ui_clear_last(ctx)
 	ui_close_component(ctx)

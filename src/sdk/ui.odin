@@ -421,6 +421,7 @@ Component :: struct {
 	// overrides parent cross-axis alignment
 	align_self_x: Maybe(AlignX),
 	align_self_y: Maybe(AlignY),
+	col_span: int, // grid, 0 or 1 = single column
 
 	// out of flow, drawn on top, clamped to root
 	floating: bool,
@@ -1046,6 +1047,7 @@ ui_close_component :: proc(ctx: ^UIContext) {
 	if h, ok := over.h.?; ok do comp.layout.h = h
 	if x, ok := over.align_x.?; ok do comp.align_self_x = x
 	if y, ok := over.align_y.?; ok do comp.align_self_y = y
+	if over.span > 0 do comp.col_span = over.span
 	if f, ok := over.float.?; ok {
 		comp.floating = true
 		comp.float = f
@@ -1308,6 +1310,16 @@ _ui_update_retained :: proc(ctx: ^UIContext) {
 		if !ok || r.z == 0 {
 			_ui_edit_finish(ctx, e)
 			unordered_remove(&ctx.in_progress_edits, i)
+		}
+	}
+	for e, i in ctx.open_popups[:ctx.open_popup_count] {
+		if e.anchor_id == 0 do continue
+		r, ok := ctx.retained_map[e.anchor_id]
+		if !ok || r.z == 0 do continue
+		vis := rect_intersect(r.rect, r.clip)
+		if vis.w <= 0 || vis.h <= 0 {
+			ctx.open_popup_count = i
+			break
 		}
 	}
 }
