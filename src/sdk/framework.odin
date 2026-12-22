@@ -112,9 +112,8 @@ PluginController :: struct {
 
 	draw: ^DrawContext,
 	ui: ^UIContext,
-	mouse: b.MouseState,
 	keys: b.KeyState,
-	input: b.InputQueue, // drained into mouse and keys by ui_frame_begin
+	input: b.InputQueue, // drained into ui.raw_mouse and keys by ui_frame_begin
 	view_bounds: RectI32,
 	zoom: f32, // 0 means 1, read through ui_zoom
 	pending_zoom: f32, // applied before the next draw
@@ -177,12 +176,12 @@ framework_draw :: proc(plug: ^PluginController) {
 		if _zoom_apply(plug, z) && api != nil && api.state_set != nil do api.state_set(api.ctx, ZOOM_STATE_KEY, mem.ptr_to_bytes(&z))
 	}
 	draw_set_clear_color(plug.draw, plug.ui.theme.bg)
-	draw_clear(plug.draw)
+	_draw_clear(plug.draw)
 	if plugin_api().draw != nil do plugin_api().draw(plug)
-	plug.mouse = {pos = plug.mouse.pos, down = plug.mouse.down, modifiers = plug.mouse.modifiers}
+	plug.ui.raw_mouse = {pos = plug.ui.raw_mouse.pos, down = plug.ui.raw_mouse.down, modifiers = plug.ui.raw_mouse.modifiers}
 	plug.keys = {down = plug.keys.down, editing = plug.keys.editing}
 
-	draw_submit(plug.draw)
+	_draw_submit(plug.draw)
 }
 
 // Optional procs: framework does its own work, then delegates if the plugin opted in.
@@ -193,7 +192,7 @@ framework_setup_controller :: proc(plug: ^PluginController) -> rawptr {
 	plug.draw.plugin = plug
 	plug.draw.clear_color = {0, 0, 0, 1}
 	plug.draw.images.allocator = plug.host.session_allocator
-	font_init(&plug.draw.font_state, font_ttf, plug.host.session_allocator)
+	_font_init(&plug.draw.font_state, _font_ttf, plug.host.session_allocator)
 	plug.draw.initialized = true
 
 	plug.ui = new(UIContext, plug.host.session_allocator)
@@ -229,7 +228,7 @@ _sweep_image_textures :: proc(plug: ^PluginController) {
 
 framework_view_attached :: proc(plug: ^PluginController) {
 	if plug.draw != nil {
-		font_invalidate_texture(&plug.draw.font_state)
+		_font_invalidate_texture(&plug.draw.font_state)
 		for &img in plug.draw.images do img.uploaded = 0
 	}
 	// the old renderer took its textures with it
@@ -239,16 +238,16 @@ framework_view_attached :: proc(plug: ^PluginController) {
 
 framework_view_removed :: proc(plug: ^PluginController) {
 	if plug.ui != nil {
-		ui_edit_end(plug.ui)
+		ui_keyboard_release(plug.ui)
 		_ui_param_edit_end_all(plug.ui)
 		plug.ui.active_id = 0
 		plug.ui.open_popup_count = 0
+		plug.ui.raw_mouse = {}
 	}
-	plug.mouse = {}
 	plug.keys = {}
 	plug.input = {}
 	if plug.draw != nil {
-		font_invalidate_texture(&plug.draw.font_state)
+		_font_invalidate_texture(&plug.draw.font_state)
 	}
 	if plugin_api().view_removed != nil do plugin_api().view_removed(plug)
 }
@@ -640,15 +639,15 @@ test_image_slots_grow_and_survive_reload :: proc(t: ^testing.T) {
 	defer delete(plug.image_textures)
 	defer free_all(context.temp_allocator)
 
-	for i in 0 ..< 40 do testing.expect(t, image_embedded(&plug, fmt.tprint(i), png[:]) != 0)
+	for i in 0 ..< 40 do testing.expect(t, image_load_png(&plug, fmt.tprint(i), png[:]) != 0)
 	testing.expect_value(t, len(plug.image_textures), 40)
 
 	draw = {images = make([dynamic]Image, context.temp_allocator)}
-	kept := image_embedded(&plug, "39", png[:])
+	kept := image_load_png(&plug, "39", png[:])
 	testing.expect_value(t, draw.images[kept - 1].slot, 39)
 	_sweep_image_textures(&plug)
 	testing.expect_value(t, plug.image_textures[0].key, 0)
-	added := image_embedded(&plug, "new", png[:])
+	added := image_load_png(&plug, "new", png[:])
 	testing.expect_value(t, draw.images[added - 1].slot, 0)
 	testing.expect_value(t, len(plug.image_textures), 40)
 }

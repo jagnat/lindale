@@ -39,10 +39,15 @@ RectDrawBatchIterator :: struct {
 }
 
 // Border is inset, never grows the shape
-Style :: struct {
+DrawStyle :: struct {
 	fill: ColorU8,
 	border: ColorU8,
 	border_width: f32,
+}
+
+TextStyle :: struct {
+	size: f32,
+	color: Maybe(ColorU8),
 }
 
 // screen = origin + (local * scale)
@@ -147,7 +152,7 @@ draw_set_clear_color_u8 :: proc(ctx: ^DrawContext, color: ColorU8) {
 
 draw_set_clear_color :: proc {draw_set_clear_color_f32, draw_set_clear_color_u8}
 
-draw_default_params :: proc(ctx: ^DrawContext) -> RectDrawBatchParams {
+_draw_default_params :: proc(ctx: ^DrawContext) -> RectDrawBatchParams {
 	return RectDrawBatchParams{
 		scissor = {0, 0, 0, 0},
 		texture = ctx.plugin.host.font_atlas,
@@ -155,14 +160,14 @@ draw_default_params :: proc(ctx: ^DrawContext) -> RectDrawBatchParams {
 	}
 }
 
-draw_get_current_batch :: proc(ctx: ^DrawContext) -> ^RectDrawBatch {
+_draw_get_current_batch :: proc(ctx: ^DrawContext) -> ^RectDrawBatch {
 	if ctx.batches_last == nil {
-		draw_create_new_batch(ctx, draw_default_params(ctx))
+		_draw_create_new_batch(ctx, _draw_default_params(ctx))
 	}
 	return ctx.batches_last
 }
 
-draw_create_new_batch :: proc(ctx: ^DrawContext, params: RectDrawBatchParams) -> ^RectDrawBatch {
+_draw_create_new_batch :: proc(ctx: ^DrawContext, params: RectDrawBatchParams) -> ^RectDrawBatch {
 	new_batch := new(RectDrawBatch, allocator = ctx.plugin.host.frame_allocator)
 	new_batch.params = params
 	if ctx.batches_last != nil {
@@ -175,7 +180,7 @@ draw_create_new_batch :: proc(ctx: ^DrawContext, params: RectDrawBatchParams) ->
 	return new_batch
 }
 
-draw_add_instance_to_batch :: proc(ctx: ^DrawContext, batch: ^RectDrawBatch, instance: DrawInstance) {
+_draw_add_instance_to_batch :: proc(ctx: ^DrawContext, batch: ^RectDrawBatch, instance: DrawInstance) {
 	last_chunk := batch.chunk_last
 	if last_chunk == nil || last_chunk.instance_count >= len(last_chunk.instance_pool) {
 		new_chunk := new(RectDrawChunk, allocator = ctx.plugin.host.frame_allocator)
@@ -191,7 +196,7 @@ draw_add_instance_to_batch :: proc(ctx: ^DrawContext, batch: ^RectDrawBatch, ins
 }
 
 draw_set_texture :: proc(ctx: ^DrawContext, texture: TextureHandle, single_channel := false) {
-	cur_batch := draw_get_current_batch(ctx)
+	cur_batch := _draw_get_current_batch(ctx)
 
 	if cur_batch.params.texture == texture || cur_batch.total_instance_count == 0 {
 		cur_batch.params.texture = texture
@@ -203,11 +208,11 @@ draw_set_texture :: proc(ctx: ^DrawContext, texture: TextureHandle, single_chann
 	params.texture = texture
 	params.single_channel_texture = single_channel
 
-	draw_create_new_batch(ctx, params)
+	_draw_create_new_batch(ctx, params)
 }
 
 draw_set_blend_mode :: proc(ctx: ^DrawContext, blend: BlendMode) {
-	cur_batch := draw_get_current_batch(ctx)
+	cur_batch := _draw_get_current_batch(ctx)
 
 	if cur_batch.params.blend == blend || cur_batch.total_instance_count == 0 {
 		cur_batch.params.blend = blend
@@ -217,10 +222,10 @@ draw_set_blend_mode :: proc(ctx: ^DrawContext, blend: BlendMode) {
 	params := cur_batch.params
 	params.blend = blend
 
-	draw_create_new_batch(ctx, params)
+	_draw_create_new_batch(ctx, params)
 }
 
-draw_set_scissor :: proc(ctx: ^DrawContext, rect: RectF32) {
+_draw_set_scissor :: proc(ctx: ^DrawContext, rect: RectF32) {
 	s := ctx.plugin.host.platform.get_size(ctx.plugin.host.renderer).scale_factor
 	x0 := i32(math.round(rect.x * s))
 	y0 := i32(math.round(rect.y * s))
@@ -228,7 +233,7 @@ draw_set_scissor :: proc(ctx: ^DrawContext, rect: RectF32) {
 	y1 := i32(math.round((rect.y + rect.h) * s))
 	scissor := RectI32{x0, y0, x1 - x0, y1 - y0}
 
-	cur_batch := draw_get_current_batch(ctx)
+	cur_batch := _draw_get_current_batch(ctx)
 
 	if cur_batch.params.scissor == scissor || cur_batch.total_instance_count == 0 {
 		cur_batch.params.scissor = scissor
@@ -238,11 +243,11 @@ draw_set_scissor :: proc(ctx: ^DrawContext, rect: RectF32) {
 	params := cur_batch.params
 	params.scissor = scissor
 
-	draw_create_new_batch(ctx, params)
+	_draw_create_new_batch(ctx, params)
 }
 
-draw_remove_scissor :: proc(ctx: ^DrawContext) {
-	draw_set_scissor(ctx, RectF32{0, 0, 0, 0})
+_draw_remove_scissor :: proc(ctx: ^DrawContext) {
+	_draw_set_scissor(ctx, RectF32{0, 0, 0, 0})
 }
 
 draw_push_scissor :: proc(ctx: ^DrawContext, rect: RectF32) {
@@ -258,20 +263,20 @@ draw_push_scissor :: proc(ctx: ^DrawContext, rect: RectF32) {
 	}
 	ctx.scissor_stack[ctx.scissor_depth] = clipped
 	ctx.scissor_depth += 1
-	draw_set_scissor(ctx, clipped)
+	_draw_set_scissor(ctx, clipped)
 }
 
 draw_pop_scissor :: proc(ctx: ^DrawContext) {
 	assert(ctx.scissor_depth > 0)
 	ctx.scissor_depth -= 1
 	if ctx.scissor_depth > 0 {
-		draw_set_scissor(ctx, ctx.scissor_stack[ctx.scissor_depth - 1])
+		_draw_set_scissor(ctx, ctx.scissor_stack[ctx.scissor_depth - 1])
 	} else {
-		draw_remove_scissor(ctx)
+		_draw_remove_scissor(ctx)
 	}
 }
 
-draw_rect :: proc(ctx: ^DrawContext, rect: RectF32, style: Style, corner_rad: f32 = 0) {
+draw_rect :: proc(ctx: ^DrawContext, rect: RectF32, style: DrawStyle, corner_radius: f32 = 0) {
 	r := _rect_to_screen(ctx, rect)
 	s := ctx.transform.scale
 	draw_instance(ctx, DrawInstance{
@@ -280,17 +285,17 @@ draw_rect :: proc(ctx: ^DrawContext, rect: RectF32, style: Style, corner_rad: f3
 		color = _fade(ctx, style.fill),
 		border_color = _fade(ctx, style.border),
 		border_width = style.border_width * s,
-		shape_param = corner_rad * s,
+		shape_param = corner_radius * s,
 		mode = ShaderMode.Rect,
 	})
 }
 
-draw_circle :: proc(ctx: ^DrawContext, center: Vec2f, radius: f32, style: Style) {
+draw_circle :: proc(ctx: ^DrawContext, center: Vec2f, radius: f32, style: DrawStyle) {
 	draw_rect(ctx, {center.x - radius, center.y - radius, radius * 2, radius * 2}, style, radius)
 }
 
-// PIll from p0 to p1
-draw_line :: proc(ctx: ^DrawContext, p0, p1: Vec2f, thickness: f32, style: Style) {
+// Pill from p0 to p1
+draw_line :: proc(ctx: ^DrawContext, p0, p1: Vec2f, thickness: f32, style: DrawStyle) {
 	s := ctx.transform.scale
 	p0, p1 := _to_screen(ctx, p0), _to_screen(ctx, p1)
 	thickness := thickness * s
@@ -308,7 +313,7 @@ draw_line :: proc(ctx: ^DrawContext, p0, p1: Vec2f, thickness: f32, style: Style
 	})
 }
 
-draw_polyline :: proc(ctx: ^DrawContext, pts: []Vec2f, thickness: f32, style: Style) {
+draw_polyline :: proc(ctx: ^DrawContext, pts: []Vec2f, thickness: f32, style: DrawStyle) {
 	if len(pts) < 2 do return
 	for i in 1 ..< len(pts) {
 		draw_line(ctx, pts[i - 1], pts[i], thickness, style)
@@ -316,7 +321,7 @@ draw_polyline :: proc(ctx: ^DrawContext, pts: []Vec2f, thickness: f32, style: St
 }
 
 // Angles in radians, 0 = east, increasing clockwise
-draw_arc :: proc(ctx: ^DrawContext, center: Vec2f, radius: f32, start_angle, end_angle: f32, thickness: f32, style: Style) {
+draw_arc :: proc(ctx: ^DrawContext, center: Vec2f, radius: f32, start_angle, end_angle: f32, thickness: f32, style: DrawStyle) {
 	s := ctx.transform.scale
 	center := _to_screen(ctx, center)
 	radius := radius * s
@@ -337,12 +342,12 @@ draw_arc :: proc(ctx: ^DrawContext, center: Vec2f, radius: f32, start_angle, end
 }
 
 draw_instance :: proc(ctx: ^DrawContext, instance: DrawInstance) {
-	batch := draw_get_current_batch(ctx)
+	batch := _draw_get_current_batch(ctx)
 	if ctx.scissor_depth > 0 && (batch.params.scissor.w <= 0 || batch.params.scissor.h <= 0) do return
-	draw_add_instance_to_batch(ctx, batch, instance)
+	_draw_add_instance_to_batch(ctx, batch, instance)
 }
 
-draw_clear :: proc(ctx: ^DrawContext) {
+_draw_clear :: proc(ctx: ^DrawContext) {
 	ctx.batches_first = nil
 	ctx.batches_last = nil
 	ctx.total_instance_count = 0
@@ -351,10 +356,10 @@ draw_clear :: proc(ctx: ^DrawContext) {
 	ctx.transform_depth = 0
 
 	size := ctx.plugin.host.platform.get_size(ctx.plugin.host.renderer)
-	font_set_scale(&ctx.font_state, size.scale_factor, ui_zoom(ctx.plugin))
+	_font_set_scale(&ctx.font_state, size.scale_factor, ui_zoom(ctx.plugin))
 }
 
-draw_submit :: proc(ctx: ^DrawContext) {
+_draw_submit :: proc(ctx: ^DrawContext) {
 	assert(ctx.transform_depth == 0, "draw transform left pushed at submit")
 	assert(ctx.scissor_depth == 0, "draw scissor left pushed at submit")
 	p := ctx.plugin.host.platform
@@ -362,9 +367,9 @@ draw_submit :: proc(ctx: ^DrawContext) {
 
 	if !p.begin_frame(r) do return
 
-	if font_is_texture_dirty(&ctx.font_state) {
-		p.upload_texture(r, ctx.plugin.host.font_atlas, font_get_atlas(&ctx.font_state))
-		font_reset_dirty_flag(&ctx.font_state)
+	if _font_is_texture_dirty(&ctx.font_state) {
+		p.upload_texture(r, ctx.plugin.host.font_atlas, _font_get_atlas(&ctx.font_state))
+		_font_reset_dirty_flag(&ctx.font_state)
 	}
 
 	if ctx.batches_first != nil {
@@ -399,15 +404,19 @@ draw_submit :: proc(ctx: ^DrawContext) {
 }
 
 // pos is the top-left of the text box
-draw_text :: proc(ctx: ^DrawContext, text: string, pos: Vec2f, color: ColorU8 = {255, 255, 255, 255}, size: f32 = FONT_SIZE_DEFAULT) {
+draw_text_simple :: proc(ctx: ^DrawContext, text: string, pos: Vec2f, color: ColorU8 = {255, 255, 255, 255}, size: f32 = DEFAULT_FONT_SIZE) {
+	draw_text_style(ctx, text, pos, {size = size, color = color})
+}
+
+draw_text_style :: proc(ctx: ^DrawContext, text: string, pos: Vec2f, style: TextStyle) {
 	pos := _to_screen(ctx, pos)
-	size := size * ctx.transform.scale
-	color := _fade(ctx, color)
+	size := (style.size if style.size > 0 else DEFAULT_FONT_SIZE) * ctx.transform.scale
+	color := _fade(ctx, style.color.? or_else ColorU8{255, 255, 255, 255})
 	buf := make([]DrawInstance, len(text), ctx.plugin.host.frame_allocator)
 
-	ascent, _, _ := font_get_vertical_metrics(&ctx.font_state, size)
+	ascent, _, _ := _font_get_vertical_metrics(&ctx.font_state, size)
 
-	count := font_get_text_quads(&ctx.font_state, text, pos.x, pos.y + ascent, size, buf)
+	count := _font_get_text_quads(&ctx.font_state, text, pos.x, pos.y + ascent, size, buf)
 
 	draw_set_texture(ctx, ctx.plugin.host.font_atlas, true)
 
@@ -417,8 +426,10 @@ draw_text :: proc(ctx: ^DrawContext, text: string, pos: Vec2f, color: ColorU8 = 
 	}
 }
 
+draw_text :: proc{draw_text_simple, draw_text_style}
+
 // Call in setup_controller. The 2x variant is drawn when OS scale x zoom is above 1
-image_embedded :: proc(plug: ^PluginController, key: string, png_1x: []u8, png_2x: []u8 = nil) -> ImageId {
+image_load_png :: proc(plug: ^PluginController, key: string, png_1x: []u8, png_2x: []u8 = nil) -> ImageId {
 	d := plug.draw
 	hash := string_hash_u64(key)
 	hash = hash if hash != 0 else 1
@@ -526,7 +537,14 @@ draw_icon :: proc(ctx: ^DrawContext, icon: Icon, rect: RectF32, tint: ColorU8) {
 	draw_image(ctx, icon.image, rect, uv, tint)
 }
 
-draw_measure_text :: proc(ctx: ^DrawContext, text: string, size: f32 = FONT_SIZE_DEFAULT) -> Vec2f {
+draw_measure_text_size :: proc(ctx: ^DrawContext, text: string, size: f32 = DEFAULT_FONT_SIZE) -> Vec2f {
 	z := ui_zoom(ctx.plugin)
-	return font_measure_bounds(&ctx.font_state, text, size * z) / z
+	return _font_measure_bounds(&ctx.font_state, text, size * z) / z
 }
+
+draw_measure_text_style :: proc(ctx: ^DrawContext, text: string, style: TextStyle) -> Vec2f {
+	size := style.size if style.size > 0 else DEFAULT_FONT_SIZE
+	return draw_measure_text_size(ctx, text, size)
+}
+
+draw_measure_text :: proc{draw_measure_text_size, draw_measure_text_style}

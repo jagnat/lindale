@@ -6,8 +6,8 @@ import "core:testing"
 
 // zero values are the defaults
 Axis :: enum { X, Y }
-LayoutDirection :: enum { Horizontal, Vertical, Stack, Grid } // stack overlaps children, aligned on both axes
-Distribute :: enum { Packed, SpaceBetween, SpaceEvenly } // main axis, packed uses align
+LayoutDirection :: enum { Auto, Horizontal, Vertical, Stack, Grid } // auto resolves per container; stack overlaps children
+LayoutDistribution :: enum { Packed, SpaceBetween, SpaceEvenly } // main axis, packed uses align
 Orientation :: enum { Vertical, Horizontal }
 
 // grow is content size plus a weighted share of leftover space
@@ -32,16 +32,16 @@ Layout :: struct {
 	gap: f32,
 	align_x: AlignX,
 	align_y: AlignY,
-	distribute: Distribute,
+	distribute: LayoutDistribution,
 	clip: bool, // scissors itself and its children, for drawing and hit testing
 	scroll: bit_set[Axis], // wheel scrolls the content, clips like clip
 	cols: int, // grid, filled row by row
 	col_sizes: []AxisSizing, // grid, missing columns fit their widest child
 }
 
-// inside aligns it within the parent's padding, like an overlay
-// outside places it past one edge of the parent, like a popup aligned along that edge
-FloatingAnchor :: enum {
+// inside aligns it within the anchor's padding, like an overlay
+// outside places it past one edge of the anchor, like a popup aligned along that edge
+FloatAnchor :: enum {
 	Inside,
 	OutsideBottom,
 	OutsideTop,
@@ -49,13 +49,14 @@ FloatingAnchor :: enum {
 	OutsideRight,
 }
 
-// placement of floating component relative to parent
+// placement of floating component relative to anchor
 FloatPlacement :: struct {
-	anchor: FloatingAnchor,
+	side: FloatAnchor,
 	offset: Vec2f, // inside: nudge. outside: gap from the edge, plus nudge along it
 	align_x: AlignX,
 	align_y: AlignY,
-	flip: bool, // outside: use the opposite edge if it would leave the root
+	keep_side: bool, // outside: stay on side instead of flipping when clipped by root
+	anchor_to_last: bool, // anchor to the previous interactive widget instead of parent
 }
 
 // set through ui_set_next_*, nil fields keep the widget's own values
@@ -81,7 +82,7 @@ ui_grow :: proc(weight: f32 = 1, min: f32 = 0, max: f32 = 0) -> AxisSizing {
 }
 
 // height only, from the solved width
-ui_aspect :: proc(ratio: f32, min: f32 = 0, max: f32 = 0) -> AxisSizing {
+ui_aspect_height :: proc(ratio: f32, min: f32 = 0, max: f32 = 0) -> AxisSizing {
 	return {type = .Aspect, value = ratio, min = min, max = max}
 }
 
@@ -155,7 +156,8 @@ _grow_weight :: proc(s: AxisSizing) -> f32 {
 }
 
 _along :: proc(c: ^Component, horiz: bool) -> bool {
-	return c.layout.dir != .Stack && (c.layout.dir == .Horizontal) == horiz
+	if c.layout.dir == .Stack || c.layout.dir == .Grid do return false
+	return (c.layout.dir == .Horizontal || c.layout.dir == .Auto) == horiz
 }
 
 _flow_count :: proc(c: ^Component) -> (n: int) {
@@ -198,7 +200,7 @@ _grid_fit_track :: proc(c: ^Component, horiz: bool, t: int) -> (size: f32) {
 
 // Columns or rows at the grid's current size. Grow columns share what fixed and fit ones leave
 _grid_tracks :: proc(ctx: ^UIContext, c: ^Component, horiz: bool) -> []f32 {
-	tracks := make([]f32, _grid_track_count(c, horiz), _ui_frame_alloc(ctx))
+	tracks := make([]f32, _grid_track_count(c, horiz), ui_frame_allocator(ctx))
 	lo, hi := _axis_padding(c, horiz)
 	content := _axis_size(c, horiz)^ - lo - hi
 	free := content - c.layout.gap * f32(max(len(tracks) - 1, 0))
@@ -215,7 +217,7 @@ _grid_tracks :: proc(ctx: ^UIContext, c: ^Component, horiz: bool) -> []f32 {
 	}
 	if weights == 0 do return tracks
 	// pin at floor or max, then re-split
-	frozen := make([]bool, len(tracks), _ui_frame_alloc(ctx))
+	frozen := make([]bool, len(tracks), ui_frame_allocator(ctx))
 	for {
 		space, weight_sum := free, f32(0)
 		for size, t in tracks {
@@ -338,7 +340,7 @@ ScrollState :: struct {
 }
 
 _ui_scroll_state :: proc(ctx: ^UIContext, id: Id) -> ^ScrollState {
-	s, _ := ui_retained(ctx, ui_salt_key(id, _SALT_SCROLL), ScrollState)
+	s, _ := ui_retained_state(ctx, ui_salt_id(id, _SALT_SCROLL), ScrollState)
 	return s
 }
 
@@ -463,7 +465,7 @@ _ui_start_cursor :: proc(c: ^Component) {
 	c.cursor = {c.calc_bounds.x + c.layout.padding.left, c.calc_bounds.y + c.layout.padding.top}
 	c.spread = 0
 	if c.layout.dir == .Stack || c.layout.dir == .Grid do return
-	horiz := c.layout.dir == .Horizontal
+	horiz := c.layout.dir == .Horizontal || c.layout.dir == .Auto
 	free := _axis_size(c, horiz)^ - _ui_content_size(c, horiz)
 	if free <= 0 do return
 	offset: f32
@@ -508,14 +510,14 @@ _ui_position_components :: proc(ctx: ^UIContext) {
 			acontent_w := ab.w - apad.left - apad.right
 			acontent_h := ab.h - apad.top - apad.bottom
 			f := c.float
-			switch f.anchor {
+			switch f.side {
 			case .Inside: {
 				c.calc_bounds.x = ab.x + apad.left + (acontent_w - c.calc_bounds.w) * _align_factor(int(f.align_x)) + f.offset.x
 				c.calc_bounds.y = ab.y + apad.top + (acontent_h - c.calc_bounds.h) * _align_factor(int(f.align_y)) + f.offset.y
 			}
 			case .OutsideBottom, .OutsideTop, .OutsideLeft, .OutsideRight: {
 				root := ctx.root.calc_bounds
-				vertical := f.anchor == .OutsideBottom || f.anchor == .OutsideTop
+				vertical := f.side == .OutsideBottom || f.side == .OutsideTop
 
 				main_lo := ab.y if vertical else ab.x
 				main_size := ab.h if vertical else ab.w
@@ -528,10 +530,10 @@ _ui_position_components :: proc(ctx: ^UIContext) {
 				pos_before := main_lo - self_size - gap
 				fits_after := pos_after + self_size <= root_lo + root_size
 				fits_before := pos_before >= root_lo
-				prefer_after := f.anchor == .OutsideBottom || f.anchor == .OutsideRight
+				prefer_after := f.side == .OutsideBottom || f.side == .OutsideRight
 
 				pos := pos_after if prefer_after else pos_before
-				if f.flip {
+				if !f.keep_side {
 					if prefer_after && !fits_after && fits_before do pos = pos_before
 					if !prefer_after && !fits_before && fits_after do pos = pos_after
 				}
@@ -564,7 +566,7 @@ _ui_position_components :: proc(ctx: ^UIContext) {
 			align_y := c.align_self_y.? or_else parent.layout.align_y
 			c.calc_bounds.x = pb.x + pad.left + (content_w - c.calc_bounds.w) * _align_factor(int(align_x))
 			c.calc_bounds.y = pb.y + pad.top + (content_h - c.calc_bounds.h) * _align_factor(int(align_y))
-		} else if parent.layout.dir == .Horizontal {
+		} else if parent.layout.dir == .Horizontal || parent.layout.dir == .Auto {
 			align := c.align_self_y.? or_else parent.layout.align_y
 			c.calc_bounds.x = parent.cursor.x
 			c.calc_bounds.y = pb.y + pad.top + (content_h - c.calc_bounds.h) * _align_factor(int(align))
@@ -755,14 +757,14 @@ test_floating_skips_flow :: proc(t: ^testing.T) {
 }
 
 // The anchor itself floats Inside so its position survives the positioning pass
-_test_anchored_float :: proc(ctx: ^UIContext, anchor: FloatingAnchor, flip: bool, anchor_bounds: RectF32, w, h: f32) -> ^Component {
+_test_anchored_float :: proc(ctx: ^UIContext, side: FloatAnchor, keep_side: bool, anchor_bounds: RectF32, w, h: f32) -> ^Component {
 	parent := _test_open_comp(ctx, {type = .Fixed, value = anchor_bounds.w}, {type = .Fixed, value = anchor_bounds.h})
 	parent.floating = true
 	parent.float.offset = {anchor_bounds.x, anchor_bounds.y}
 	f := _test_open_comp(ctx, {type = .Fixed, value = w}, {type = .Fixed, value = h})
 	f.floating = true
-	f.float.anchor = anchor
-	f.float.flip = flip
+	f.float.side = side
+	f.float.keep_side = keep_side
 	_test_close_comp(ctx)
 	_test_close_comp(ctx)
 
@@ -774,7 +776,7 @@ _test_anchored_float :: proc(ctx: ^UIContext, anchor: FloatingAnchor, flip: bool
 test_float_outside_bottom :: proc(t: ^testing.T) {
 	ctx: UIContext
 	_test_init_ctx(&ctx)
-	f := _test_anchored_float(&ctx, .OutsideBottom, false, {50, 40, 100, 20}, 80, 60)
+	f := _test_anchored_float(&ctx, .OutsideBottom, true, {50, 40, 100, 20}, 80, 60)
 
 	testing.expect(t, _approx(f.calc_bounds.y, 60), "sits below the anchor")
 	testing.expect(t, _approx(f.calc_bounds.x, 50), "left-aligned to the anchor border box")
@@ -785,7 +787,7 @@ test_float_flips_up_when_clipped :: proc(t: ^testing.T) {
 	// anchor near the bottom of a 300-tall root, popup too tall to fit below
 	ctx: UIContext
 	_test_init_ctx(&ctx)
-	f := _test_anchored_float(&ctx, .OutsideBottom, true, {50, 260, 100, 20}, 80, 60)
+	f := _test_anchored_float(&ctx, .OutsideBottom, false, {50, 260, 100, 20}, 80, 60)
 
 	testing.expect(t, _approx(f.calc_bounds.y, 200), "flipped above the anchor")
 }
@@ -794,7 +796,7 @@ test_float_flips_up_when_clipped :: proc(t: ^testing.T) {
 test_float_no_flip_stays_and_clamps :: proc(t: ^testing.T) {
 	ctx: UIContext
 	_test_init_ctx(&ctx)
-	f := _test_anchored_float(&ctx, .OutsideBottom, false, {50, 260, 100, 20}, 80, 60)
+	f := _test_anchored_float(&ctx, .OutsideBottom, true, {50, 260, 100, 20}, 80, 60)
 
 	// 280 would overflow a 300-tall root, so the clamp pulls it back to 240
 	testing.expect(t, _approx(f.calc_bounds.y, 240), "clamped into the root instead of flipping")
@@ -805,7 +807,7 @@ test_float_outside_right_flips_left :: proc(t: ^testing.T) {
 	// anchor near the right edge of a 400-wide root
 	ctx: UIContext
 	_test_init_ctx(&ctx)
-	f := _test_anchored_float(&ctx, .OutsideRight, true, {330, 40, 40, 20}, 120, 50)
+	f := _test_anchored_float(&ctx, .OutsideRight, false, {330, 40, 40, 20}, 120, 50)
 
 	testing.expect(t, _approx(f.calc_bounds.x, 210), "flipped to the left of the anchor")
 	testing.expect(t, _approx(f.calc_bounds.y, 40), "top-aligned to the anchor on the cross axis")
@@ -815,7 +817,7 @@ test_float_outside_right_flips_left :: proc(t: ^testing.T) {
 test_float_oversized_clamps_to_root_origin :: proc(t: ^testing.T) {
 	ctx: UIContext
 	_test_init_ctx(&ctx)
-	f := _test_anchored_float(&ctx, .OutsideBottom, true, {50, 40, 100, 20}, 500, 400)
+	f := _test_anchored_float(&ctx, .OutsideBottom, false, {50, 40, 100, 20}, 500, 400)
 
 	testing.expect(t, _approx(f.calc_bounds.x, 0), "oversized float pinned to root x")
 	testing.expect(t, _approx(f.calc_bounds.y, 0), "oversized float pinned to root y")
@@ -905,7 +907,7 @@ test_aspect_height_follows_width :: proc(t: ^testing.T) {
 	ctx: UIContext
 	_test_init_ctx(&ctx)
 	row := _test_open_comp(&ctx, ui_fixed(300), ui_fit())
-	a := _test_leaf(&ctx, ui_grow(), ui_aspect(2))
+	a := _test_leaf(&ctx, ui_grow(), ui_aspect_height(2))
 	_test_close_comp(&ctx)
 
 	_ui_layout_components(&ctx)
@@ -966,7 +968,7 @@ test_grid_grow_column_and_cell_align :: proc(t: ^testing.T) {
 	ctx: UIContext
 	_test_init_ctx(&ctx)
 	grid := _test_open_comp(&ctx, ui_fixed(200), ui_fit(), .Grid)
-	_ui_set_layout(&ctx, grid, {dir = .Grid, w = ui_fixed(200), cols = 2, col_sizes = {ui_fit(), ui_grow()}, align_y = .Center})
+	ui_set_layout(&ctx, grid, {dir = .Grid, w = ui_fixed(200), cols = 2, col_sizes = {ui_fit(), ui_grow()}, align_y = .Center})
 	_test_leaf(&ctx, ui_fixed(40), ui_fixed(20))
 	a := _test_leaf(&ctx, ui_grow(), ui_fixed(10))
 	_test_leaf(&ctx, ui_fixed(60), ui_fixed(20))
@@ -985,7 +987,7 @@ test_grid_grow_columns_redistribute :: proc(t: ^testing.T) {
 	ctx: UIContext
 	_test_init_ctx(&ctx)
 	grid := _test_open_comp(&ctx, ui_fixed(200), ui_fit(), .Grid)
-	_ui_set_layout(&ctx, grid, {dir = .Grid, w = ui_fixed(200), col_sizes = {ui_grow(max = 20), ui_grow(), ui_grow()}})
+	ui_set_layout(&ctx, grid, {dir = .Grid, w = ui_fixed(200), col_sizes = {ui_grow(max = 20), ui_grow(), ui_grow()}})
 	a := _test_leaf(&ctx, ui_grow(), ui_fixed(10))
 	b := _test_leaf(&ctx, ui_fixed(120), ui_fixed(10))
 	c := _test_leaf(&ctx, ui_grow(), ui_fixed(10))

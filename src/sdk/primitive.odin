@@ -85,9 +85,9 @@ catmull_rom :: #force_inline proc(p0, p1, p2, p3: Vec2f, t: f32) -> Vec2f {
 	return 0.5 * (p1 * 2 + (p2 - p0) * t + (p0 * 2 - p1 * 5 + p2 * 4 - p3) * t2 + (p1 * 3 - p0 - p2 * 3 + p3) * t3)
 }
 
-collide_vec2_rect :: proc(v: Vec2f, r: RectF32) -> bool {
-	return v.x >= r.x && v.x <= r.x + r.w &&
-		v.y >= r.y && v.y <= r.y + r.h
+rect_contains :: proc(r: RectF32, p: Vec2f) -> bool {
+	return p.x >= r.x && p.x <= r.x + r.w &&
+		p.y >= r.y && p.y <= r.y + r.h
 }
 
 rect_intersect :: proc(a, b: RectF32) -> RectF32 {

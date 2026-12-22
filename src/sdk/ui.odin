@@ -11,11 +11,6 @@ import b "../bridge"
 
 TextRole :: enum { Body, Small, Caption, Title, Value }
 
-TextStyle :: struct {
-	size: f32,
-	color: Maybe(ColorU8), // nil = theme.text (.Caption defaults to theme.text_dim)
-}
-
 ColorRole :: enum { Fill, FillHover, FillActive, FillSelected, Track, Text, Border }
 
 // radians, 0 = east, increasing clockwise
@@ -197,11 +192,11 @@ KNOB_ARC_DEFAULT :: KnobArc{
 }
 
 _TEXT_STYLES :: [TextRole]TextStyle{
-	.Body = {size = FONT_SIZE_DEFAULT},
+	.Body = {size = DEFAULT_FONT_SIZE},
 	.Small = {size = 16},
 	.Caption = {size = 12},
 	.Title = {size = 28},
-	.Value = {size = FONT_SIZE_DEFAULT},
+	.Value = {size = DEFAULT_FONT_SIZE},
 }
 
 _text_size :: proc(t: ^Theme, role: TextRole) -> f32 {
@@ -296,14 +291,14 @@ ui_set_theme :: proc(ctx: ^UIContext, theme: Theme) {
 		ctx.theme = theme
 		return
 	}
-	ctx.pending_theme = new_clone(theme, _ui_frame_alloc(ctx))
+	ctx.pending_theme = new_clone(theme, ui_frame_allocator(ctx))
 }
 
 ui_theme :: proc(ctx: ^UIContext) -> ^Theme {
 	return ctx.active_theme if ctx.active_theme != nil else &ctx.theme
 }
 
-_ui_frame_alloc :: proc(ctx: ^UIContext) -> mem.Allocator {
+ui_frame_allocator :: proc(ctx: ^UIContext) -> mem.Allocator {
 	return ctx.plugin.host.frame_allocator if (ctx.plugin != nil && ctx.plugin.host != nil) else context.temp_allocator
 }
 
@@ -324,7 +319,7 @@ ui_push_theme_copy :: proc(ctx: ^UIContext) -> ^Theme {
 }
 
 ui_push_theme_value :: proc(ctx: ^UIContext, theme: Theme) -> ^Theme {
-	t := new_clone(theme, _ui_frame_alloc(ctx))
+	t := new_clone(theme, ui_frame_allocator(ctx))
 	_ui_push_theme_ptr(ctx, t)
 	return t
 }
@@ -349,7 +344,7 @@ _ui_pop_theme_scoped :: proc(ctx: ^UIContext) {
 // Applies to the next widget call only, popped when it returns
 ui_set_next_theme :: proc(ctx: ^UIContext) -> ^Theme {
 	if ctx.next.theme == nil {
-		ctx.next.theme = new_clone(ui_theme(ctx)^, _ui_frame_alloc(ctx))
+		ctx.next.theme = new_clone(ui_theme(ctx)^, ui_frame_allocator(ctx))
 		ctx.next_pending = true
 	}
 	return ctx.next.theme
@@ -389,23 +384,19 @@ Retained :: struct #align(16) {
 }
 
 Signal :: struct {
-	key: Id,
+	id: Id,
 	hovered, pressed, released, clicked, double_clicked, right_clicked: bool,
 	dragging: bool,
 	changed: bool,
-	drag_delta: Vec2f, // since press
-	local: Vec2f, // mouse relative to last frame's top left
+	drag_offset: Vec2f, // since press
+	mouse_local: Vec2f, // mouse relative to last frame's top left
 	size: Vec2f, // last frame
-	mods: b.KeyModifierSet,
+	key_mods: b.KeyModifierSet,
 }
 
 PointConstraint :: struct {
 	axis: enum { Both, X, Y },
 	bounds: Maybe(RectF32), // 0..1 space, nil = {0, 0, 1, 1}
-}
-
-PointSignal :: struct {
-	using signal: Signal,
 }
 
 HitRegion :: struct {
@@ -512,7 +503,8 @@ UIContext :: struct {
 	wheel_consumed: bool,
 	last_signal: Signal,
 	last_comp: ^Component, // of last_signal, hit regions attach to it
-	mouse: MouseState,
+	raw_mouse: MouseState, // unzoomed, drained from plugin.input
+	mouse: MouseState, // zoomed design space
 	theme: Theme,
 	active_theme: ^Theme, // nil = theme
 	pending_theme: ^Theme, // committed to ctx.theme at frame end
@@ -563,14 +555,15 @@ _ui_make_key :: proc(ctx: ^UIContext, parent: Id, loc: runtime.Source_Code_Locat
 	return key if key != 0 else 1
 }
 
-ui_salt_key :: proc(key: Id, salt: u64) -> Id {
-	k := _key_mix(key, salt)
+ui_salt_id :: proc(id: Id, salt: u64) -> Id {
+	k := _key_mix(id, salt)
 	return k if k != 0 else 1
 }
 
 _SALT_SCROLL :: 0x2545f4914f6cdd1d
 _SALT_SCROLLBAR :: 0x7f4a7c159e3779b9
 _SALT_VALUE_ANIM :: 0x39c5df57e16e8b05
+_SALT_ANIMATE :: 0x6c62272e07bb0142
 _SALT_METER :: 0xe4b2f5a294e58a4f
 _SALT_LED :: 0xa6f1e3ed1e7c7e09
 _SALT_POPOVER :: 0x517cc1b727220a95
@@ -585,8 +578,8 @@ _ui_push_key_raw :: proc(ctx: ^UIContext, value: u64) {
 	ctx.key_scope_unchecked = ODIN_DEBUG
 }
 
-// Keys what is built until ui_pop_key by value. Use it for lists that filter or reorder
-ui_push_key :: proc(ctx: ^UIContext, value: $T) where intrinsics.type_is_integer(T) || T == string {
+// Keys what is built until ui_pop_id by value. Use it for lists that filter or reorder
+ui_push_id :: proc(ctx: ^UIContext, value: $T) where intrinsics.type_is_integer(T) || intrinsics.type_is_enum(T) || T == string {
 	when T == string {
 		_ui_push_key_raw(ctx, string_hash_u64(value))
 	} else {
@@ -594,19 +587,19 @@ ui_push_key :: proc(ctx: ^UIContext, value: $T) where intrinsics.type_is_integer
 	}
 }
 
-ui_pop_key :: proc(ctx: ^UIContext) {
+ui_pop_id :: proc(ctx: ^UIContext) {
 	assert(ctx.key_depth > 0)
 	ctx.key_depth -= 1
 	ctx.key_scope_unchecked = false
 }
 
-@(deferred_in = _ui_key_end)
-ui_key :: proc(ctx: ^UIContext, value: $T) -> bool where intrinsics.type_is_integer(T) || T == string {
-	ui_push_key(ctx, value)
+@(deferred_in = _ui_id_end)
+ui_id_scoped :: proc(ctx: ^UIContext, value: $T) -> bool where intrinsics.type_is_integer(T) || intrinsics.type_is_enum(T) || T == string {
+	ui_push_id(ctx, value)
 	return true
 }
-_ui_key_end :: proc(ctx: ^UIContext, value: $T) {
-	ui_pop_key(ctx)
+_ui_id_end :: proc(ctx: ^UIContext, value: $T) {
+	ui_pop_id(ctx)
 }
 
 RetainedChunk :: struct {
@@ -659,11 +652,11 @@ _ui_retained_recycle_oldest :: proc(ctx: ^UIContext) -> ^Retained {
 	return oldest
 }
 
-// fresh = new entry, or the key came back holding a different type
-ui_retained :: proc(ctx: ^UIContext, key: Id, $T: typeid) -> (s: ^T, fresh: bool) {
+// fresh = new entry, or the id came back holding a different type
+ui_retained_state :: proc(ctx: ^UIContext, id: Id, $T: typeid) -> (s: ^T, fresh: bool) {
 	#assert(size_of(T) <= RETAINED_PAYLOAD_SIZE)
 	#assert(align_of(T) <= 16)
-	r := _ui_retained_get(ctx, key)
+	r := _ui_retained_get(ctx, id)
 	if r.payload_type != T {
 		r.payload = {}
 		r.payload_type = T
@@ -672,16 +665,16 @@ ui_retained :: proc(ctx: ^UIContext, key: Id, $T: typeid) -> (s: ^T, fresh: bool
 	return (^T)(&r.payload), fresh
 }
 
-// Exponential approach toward target, kept in the retained payload
-ui_animate :: proc(ctx: ^UIContext, key: Id, target: f32, rate: f32 = 14) -> f32 {
-	v, fresh := ui_retained(ctx, key, f32)
+// Exponential approach toward target, salted so it never collides with ui_retained_state on the same id
+ui_animate :: proc(ctx: ^UIContext, id: Id, target: f32, rate: f32 = 14) -> f32 {
+	v, fresh := ui_retained_state(ctx, ui_salt_id(id, _SALT_ANIMATE), f32)
 	if fresh do v^ = target
-	_approach(v, target, rate, ctx.plugin.frame_dt)
+	_approach(v, target, rate, ui_frame_dt(ctx))
 	return v^
 }
 
 // Uses last frame's rect with this frame's mouse, so input lands on the frame it happens
-ui_signal :: proc(ctx: ^UIContext, c: ^Component) -> Signal {
+ui_make_interactive :: proc(ctx: ^UIContext, c: ^Component) -> Signal {
 	c.interactive = true
 	c.retained = _ui_retained_get(ctx, c.id)
 	s := _ui_signal_rect(ctx, c.id, c.retained.rect, c.disabled)
@@ -690,23 +683,23 @@ ui_signal :: proc(ctx: ^UIContext, c: ^Component) -> Signal {
 	return s
 }
 
-_ui_signal_rect :: proc(ctx: ^UIContext, key: Id, rect: RectF32, disabled: bool) -> Signal {
+_ui_signal_rect :: proc(ctx: ^UIContext, id: Id, rect: RectF32, disabled: bool) -> Signal {
 	m := &ctx.mouse
-	s := Signal{key = key, mods = m.modifiers}
-	s.local = m.pos - Vec2f{rect.x, rect.y}
+	s := Signal{id = id, key_mods = m.modifiers}
+	s.mouse_local = m.pos - Vec2f{rect.x, rect.y}
 	s.size = {rect.w, rect.h}
-	s.hovered = ctx.hovered_id == key && !disabled
+	s.hovered = ctx.hovered_id == id && !disabled
 	if s.hovered {
 		s.pressed = .Left in m.pressed
 		s.double_clicked = .Left in m.double_clicked
 		s.right_clicked = .Right in m.pressed
 	}
 	if s.pressed {
-		ctx.active_id = key
+		ctx.active_id = id
 		ctx.drag_start = m.pos
 	}
-	if ctx.active_id == key {
-		s.drag_delta = m.pos - ctx.drag_start
+	if ctx.active_id == id {
+		s.drag_offset = m.pos - ctx.drag_start
 		s.dragging = .Left in m.down && !disabled // disabling mid drag releases
 		if !s.dragging {
 			s.released = true
@@ -717,13 +710,13 @@ _ui_signal_rect :: proc(ctx: ^UIContext, key: Id, rect: RectF32, disabled: bool)
 	return s
 }
 
-// rect is local to the ui_last component, hit tested above it
-ui_hit_region :: proc(ctx: ^UIContext, key: Id, rect: RectF32) -> Signal {
+// rect is local to the ui_last_signal component, hit tested above it
+ui_hit_region :: proc(ctx: ^UIContext, index: Id, rect: RectF32) -> Signal {
 	c := ctx.last_comp
-	assert(c != nil, "hit region needs a widget or ui_signal before it")
-	k := _key_mix(c.id, key)
+	assert(c != nil, "hit region needs a widget or ui_make_interactive before it")
+	k := _key_mix(c.id, index)
 	k = k if k != 0 else 1
-	h := new(HitRegion, _ui_frame_alloc(ctx))
+	h := new(HitRegion, ui_frame_allocator(ctx))
 	h^ = {key = k, rect = rect}
 	if c.regions_tail != nil {
 		c.regions_tail.next = h
@@ -734,47 +727,55 @@ ui_hit_region :: proc(ctx: ^UIContext, key: Id, rect: RectF32) -> Signal {
 	return _ui_signal_rect(ctx, k, _ui_retained_get(ctx, k).rect, c.disabled)
 }
 
-ui_dt :: proc(ctx: ^UIContext) -> f32 {
+ui_frame_dt :: proc(ctx: ^UIContext) -> f32 {
 	return ctx.plugin.frame_dt if ctx.plugin != nil else 0
 }
 
 ui_fmt :: proc(ctx: ^UIContext, format: string, args: ..any) -> string {
-	return fmt.aprintf(format, ..args, allocator = _ui_frame_alloc(ctx))
+	return fmt.aprintf(format, ..args, allocator = ui_frame_allocator(ctx))
 }
 
-// pos is 0..1 across the ui_last component and stays inside it
-ui_drag_point :: proc(ctx: ^UIContext, pos: ^Vec2f, index: int, radius: f32 = 8, c := PointConstraint{}, paint: PaintProc = nil) -> PointSignal {
+// Claims this frame's wheel delta if sig is hovered and allowed to take the wheel
+ui_consume_wheel :: proc(ctx: ^UIContext, sig: Signal) -> Vec2f {
+	if !sig.hovered || ctx.mouse.down != {} || ctx.wheel_scroll_id != 0 || ctx.wheel_consumed do return {}
+	if ctx.mouse.scroll_delta == {} do return {}
+	ctx.wheel_consumed = true
+	return ctx.mouse.scroll_delta
+}
+
+// pos is 0..1 across the ui_last_signal component and stays inside it
+ui_drag_point :: proc(ctx: ^UIContext, pos: ^Vec2f, index: Id, radius: f32 = 8, constraint := PointConstraint{}, paint: PaintProc = nil) -> Signal {
 	comp := ctx.last_comp
-	assert(comp != nil, "drag point needs a widget or ui_signal before it")
+	assert(comp != nil, "drag point needs a widget or ui_make_interactive before it")
 	size := Vec2f{comp.retained.rect.w, comp.retained.rect.h}
-	// salted so it can't share a key with ui_hit_region
-	ps := PointSignal{signal = ui_hit_region(ctx, _key_mix(0x9e3779b97f4a7c15, u64(index)), {})}
+	// salted so it can't share an id with ui_hit_region
+	sig := ui_hit_region(ctx, _key_mix(0x9e3779b97f4a7c15, index), {})
 	h := comp.regions_tail
 	h.circle = true
 	h.normalized = true
 	h.norm_pos = pos^
 	h.radius = radius
-	h.index = index
+	h.index = int(index)
 	h.paint = paint
-	if ps.pressed do ctx.drag_anchor_pos = pos^
-	if ps.dragging && size.x > 0 && size.y > 0 {
-		p := ctx.drag_anchor_pos + ps.drag_delta / size
-		switch c.axis {
+	if sig.pressed do ctx.drag_anchor_pos = pos^
+	if sig.dragging && size.x > 0 && size.y > 0 {
+		p := ctx.drag_anchor_pos + sig.drag_offset / size
+		switch constraint.axis {
 		case .Both:
 		case .X: p.y = ctx.drag_anchor_pos.y
 		case .Y: p.x = ctx.drag_anchor_pos.x
 		}
-		bounds := c.bounds.? or_else RectF32{0, 0, 1, 1}
+		bounds := constraint.bounds.? or_else RectF32{0, 0, 1, 1}
 		p = {clamp(p.x, bounds.x, bounds.x + bounds.w), clamp(p.y, bounds.y, bounds.y + bounds.h)}
-		ps.changed = p != pos^
+		sig.changed = p != pos^
 		pos^ = p
 		h.norm_pos = p
 	}
-	return ps
+	return sig
 }
 
 // Signal of the last widget, for widgets that return something else
-ui_last :: proc(ctx: ^UIContext) -> Signal {
+ui_last_signal :: proc(ctx: ^UIContext) -> Signal {
 	return ctx.last_signal
 }
 
@@ -851,37 +852,37 @@ _ui_set_editing :: proc(ctx: ^UIContext, on: bool) {
 }
 
 // the widget handles Enter and Escape
-ui_edit_begin :: proc(ctx: ^UIContext, key: Id) {
+ui_keyboard_grab :: proc(ctx: ^UIContext, id: Id) {
 	if ctx.edit_key == 0 do _ui_set_editing(ctx, true)
-	ctx.edit_key = key
+	ctx.edit_key = id
 	ctx.edit_seen = true
 }
 
-ui_edit_end :: proc(ctx: ^UIContext) {
+ui_keyboard_release :: proc(ctx: ^UIContext) {
 	if ctx.edit_key != 0 do _ui_set_editing(ctx, false)
 	ctx.edit_key = 0
 }
 
-// call every frame or the edit ends
-ui_editing :: proc(ctx: ^UIContext, key: Id) -> bool {
-	if key == 0 || ctx.edit_key != key do return false
+// call every frame or the grab ends
+ui_keyboard_held :: proc(ctx: ^UIContext, id: Id) -> bool {
+	if id == 0 || ctx.edit_key != id do return false
 	ctx.edit_seen = true
 	return true
 }
 
-// false unless editing
+// false unless keyboard is grabbed
 ui_key_pressed :: proc(ctx: ^UIContext, k: Key) -> bool {
 	return ctx.edit_key != 0 && k in ctx.keys.pressed
 }
 
-ui_text_input :: proc(ctx: ^UIContext) -> string {
+ui_keyboard_text :: proc(ctx: ^UIContext) -> string {
 	if ctx.edit_key == 0 do return ""
 	return string(ctx.keys.text[:ctx.keys.text_len])
 }
 
 _ui_update_edit :: proc(ctx: ^UIContext) {
 	clicked_away := (.Left in ctx.mouse.pressed || .Right in ctx.mouse.pressed) && !_ui_is_descendant(ctx, ctx.hit_id, ctx.edit_key)
-	if ctx.edit_key != 0 && (clicked_away || ctx.keys.focus_lost || !ctx.edit_seen) do ui_edit_end(ctx)
+	if ctx.edit_key != 0 && (clicked_away || ctx.keys.focus_lost || !ctx.edit_seen) do ui_keyboard_release(ctx)
 	ctx.edit_seen = false
 }
 
@@ -976,7 +977,7 @@ _ui_alloc_component :: proc(ctx: ^UIContext) -> ^Component {
 	}
 	chunk := ctx.current_chunk
 	if chunk.count >= UI_CHUNK_SIZE {
-		next := new(UIComponentChunk, _ui_frame_alloc(ctx))
+		next := new(UIComponentChunk, ui_frame_allocator(ctx))
 		chunk.next = next
 		ctx.current_chunk = next
 		chunk = next
@@ -1003,6 +1004,7 @@ ui_open_component :: proc(ctx: ^UIContext, loc := #caller_location) -> ^Componen
 	assert(ctx.override_count < UI_MAX_DEPTH)
 	comp := _ui_alloc_component(ctx)
 	if ctx.next.theme != nil do _ui_push_theme_ptr(ctx, ctx.next.theme)
+	if f, ok := ctx.next.float.?; ok && f.anchor_to_last do comp.float_anchor = ctx.last_comp
 	comp.theme = ctx.active_theme
 	comp.disabled = ctx.disabled_depth > 0
 	parent := ctx.current_component
@@ -1118,13 +1120,13 @@ _ui_drain_input :: proc(q: ^b.InputQueue, mouse: ^MouseState, keys: ^KeyState) {
 }
 
 ui_frame_begin :: proc(ctx: ^UIContext) {
-	_ui_drain_input(&ctx.plugin.input, &ctx.plugin.mouse, &ctx.plugin.keys)
+	_ui_drain_input(&ctx.plugin.input, &ctx.raw_mouse, &ctx.plugin.keys)
 	zoom := ui_zoom(ctx.plugin)
-	ctx.mouse = ctx.plugin.mouse
+	ctx.mouse = ctx.raw_mouse
 	ctx.mouse.pos /= zoom
 	ctx.mouse.scroll_delta /= zoom
 	ctx.keys = ctx.plugin.keys
-	ctx.now += f64(ui_dt(ctx))
+	ctx.now += f64(ui_frame_dt(ctx))
 	ctx.hover_help = ""
 	_ui_param_edit_expire(ctx)
 	_ui_update_wheel_lock(ctx)
@@ -1136,7 +1138,7 @@ ui_frame_begin :: proc(ctx: ^UIContext) {
 	ctx.current_chunk = &ctx.first_chunk
 	ctx.component_count = 0
 	ctx.key_depth = 0
-	ctx.site_counts = make(map[Id]u32, 256, _ui_frame_alloc(ctx))
+	ctx.site_counts = make(map[Id]u32, 256, ui_frame_allocator(ctx))
 	ctx.override_count = 0
 	ctx.theme_depth = 0
 	ctx.active_theme = nil
@@ -1162,7 +1164,7 @@ _ui_set_root_size :: proc(ctx: ^UIContext, w, h: f32) {
 ui_frame_end :: proc(ctx: ^UIContext) {
 	assert(!ctx.next_pending, "ui_set_next_* override set with no component opened after it")
 	assert(ctx.override_count == 0, "component left open at frame end")
-	assert(ctx.key_depth == 0, "ui_push_key without ui_pop_key")
+	assert(ctx.key_depth == 0, "ui_push_id without ui_pop_id")
 	assert(ctx.theme_depth == 0, "ui_push_theme without ui_pop_theme")
 	assert(ctx.disabled_depth == 0, "ui_disabled_scoped left unbalanced")
 	_ui_layout_components(ctx)
@@ -1186,7 +1188,7 @@ _ui_hit_test :: proc(ctx: ^UIContext) {
 	scroll_z: [Axis]u32
 	for ch := ctx.retained_chunks; ch != nil; ch = ch.next do for &r in ch.pool[:ch.count] {
 		if r.z == 0 || r.clip.w <= 0 || r.clip.h <= 0 do continue
-		if !collide_vec2_rect(ctx.mouse.pos, r.rect) || !collide_vec2_rect(ctx.mouse.pos, r.clip) do continue
+		if !rect_contains(r.rect, ctx.mouse.pos) || !rect_contains(r.clip, ctx.mouse.pos) do continue
 		if r.circle {
 			rad := r.rect.w * 0.5
 			d := ctx.mouse.pos - Vec2f{r.rect.x + rad, r.rect.y + rad}
@@ -1594,10 +1596,10 @@ _test_cond_sibling :: proc(ctx: ^UIContext, cond: bool) -> Id {
 _test_row :: proc(ctx: ^UIContext, items: []int, keyed: bool) -> (ids: [4]Id) {
 	_test_init_ctx(ctx)
 	for v, i in items {
-		if keyed do ui_push_key(ctx, v)
+		if keyed do ui_push_id(ctx, v)
 		ids[i] = ui_open_component(ctx).id
 		ui_close_component(ctx)
-		if keyed do ui_pop_key(ctx)
+		if keyed do ui_pop_id(ctx)
 	}
 	return
 }
@@ -1626,12 +1628,12 @@ when ODIN_DEBUG {
 			(^int)(data)^ += 1
 		}, data = &warnings, lowest_level = .Warning}
 		for v in ([?]int{1, 2, 1, 1}) {
-			if ui_key(&ctx, v) {
+			if ui_id_scoped(&ctx, v) {
 				for _ in 0 ..< 2 do _test_leaf(&ctx, ui_fixed(1), ui_fixed(1))
 			}
 		}
 		_ui_push_key_raw(&ctx, 7)
-		ui_pop_key(&ctx)
+		ui_pop_id(&ctx)
 		_test_leaf(&ctx, ui_fixed(1), ui_fixed(1))
 		context.logger = test_logger
 		testing.expect_value(t, warnings, 2)
@@ -1643,12 +1645,12 @@ test_retained_payload_and_recycling :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
 	ctx: UIContext
 	ctx.frame_counter = 1
-	s, fresh := ui_retained(&ctx, 1, [2]f32)
+	s, fresh := ui_retained_state(&ctx, 1, [2]f32)
 	testing.expect(t, fresh, "new entry is fresh")
 	s[0] = 5
-	s, fresh = ui_retained(&ctx, 1, [2]f32)
+	s, fresh = ui_retained_state(&ctx, 1, [2]f32)
 	testing.expect(t, !fresh && s[0] == 5, "payload kept")
-	_, fresh = ui_retained(&ctx, 1, f32)
+	_, fresh = ui_retained_state(&ctx, 1, f32)
 	testing.expect(t, fresh, "type change resets the payload")
 
 	first := _ui_retained_get(&ctx, 1)
@@ -1677,11 +1679,14 @@ test_salted_keys_keep_internal_state :: proc(t: ^testing.T) {
 	_test_init_ctx(&ctx)
 	ui_led(&ctx, true)
 	id := ctx.root.last_child.id
-	user, _ := ui_retained(&ctx, id, [4]u64)
+	user, _ := ui_retained_state(&ctx, id, [4]u64)
 	user^ = max(u64)
-	v, fresh := ui_retained(&ctx, ui_salt_key(id, _SALT_LED), f32)
-	testing.expect(t, !fresh && v^ == 1, "led state survives ui_retained on its own key")
-	testing.expect(t, ui_salt_key(id, 1) != ui_salt_key(id, 2) && ui_salt_key(id, 1) != id, "salts give distinct keys")
+	_ = ui_animate(&ctx, id, 1)
+	user2, user_fresh := ui_retained_state(&ctx, id, [4]u64)
+	testing.expect(t, !user_fresh && user2^ == max(u64), "ui_animate does not collide with ui_retained_state on the same id")
+	v, fresh := ui_retained_state(&ctx, ui_salt_id(id, _SALT_LED), f32)
+	testing.expect(t, !fresh && v^ == 1, "led state survives ui_retained_state on its own id")
+	testing.expect(t, ui_salt_id(id, 1) != ui_salt_id(id, 2) && ui_salt_id(id, 1) != id, "salts give distinct ids")
 }
 
 _test_signal_frame :: proc(ctx: ^UIContext, mouse: MouseState) -> Signal {
@@ -1689,7 +1694,7 @@ _test_signal_frame :: proc(ctx: ^UIContext, mouse: MouseState) -> Signal {
 	_ui_hit_test(ctx)
 	_test_init_ctx(ctx)
 	c := ui_open_component(ctx)
-	s := ui_signal(ctx, c)
+	s := ui_make_interactive(ctx, c)
 	ui_close_component(ctx)
 	c.retained.rect = {10, 10, 20, 20}
 	c.retained.clip = ctx.root.calc_bounds
@@ -1707,7 +1712,7 @@ test_signal_click_lands_on_its_frame :: proc(t: ^testing.T) {
 	testing.expect(t, s.hovered && s.pressed && s.dragging && !s.clicked, "press")
 	s = _test_signal_frame(&ctx, {pos = {18, 12}, released = {.Left}})
 	testing.expect(t, s.released && s.clicked, "release over it clicks")
-	testing.expect_value(t, s.drag_delta, Vec2f{3, -3})
+	testing.expect_value(t, s.drag_offset, Vec2f{3, -3})
 	testing.expect_value(t, ctx.active_id, 0)
 
 	blocker := _ui_retained_get(&ctx, 99)
@@ -1734,12 +1739,12 @@ test_hit_test_scroll_hover_and_drag_owner :: proc(t: ^testing.T) {
 	testing.expect_value(t, ctx.hovered_id, 2)
 }
 
-_test_region_frame :: proc(ctx: ^UIContext, mouse: MouseState, pos: ^Vec2f, constraint := PointConstraint{}, paint: PaintProc = nil) -> (canvas: Signal, point: PointSignal) {
+_test_region_frame :: proc(ctx: ^UIContext, mouse: MouseState, pos: ^Vec2f, constraint := PointConstraint{}, paint: PaintProc = nil) -> (canvas: Signal, point: Signal) {
 	ctx.mouse = mouse
 	_ui_hit_test(ctx)
 	_test_init_ctx(ctx)
 	c := _test_open_comp(ctx, ui_fixed(100), ui_fixed(100))
-	canvas = ui_signal(ctx, c)
+	canvas = ui_make_interactive(ctx, c)
 	_test_close_comp(ctx)
 	point = ui_drag_point(ctx, pos, 0, 10, constraint, paint)
 	_ui_layout_components(ctx)
@@ -1758,7 +1763,7 @@ test_drag_point_sits_above_its_canvas :: proc(t: ^testing.T) {
 	_test_region_frame(&ctx, {}, &pos)
 	c, p := _test_region_frame(&ctx, {pos = {50, 50}}, &pos)
 	testing.expect(t, p.hovered && !c.hovered, "point takes hover after one frame")
-	testing.expect(t, ctx.retained_map[p.key].hover_t > 0, "point hover animates")
+	testing.expect(t, ctx.retained_map[p.id].hover_t > 0, "point hover animates")
 	c, p = _test_region_frame(&ctx, {pos = {58, 58}}, &pos)
 	testing.expect(t, !p.hovered && c.hovered, "circular hit test excludes bounding box corner")
 	c, p = _test_region_frame(&ctx, {pos = {10, 10}}, &pos)
@@ -1767,7 +1772,7 @@ test_drag_point_sits_above_its_canvas :: proc(t: ^testing.T) {
 	_test_region_frame(&ctx, {pos = {52, 50}}, &pos)
 	_, p = _test_region_frame(&ctx, {pos = {52, 50}, down = {.Left}, pressed = {.Left}}, &pos)
 	testing.expect(t, p.pressed && p.dragging && !p.changed, "press grabs without a jump")
-	testing.expect(t, ctx.retained_map[p.key].active_t > 0, "point active animates")
+	testing.expect(t, ctx.retained_map[p.id].active_t > 0, "point active animates")
 	_, p = _test_region_frame(&ctx, {pos = {72, 30}, down = {.Left}}, &pos)
 	testing.expect(t, p.changed && _approx(pos.x, 0.7) && _approx(pos.y, 0.3), "moves by the delta")
 	_test_region_frame(&ctx, {pos = {300, -100}, down = {.Left}}, &pos)
@@ -1825,7 +1830,7 @@ test_painter_params_and_next_paint_user :: proc(t: ^testing.T) {
 
 	plug := PluginController{frame_dt = 0.016}
 	ctx := UIContext{plugin = &plug}
-	testing.expect_value(t, ui_dt(&ctx), f32(0.016))
+	testing.expect_value(t, ui_frame_dt(&ctx), f32(0.016))
 	testing.expect_value(t, ui_fmt(&ctx, "v=%d", 42), "v=42")
 
 	outer_val, inner_val := 1, 2
@@ -1847,33 +1852,33 @@ test_edit_reads_keys_until_it_ends :: proc(t: ^testing.T) {
 	ctx: UIContext
 	ctx.keys.pressed = {.Enter}
 	ctx.keys.text_len = copy(ctx.keys.text[:], "ab")
-	testing.expect(t, !ui_key_pressed(&ctx, .Enter) && ui_text_input(&ctx) == "", "nothing editing")
-	ui_edit_begin(&ctx, 7)
-	testing.expect(t, ui_key_pressed(&ctx, .Enter) && ui_text_input(&ctx) == "ab", "editing")
+	testing.expect(t, !ui_key_pressed(&ctx, .Enter) && ui_keyboard_text(&ctx) == "", "nothing grabbed")
+	ui_keyboard_grab(&ctx, 7)
+	testing.expect(t, ui_key_pressed(&ctx, .Enter) && ui_keyboard_text(&ctx) == "ab", "grabbed")
 
 	_ui_update_edit(&ctx)
-	testing.expect(t, ui_editing(&ctx, 7) && !ui_editing(&ctx, 8), "kept while its widget asks")
+	testing.expect(t, ui_keyboard_held(&ctx, 7) && !ui_keyboard_held(&ctx, 8), "kept while its widget asks")
 	ctx.hit_id = 7
 	ctx.mouse.pressed = {.Left}
 	_ui_update_edit(&ctx)
-	testing.expect(t, ui_editing(&ctx, 7), "a click on it keeps it")
+	testing.expect(t, ui_keyboard_held(&ctx, 7), "a click on it keeps it")
 	_ui_retained_get(&ctx, 9).parent = 7
 	ctx.hit_id = 9
 	_ui_update_edit(&ctx)
-	testing.expect(t, ui_editing(&ctx, 7), "a click inside its subtree keeps it")
+	testing.expect(t, ui_keyboard_held(&ctx, 7), "a click inside its subtree keeps it")
 	ctx.hit_id = 0
 	ctx.mouse.pressed = {.Right}
 	_ui_update_edit(&ctx)
 	testing.expect_value(t, ctx.edit_key, 0)
 
-	ui_edit_begin(&ctx, 7)
+	ui_keyboard_grab(&ctx, 7)
 	ctx.mouse = {}
 	ctx.keys.focus_lost = true
 	_ui_update_edit(&ctx)
 	testing.expect_value(t, ctx.edit_key, 0)
 	ctx.keys = {}
 
-	ui_edit_begin(&ctx, 7)
+	ui_keyboard_grab(&ctx, 7)
 	ctx.mouse = {}
 	_ui_update_edit(&ctx)
 	_ui_update_edit(&ctx)
@@ -2035,11 +2040,11 @@ test_detached_component_clears_hitbox_immediately :: proc(t: ^testing.T) {
 		ctx.frame_counter += 1
 		_test_init_ctx(ctx)
 		behind := _test_open_comp(ctx, ui_fixed(100), ui_fixed(100))
-		ui_signal(ctx, behind)
+		ui_make_interactive(ctx, behind)
 		behind_id = behind.id
 		overlay := _test_open_comp(ctx, ui_fixed(100), ui_fixed(100))
 		overlay.floating = true
-		ui_signal(ctx, overlay)
+		ui_make_interactive(ctx, overlay)
 		overlay_id = overlay.id
 		_test_close_comp(ctx)
 		if detach {

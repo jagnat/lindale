@@ -326,6 +326,12 @@ ui_set_next_h :: proc(ctx: ^UIContext, sizing: AxisSizing) {
 	ctx.next_pending = true
 }
 
+ui_set_next_size :: proc(ctx: ^UIContext, w, h: AxisSizing) {
+	ctx.next.w = w
+	ctx.next.h = h
+	ctx.next_pending = true
+}
+
 // cross axis only
 ui_set_next_align_x :: proc(ctx: ^UIContext, align: AlignX) {
 	ctx.next.align_x = align
@@ -348,11 +354,12 @@ ui_set_next_paint_user_ptr :: proc(ctx: ^UIContext, user: rawptr) {
 }
 
 // Copies col_sizes, since a literal there may not live until layout at frame end
-_ui_set_layout :: proc(ctx: ^UIContext, c: ^Component, layout: Layout) {
+ui_set_layout :: proc(ctx: ^UIContext, c: ^Component, layout: Layout) {
 	l := layout
+	if l.dir == .Auto do l.dir = .Horizontal
 	l.col_sizes = nil
 	if len(layout.col_sizes) > 0 {
-		l.col_sizes = make([]AxisSizing, len(layout.col_sizes), _ui_frame_alloc(ctx))
+		l.col_sizes = make([]AxisSizing, len(layout.col_sizes), ui_frame_allocator(ctx))
 		copy(l.col_sizes, layout.col_sizes)
 	}
 	c.layout = l
@@ -360,9 +367,9 @@ _ui_set_layout :: proc(ctx: ^UIContext, c: ^Component, layout: Layout) {
 
 // invisible
 @(deferred_in = _ui_panel_close)
-ui_panel :: proc(ctx: ^UIContext, layout: Layout, loc := #caller_location) -> bool {
+ui_panel :: proc(ctx: ^UIContext, layout: Layout = {}, loc := #caller_location) -> bool {
 	comp := ui_open_component(ctx, loc)
-	_ui_set_layout(ctx, comp, layout)
+	ui_set_layout(ctx, comp, layout)
 	return true
 }
 _ui_panel_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Source_Code_Location) {
@@ -371,9 +378,9 @@ _ui_panel_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Source_Cod
 
 // draws the theme panel background
 @(deferred_in = _ui_box_close)
-ui_box :: proc(ctx: ^UIContext, layout: Layout, loc := #caller_location) -> bool {
+ui_box :: proc(ctx: ^UIContext, layout: Layout = {}, loc := #caller_location) -> bool {
 	comp := ui_open_component(ctx, loc)
-	_ui_set_layout(ctx, comp, layout)
+	ui_set_layout(ctx, comp, layout)
 	ui_set_painter(comp, &ui_theme(ctx).panel, paint_panel)
 	return true
 }
@@ -394,7 +401,7 @@ ui_spacer :: proc {ui_spacer_grow, ui_spacer_fixed}
 
 _ui_spacer_on_main_axis :: proc(ctx: ^UIContext, sizing: AxisSizing, loc := #caller_location) {
 	comp := ui_open_component(ctx, loc)
-	if comp.parent.layout.dir == .Horizontal {
+	if comp.parent.layout.dir == .Horizontal || comp.parent.layout.dir == .Auto {
 		comp.layout.w = sizing
 	} else {
 		comp.layout.h = sizing
@@ -406,7 +413,7 @@ ui_separator :: proc(ctx: ^UIContext, loc := #caller_location) {
 	comp := ui_open_component(ctx, loc)
 	t := ui_theme(ctx)
 	thick := ui_fixed(math.max(t.stroke, 1))
-	if comp.parent.layout.dir == .Horizontal {
+	if comp.parent.layout.dir == .Horizontal || comp.parent.layout.dir == .Auto {
 		comp.layout.w, comp.layout.h = thick, ui_grow()
 	} else {
 		comp.layout.w, comp.layout.h = ui_grow(), thick
@@ -417,7 +424,7 @@ ui_separator :: proc(ctx: ^UIContext, loc := #caller_location) {
 
 // a box with a title, w and h size the box and the rest lays out its content
 @(deferred_in = _ui_section_close)
-ui_section :: proc(ctx: ^UIContext, title: string, layout: Layout, loc := #caller_location) -> bool {
+ui_section :: proc(ctx: ^UIContext, title: string, layout: Layout = {}, loc := #caller_location) -> bool {
 	box := ui_open_component(ctx, loc)
 	t := ui_theme(ctx)
 	size := _text_size(t, .Small)
@@ -427,8 +434,9 @@ ui_section :: proc(ctx: ^UIContext, title: string, layout: Layout, loc := #calle
 	ui_set_painter(box, &t.section, paint_section)
 	content := ui_open_component(ctx)
 	l := layout
+	if l.dir == .Auto do l.dir = .Vertical
 	l.w, l.h = ui_grow(), ui_grow()
-	_ui_set_layout(ctx, content, l)
+	ui_set_layout(ctx, content, l)
 	return true
 }
 _ui_section_close :: proc(ctx: ^UIContext, title: string, layout: Layout, loc: runtime.Source_Code_Location) {
@@ -447,7 +455,7 @@ ui_tabs :: proc(ctx: ^UIContext, page: ^int, labels: []string, layout: Layout = 
 	size := _text_size(t, t.text_role)
 	for label, i in labels {
 		tab := ui_open_component(ctx)
-		if ui_signal(ctx, tab).clicked do page^ = i
+		if ui_make_interactive(ctx, tab).clicked do page^ = i
 		tab.layout.w = ui_fixed(draw_measure_text(ctx.plugin.draw, label, size).x + t.pad * 2)
 		tab.layout.h = ui_fixed(t.control_h)
 		tab.paint_args = {text = label, text_size = size, index = i, count = len(labels)}
@@ -460,7 +468,7 @@ ui_tabs :: proc(ctx: ^UIContext, page: ^int, labels: []string, layout: Layout = 
 	l := layout
 	l.w, l.h = ui_grow(), ui_grow()
 	l.padding = {l.padding.left + t.pad, l.padding.top + t.pad, l.padding.right + t.pad, l.padding.bottom + t.pad}
-	_ui_set_layout(ctx, box, l)
+	ui_set_layout(ctx, box, l)
 	ui_set_painter(box, &t.panel, paint_panel)
 	return true
 }
@@ -472,19 +480,20 @@ _ui_tabs_close :: proc(ctx: ^UIContext, page: ^int, labels: []string, layout: La
 // w and h size the area, the rest lays out the content. Scrolls Y when layout.scroll is empty
 // A fit axis grows with the content up to its max, then scrolls
 @(deferred_in = _ui_scroll_area_close)
-ui_scroll_area :: proc(ctx: ^UIContext, layout: Layout, loc := #caller_location) -> bool {
+ui_scroll_area :: proc(ctx: ^UIContext, layout: Layout = {}, loc := #caller_location) -> bool {
 	area := ui_open_component(ctx, loc)
 	area.layout = {dir = .Stack, w = layout.w, h = layout.h}
 	content := ui_open_component(ctx)
 	l := layout
+	if l.dir == .Auto do l.dir = .Vertical
 	if l.scroll == {} do l.scroll = {.Y}
 	if l.w.type != .Fit do l.w = ui_grow()
 	if l.h.type != .Fit do l.h = ui_grow()
-	_ui_set_layout(ctx, content, l)
+	ui_set_layout(ctx, content, l)
 	// before the content, so a list builds the rows the bar scrolled to
 	s := _ui_scroll_state(ctx, content.id)
 	disabled := area.disabled
-	for a in l.scroll do _ui_scrollbar_drag(ctx, ui_salt_key(area.id, _SALT_SCROLLBAR + u64(a)), s, a, disabled)
+	for a in l.scroll do _ui_scrollbar_drag(ctx, ui_salt_id(area.id, _SALT_SCROLLBAR + u64(a)), s, a, disabled)
 	return true
 }
 _ui_scroll_area_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Source_Code_Location) {
@@ -498,7 +507,7 @@ _ui_scroll_area_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Sour
 		i := int(a)
 		if s.content[i] <= s.view[i] do continue
 		bar := ui_open_component(ctx)
-		bar.id = ui_salt_key(area.id, _SALT_SCROLLBAR + u64(a))
+		bar.id = ui_salt_id(area.id, _SALT_SCROLLBAR + u64(a))
 		bar.interactive = true
 		bar.retained = _ui_retained_get(ctx, bar.id)
 		if a == .Y {
@@ -530,11 +539,11 @@ _ui_scrollbar_drag :: proc(ctx: ^UIContext, key: Id, s: ^ScrollState, a: Axis, d
 	travel := track - length
 	if travel <= 0 do return
 	if sig.pressed {
-		at := sig.local[i]
+		at := sig.mouse_local[i]
 		if at < pos || at > pos + length do s.offset[i] = clamp((at - length / 2) / travel, 0, 1) * range
 		ctx.drag_anchor_pos[i] = s.offset[i]
 	}
-	if sig.dragging do s.offset[i] = clamp(ctx.drag_anchor_pos[i] + sig.drag_delta[i] * range / travel, 0, range)
+	if sig.dragging do s.offset[i] = clamp(ctx.drag_anchor_pos[i] + sig.drag_offset[i] * range / travel, 0, range)
 }
 
 // thumb covering lo..hi of the content
@@ -566,9 +575,9 @@ ui_list_visible :: proc(ctx: ^UIContext, count: int, row_h: f32) -> (first, last
 }
 
 // grows on both axes by default, paint gets user as p.user
-ui_canvas :: proc(ctx: ^UIContext, paint: PaintProc, user: rawptr, loc := #caller_location) -> Signal {
+ui_canvas :: proc(ctx: ^UIContext, paint: PaintProc, user: rawptr = nil, loc := #caller_location) -> Signal {
 	comp := ui_open_component(ctx, loc)
-	sig := ui_signal(ctx, comp)
+	sig := ui_make_interactive(ctx, comp)
 	comp.paint = paint
 	comp.paint_args.user = user
 	comp.layout.clip = true
@@ -594,7 +603,7 @@ ui_label :: proc(ctx: ^UIContext, text: string, role := TextRole.Body, text_alig
 // icon takes the text color
 ui_button :: proc(ctx: ^UIContext, label: string, icon := Icon{}, loc := #caller_location) -> bool {
 	comp := ui_open_component(ctx, loc)
-	sig := ui_signal(ctx, comp)
+	sig := ui_make_interactive(ctx, comp)
 	_ui_button_content(ctx, comp, label, icon)
 	ui_set_painter(comp, &ui_theme(ctx).button, paint_button)
 	ui_close_component(ctx)
@@ -605,7 +614,7 @@ _ui_button_content :: proc(ctx: ^UIContext, comp: ^Component, label: string, ico
 	t := ui_theme(ctx)
 	size := _text_size(t, t.text_role)
 	text_size := draw_measure_text(ctx.plugin.draw, label, size)
-	ascent, descent, _ := font_get_vertical_metrics(&ctx.plugin.draw.font_state, size)
+	ascent, descent, _ := _font_get_vertical_metrics(&ctx.plugin.draw.font_state, size)
 	content := Vec2f{text_size.x, ascent - descent if label != "" else 0}
 	if icon.image != 0 {
 		isz := icon_size(ctx.plugin, icon)
@@ -622,11 +631,11 @@ ui_momentary_button :: proc{ui_momentary_button_label, ui_momentary_button_param
 // on while held, no binding
 ui_momentary_button_label :: proc(ctx: ^UIContext, label: string, icon := Icon{}, loc := #caller_location) -> (held: bool) {
 	comp := ui_open_component(ctx, loc)
-	sig := ui_signal(ctx, comp)
+	sig := ui_make_interactive(ctx, comp)
 	held = sig.dragging || sig.pressed
 	_ui_button_content(ctx, comp, label, icon)
 	comp.paint_args.value = 1 if held else 0
-	comp.paint_args.value_t = ui_animate(ctx, ui_salt_key(comp.id, _SALT_VALUE_ANIM), comp.paint_args.value, 18)
+	comp.paint_args.value_t = ui_animate(ctx, ui_salt_id(comp.id, _SALT_VALUE_ANIM), comp.paint_args.value, 18)
 	ui_set_painter(comp, &ui_theme(ctx).button, paint_momentary)
 	ui_close_component(ctx)
 	return
@@ -635,7 +644,7 @@ ui_momentary_button_label :: proc(ctx: ^UIContext, label: string, icon := Icon{}
 ui_momentary_button_param :: proc(ctx: ^UIContext, param: $P, label := "", icon := Icon{}, loc := #caller_location) -> (held: bool) where intrinsics.type_is_enum(P) || P == ParamIndex {
 	idx := ParamIndex(param)
 	_ui_push_key_raw(ctx, u64(idx))
-	defer ui_pop_key(ctx)
+	defer ui_pop_id(ctx)
 	lbl := label if label != "" else param_desc(ctx.plugin, idx).name
 	return ui_momentary_button_binding(ctx, bind_param(ctx.plugin, idx), lbl, icon, loc)
 }
@@ -643,7 +652,7 @@ ui_momentary_button_param :: proc(ctx: ^UIContext, param: $P, label := "", icon 
 ui_momentary_button_binding :: proc(ctx: ^UIContext, bind: Binding, label := "", icon := Icon{}, loc := #caller_location) -> (held: bool) {
 	b_val := bind
 	comp := ui_open_component(ctx, loc)
-	sig := ui_signal(ctx, comp)
+	sig := ui_make_interactive(ctx, comp)
 	if sig.hovered || sig.dragging {
 		if p, ok := b_val.param.?; ok && ctx.plugin != nil {
 			if desc := param_desc(ctx.plugin, p); desc.description != "" do ctx.hover_help = desc.description
@@ -653,7 +662,7 @@ ui_momentary_button_binding :: proc(ctx: ^UIContext, bind: Binding, label := "",
 		held = sig.dragging || sig.pressed
 		if sig.pressed {
 			if p, ok := b_val.param.?; ok {
-				_ui_param_edit_begin(ctx, p, sig.key, reset_to_zero = true)
+				_ui_param_edit_begin(ctx, p, sig.id, reset_to_zero = true)
 				b_val.set(&b_val, 1)
 			} else {
 				if b_val.begin != nil do b_val.begin(&b_val)
@@ -662,7 +671,7 @@ ui_momentary_button_binding :: proc(ctx: ^UIContext, bind: Binding, label := "",
 		}
 		if sig.released {
 			if _, ok := b_val.param.?; ok {
-				_ui_param_edit_end_owner(ctx, sig.key)
+				_ui_param_edit_end_owner(ctx, sig.id)
 			} else {
 				b_val.set(&b_val, 0)
 				if b_val.end != nil do b_val.end(&b_val)
@@ -672,7 +681,7 @@ ui_momentary_button_binding :: proc(ctx: ^UIContext, bind: Binding, label := "",
 	_ui_button_content(ctx, comp, label, icon)
 	if b_val.read_only do comp.paint_args.state += {.ReadOnly}
 	comp.paint_args.value = 1 if held else 0
-	comp.paint_args.value_t = ui_animate(ctx, ui_salt_key(comp.id, _SALT_VALUE_ANIM), comp.paint_args.value, 18)
+	comp.paint_args.value_t = ui_animate(ctx, ui_salt_id(comp.id, _SALT_VALUE_ANIM), comp.paint_args.value, 18)
 	ui_set_painter(comp, &ui_theme(ctx).button, paint_momentary)
 	ui_close_component(ctx)
 	return
@@ -681,7 +690,7 @@ ui_momentary_button_binding :: proc(ctx: ^UIContext, bind: Binding, label := "",
 // selected only changes the look
 ui_selectable :: proc(ctx: ^UIContext, label: string, selected: bool, loc := #caller_location) -> (clicked: bool) {
 	comp := ui_open_component(ctx, loc)
-	clicked = ui_signal(ctx, comp).clicked
+	clicked = ui_make_interactive(ctx, comp).clicked
 	t := ui_theme(ctx)
 	size := _text_size(t, t.text_role)
 	comp.layout.w = ui_fixed(draw_measure_text(ctx.plugin.draw, label, size).x + t.pad * 2)
@@ -777,7 +786,7 @@ ui_slider :: proc{ui_slider_param, ui_slider_binding}
 ui_slider_param :: proc(ctx: ^UIContext, param: $P, orientation := Orientation.Vertical, label := "", loc := #caller_location) -> (changed: bool) where intrinsics.type_is_enum(P) || P == ParamIndex {
 	idx := ParamIndex(param)
 	_ui_push_key_raw(ctx, u64(idx))
-	defer ui_pop_key(ctx)
+	defer ui_pop_id(ctx)
 	return ui_slider_binding(ctx, bind_param(ctx.plugin, idx), orientation, label, loc)
 }
 
@@ -788,7 +797,7 @@ ui_slider_binding :: proc(ctx: ^UIContext, bind: Binding, orientation := Orienta
 	wh := Maybe(AxisSizing)(ui_grow()) if orientation == .Vertical else nil
 	d := _ui_decor_begin(ctx, &b_val, label, def_lpos, true, true, false, ww, wh, loc)
 	comp := ui_open_component(ctx, loc)
-	sig := ui_signal(ctx, comp)
+	sig := ui_make_interactive(ctx, comp)
 	t := ui_theme(ctx)
 	thumb_w := _painter_size(&t.slider, DEFAULT_THEME.slider.size).x
 	changed = ui_edit_value(ctx, sig, &b_val, {orientation = orientation, mode = .Absolute, inset = thumb_w * 0.5})
@@ -824,10 +833,10 @@ ContextMenuState :: struct {
 
 // Floating panel anchored to the last widget, closes on outside click or Escape
 @(deferred_in_out = _ui_popover_close)
-ui_popover :: proc(ctx: ^UIContext, open: ^bool, placement := FloatPlacement{anchor = .OutsideBottom, flip = true}, layout := Layout{dir = .Vertical}, loc := #caller_location) -> bool {
+ui_popover :: proc(ctx: ^UIContext, open: ^bool, placement := FloatPlacement{side = .OutsideBottom}, layout := Layout{}, loc := #caller_location) -> bool {
 	anchor := ctx.last_comp
 	anchor_id := anchor.id if anchor != nil else _ui_make_key(ctx, ctx.current_component.id, loc)
-	st, _ := ui_retained(ctx, ui_salt_key(anchor_id, _SALT_POPOVER), PopoverState)
+	st, _ := ui_retained_state(ctx, ui_salt_id(anchor_id, _SALT_POPOVER), PopoverState)
 	if !open^ || (anchor != nil && anchor.disabled) {
 		_ui_popup_close(ctx, anchor_id)
 		open^ = false
@@ -849,9 +858,12 @@ ui_popover :: proc(ctx: ^UIContext, open: ^bool, placement := FloatPlacement{anc
 	t := ui_theme(ctx)
 	ui_set_painter(popup, &t.popup, paint_popup)
 	l := layout
-	if l.padding == {} do l.padding = ui_pad(t.gap)
-	if l.gap == 0 do l.gap = t.gap
-	_ui_set_layout(ctx, popup, l)
+	if l.dir == .Auto do l.dir = .Vertical
+	if layout.padding == {} && layout.gap == 0 && layout.dir == .Auto && layout.w == {} && layout.h == {} {
+		l.padding = ui_pad(t.gap)
+		l.gap = t.gap
+	}
+	ui_set_layout(ctx, popup, l)
 	popup.floating = true
 	popup.float = placement
 	popup.float_anchor = anchor
@@ -867,8 +879,8 @@ _ui_popover_close :: proc(ctx: ^UIContext, open: ^bool, placement: FloatPlacemen
 ui_context_menu :: proc(ctx: ^UIContext, loc := #caller_location) -> bool {
 	anchor := ctx.last_comp
 	if anchor == nil do return false
-	menu_id := ui_salt_key(anchor.id, _SALT_CONTEXT_MENU)
-	st, _ := ui_retained(ctx, menu_id, ContextMenuState)
+	menu_id := ui_salt_id(anchor.id, _SALT_CONTEXT_MENU)
+	st, _ := ui_retained_state(ctx, menu_id, ContextMenuState)
 	if anchor.disabled {
 		_ui_popup_close(ctx, menu_id)
 		return false
@@ -885,7 +897,7 @@ ui_context_menu :: proc(ctx: ^UIContext, loc := #caller_location) -> bool {
 	ui_set_painter(popup, &t.popup, paint_popup)
 	popup.layout = {dir = .Vertical, padding = ui_pad(t.gap), gap = 2}
 	popup.floating = true
-	popup.float = {anchor = .Inside, offset = st.pos}
+	popup.float = {side = .Inside, offset = st.pos}
 	popup.float_anchor = ctx.root
 	popup.blocks_input = true
 	return true
@@ -896,7 +908,7 @@ _ui_context_menu_close :: proc(ctx: ^UIContext, loc: runtime.Source_Code_Locatio
 
 ui_menu_item :: proc(ctx: ^UIContext, label: string, icon := Icon{}, loc := #caller_location) -> (clicked: bool) {
 	item := ui_open_component(ctx, loc)
-	sig := ui_signal(ctx, item)
+	sig := ui_make_interactive(ctx, item)
 	t := ui_theme(ctx)
 	size := _text_size(t, t.text_role)
 	text_w := draw_measure_text(ctx.plugin.draw, label, size).x
@@ -944,7 +956,7 @@ _ui_value_bubble :: proc(ctx: ^UIContext, anchor: ^Component, bind: ^Binding) {
 	ui_set_painter(pop, &t.popup, paint_popup)
 	pop.layout = {padding = ui_pad(t.pad * 0.5, t.gap)}
 	pop.floating = true
-	pop.float = {anchor = .OutsideTop, align_x = .Center, flip = true, offset = {0, t.gap}}
+	pop.float = {side = .OutsideTop, align_x = .Center, offset = {0, t.gap}}
 	pop.float_anchor = anchor
 	lbl := ui_open_component(ctx)
 	ts := draw_measure_text(ctx.plugin.draw, str, size)
@@ -967,14 +979,14 @@ ui_edit_value :: proc(ctx: ^UIContext, sig: Signal, bind: ^Binding, opts := Widg
 	}
 
 	if !bind.read_only {
-		mod_click := .ModClick in ed.reset && sig.pressed && _RESET_MOD in sig.mods
+		mod_click := .ModClick in ed.reset && sig.pressed && _RESET_MOD in sig.key_mods
 		dbl_click := .DoubleClick in ed.reset && sig.double_clicked
 		if mod_click || dbl_click {
 			before := bind.get(bind)
 			if p, ok := bind.param.?; ok {
-				_ui_param_edit_begin(ctx, p, sig.key)
+				_ui_param_edit_begin(ctx, p, sig.id)
 				bind.set(bind, bind.default_value)
-				_ui_param_edit_end_owner(ctx, sig.key)
+				_ui_param_edit_end_owner(ctx, sig.id)
 			} else {
 				if bind.begin != nil do bind.begin(bind)
 				bind.set(bind, bind.default_value)
@@ -986,7 +998,7 @@ ui_edit_value :: proc(ctx: ^UIContext, sig: Signal, bind: ^Binding, opts := Widg
 			mode := opts.mode.? or_else ed.drag
 			if sig.pressed {
 				if p, ok := bind.param.?; ok {
-					_ui_param_edit_begin(ctx, p, sig.key)
+					_ui_param_edit_begin(ctx, p, sig.id)
 				} else if bind.begin != nil {
 					bind.begin(bind)
 				}
@@ -1000,14 +1012,14 @@ ui_edit_value :: proc(ctx: ^UIContext, sig: Signal, bind: ^Binding, opts := Widg
 				if mode == .Absolute {
 					r_len := sig.size.y if opts.orientation == .Vertical else sig.size.x
 					if range := r_len - opts.inset * 2; range > 0 {
-						pos := (1 - (sig.local.y - opts.inset) / range) if opts.orientation == .Vertical else ((sig.local.x - opts.inset) / range)
+						pos := (1 - (sig.mouse_local.y - opts.inset) / range) if opts.orientation == .Vertical else ((sig.mouse_local.x - opts.inset) / range)
 						target = clamp(pos, 0, 1)
 					}
 				} else {
 					dp := ctx.mouse.pos - ctx.drag_last_pos
 					ctx.drag_last_pos = ctx.mouse.pos
 					delta_px := -dp.y if opts.orientation == .Vertical else dp.x
-					scale := ed.fine_scale if (ed.fine_mod != {} && ed.fine_mod <= sig.mods) else 1
+					scale := ed.fine_scale if (ed.fine_mod != {} && ed.fine_mod <= sig.key_mods) else 1
 					ctx.drag_accum_norm = clamp(ctx.drag_accum_norm + delta_px * scale / ed.drag_pixels, 0, 1)
 					target = ctx.drag_accum_norm
 				}
@@ -1019,7 +1031,7 @@ ui_edit_value :: proc(ctx: ^UIContext, sig: Signal, bind: ^Binding, opts := Widg
 			}
 			if sig.released {
 				if _, ok := bind.param.?; ok {
-					_ui_param_edit_end_owner(ctx, sig.key)
+					_ui_param_edit_end_owner(ctx, sig.id)
 				} else if bind.end != nil {
 					bind.end(bind)
 				}
@@ -1027,20 +1039,19 @@ ui_edit_value :: proc(ctx: ^UIContext, sig: Signal, bind: ^Binding, opts := Widg
 		}
 
 		// Wheel editing: hovered control takes the wheel even at its limit, unless a scroll container holds the wheel lock or a mouse button is down
-		if sig.hovered && ctx.mouse.down == {} && ctx.wheel_scroll_id == 0 && ctx.mouse.scroll_delta.y != 0 {
-			ctx.wheel_consumed = true
+		if wheel := ui_consume_wheel(ctx, sig); wheel.y != 0 {
 			before := bind.get(bind)
-			dir := f32(1) if ctx.mouse.scroll_delta.y > 0 else -1
+			dir := f32(1) if wheel.y > 0 else -1
 			next := before
 			if bind.steps > 0 {
 				next = clamp(math.round(before * f32(bind.steps) + dir) / f32(bind.steps), 0, 1)
 			} else {
-				notches := math.max(abs(ctx.mouse.scroll_delta.y) / 40, 1) * dir
-				scale := ed.fine_scale if (ed.fine_mod != {} && ed.fine_mod <= sig.mods) else 1
+				notches := math.max(abs(wheel.y) / 40, 1) * dir
+				scale := ed.fine_scale if (ed.fine_mod != {} && ed.fine_mod <= sig.key_mods) else 1
 				next = clamp(before + notches * ed.wheel_step * scale, 0, 1)
 			}
 			if p, ok := bind.param.?; ok {
-				_ui_param_edit_begin(ctx, p, sig.key, false, ctx.now + f64(ed.gesture_idle_ms) * 0.001)
+				_ui_param_edit_begin(ctx, p, sig.id, false, ctx.now + f64(ed.gesture_idle_ms) * 0.001)
 				if next != before {
 					bind.set(bind, next)
 					changed = true
@@ -1054,7 +1065,7 @@ ui_edit_value :: proc(ctx: ^UIContext, sig: Signal, bind: ^Binding, opts := Widg
 		}
 	}
 
-	if c := ctx.last_comp; c != nil && c.id == sig.key {
+	if c := ctx.last_comp; c != nil && c.id == sig.id {
 		if bind.read_only do c.paint_args.state += {.ReadOnly}
 		if bind.bipolar do c.paint_args.state += {.Bipolar}
 		if p, ok := bind.param.?; ok && ctx.plugin != nil {
@@ -1081,7 +1092,7 @@ ChoiceDropState :: struct {
 _binding_choices :: proc(ctx: ^UIContext, bind: ^Binding) -> []string {
 	if len(bind.labels) > 0 do return bind.labels
 	count := bind.steps + 1
-	choices := make([]string, count, allocator = _ui_frame_alloc(ctx))
+	choices := make([]string, count, allocator = ui_frame_allocator(ctx))
 	buf: [64]u8
 	for i in 0 ..< count {
 		norm := f32(i) / f32(bind.steps) if bind.steps > 0 else 0
@@ -1121,7 +1132,7 @@ ui_choice :: proc{ui_choice_param, ui_choice_binding}
 ui_choice_param :: proc(ctx: ^UIContext, param: $P, style := CHOICE_DROPDOWN, label := "", loc := #caller_location) -> (changed: bool) where intrinsics.type_is_enum(P) || P == ParamIndex {
 	idx := ParamIndex(param)
 	_ui_push_key_raw(ctx, u64(idx))
-	defer ui_pop_key(ctx)
+	defer ui_pop_id(ctx)
 	return ui_choice_binding(ctx, bind_param(ctx.plugin, idx), style, label, loc)
 }
 
@@ -1136,13 +1147,13 @@ ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROPDO
 	switch style.kind {
 	case .DropDown:
 		box := ui_open_component(ctx, loc)
-		sig = ui_signal(ctx, box)
+		sig = ui_make_interactive(ctx, box)
 		ctrl = box
 		t := ui_theme(ctx)
 		size := _text_size(t, t.text_role)
 		widest: f32
 		for choice in choices do widest = math.max(widest, draw_measure_text(ctx.plugin.draw, choice, size).x)
-		st, _ := ui_retained(ctx, ui_salt_key(box.id, _SALT_CHOICE_DROP), ChoiceDropState)
+		st, _ := ui_retained_state(ctx, ui_salt_id(box.id, _SALT_CHOICE_DROP), ChoiceDropState)
 		if !b_val.read_only && sig.pressed {
 			st.open = !st.open
 			ctx.active_id = 0
@@ -1160,10 +1171,10 @@ ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROPDO
 
 		ctx.last_signal = sig
 		ctx.last_comp = box
-		if ui_popover(ctx, &st.open, {anchor = .OutsideBottom, flip = true, offset = {0, t.gap}}, {dir = .Vertical, padding = ui_pad(t.gap)}) {
+		if ui_popover(ctx, &st.open, {side = .OutsideBottom, offset = {0, t.gap}}, {dir = .Vertical, padding = ui_pad(t.gap)}) {
 			for choice, i in choices {
 				item := ui_open_component(ctx)
-				item_sig := ui_signal(ctx, item)
+				item_sig := ui_make_interactive(ctx, item)
 				if item_sig.pressed do ctx.active_id = 0
 				if item_sig.hovered && .Left in ctx.mouse.released {
 					changed = _binding_commit_index(ctx, box.id, &b_val, i, len(choices))
@@ -1183,7 +1194,7 @@ ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROPDO
 
 	case .Segmented:
 		row := ui_open_component(ctx, loc)
-		sig = ui_signal(ctx, row)
+		sig = ui_make_interactive(ctx, row)
 		ctrl = row
 		t := ui_theme(ctx)
 		size := _text_size(t, t.text_role)
@@ -1194,7 +1205,7 @@ ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROPDO
 		ui_set_painter(row, &t.segmented, paint_segmented)
 		for choice, i in choices {
 			item := ui_open_component(ctx)
-			if ui_signal(ctx, item).clicked do changed = _binding_commit_index(ctx, row.id, &b_val, i, len(choices))
+			if ui_make_interactive(ctx, item).clicked do changed = _binding_commit_index(ctx, row.id, &b_val, i, len(choices))
 			item.layout.w = ui_grow(min = widest + t.pad * 2)
 			item.layout.h = ui_fixed(t.control_h - inset * 2)
 			item.paint_args = {text = choice, text_size = size, index = i, count = len(choices)}
@@ -1207,14 +1218,14 @@ ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROPDO
 
 	case .Radio:
 		col := ui_open_component(ctx, loc)
-		sig = ui_signal(ctx, col)
+		sig = ui_make_interactive(ctx, col)
 		ctrl = col
 		t := ui_theme(ctx)
 		size := _text_size(t, t.text_role)
 		col.layout = {dir = .Vertical, gap = t.gap}
 		for choice, i in choices {
 			item := ui_open_component(ctx)
-			if ui_signal(ctx, item).clicked do changed = _binding_commit_index(ctx, col.id, &b_val, i, len(choices))
+			if ui_make_interactive(ctx, item).clicked do changed = _binding_commit_index(ctx, col.id, &b_val, i, len(choices))
 			item.layout.w = ui_fixed(t.control_h + draw_measure_text(ctx.plugin.draw, choice, size).x)
 			item.layout.h = ui_fixed(t.control_h)
 			item.paint_args = {text = choice, text_size = size, index = i, count = len(choices)}
@@ -1227,7 +1238,7 @@ ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROPDO
 
 	case .Grid:
 		grid := ui_open_component(ctx, loc)
-		sig = ui_signal(ctx, grid)
+		sig = ui_make_interactive(ctx, grid)
 		ctrl = grid
 		t := ui_theme(ctx)
 		size := _text_size(t, t.text_role)
@@ -1239,7 +1250,7 @@ ui_choice_binding :: proc(ctx: ^UIContext, bind: Binding, style := CHOICE_DROPDO
 		ui_set_painter(grid, &t.segmented, paint_segmented)
 		for choice, i in choices {
 			item := ui_open_component(ctx)
-			if ui_signal(ctx, item).clicked do changed = _binding_commit_index(ctx, grid.id, &b_val, i, len(choices))
+			if ui_make_interactive(ctx, item).clicked do changed = _binding_commit_index(ctx, grid.id, &b_val, i, len(choices))
 			item.layout.w = ui_grow(min = widest + t.pad * 2)
 			item.layout.h = ui_fixed(t.control_h - inset * 2)
 			item.paint_args = {text = choice, text_size = size, index = i, count = len(choices)}
@@ -1313,7 +1324,7 @@ MeterState :: struct {
 // levels are linear amplitudes per channel, drawn on a shared dB scale with held peaks and click-to-reset clip latch
 ui_meter :: proc(ctx: ^UIContext, levels: []f32, min_db: f32 = -60, max_db: f32 = 0, orientation := Orientation.Vertical, loc := #caller_location) -> (clip_reset: bool) {
 	comp := ui_open_component(ctx, loc)
-	sig := ui_signal(ctx, comp)
+	sig := ui_make_interactive(ctx, comp)
 	t := ui_theme(ctx)
 	n := len(levels)
 	ch_thick := _painter_size(&t.meter, DEFAULT_THEME.meter.size).x
@@ -1326,16 +1337,16 @@ ui_meter :: proc(ctx: ^UIContext, levels: []f32, min_db: f32 = -60, max_db: f32 
 		comp.layout.w = ui_grow(min = 100)
 		comp.layout.h = ui_fixed(total_thick)
 	}
-	bars := make([]f32, n, _ui_frame_alloc(ctx))
-	peaks := make([]f32, n, _ui_frame_alloc(ctx))
-	clipped := make([]bool, n, _ui_frame_alloc(ctx))
+	bars := make([]f32, n, ui_frame_allocator(ctx))
+	peaks := make([]f32, n, ui_frame_allocator(ctx))
+	clipped := make([]bool, n, ui_frame_allocator(ctx))
 	db_span := math.max(max_db - min_db, 1)
 	fall := _METER_FALL_DB / db_span
-	dt := ui_dt(ctx)
+	dt := ui_frame_dt(ctx)
 	any_clipped := false
 	max_bar: f32
 	for lvl, i in levels {
-		s, _ := ui_retained(ctx, ui_salt_key(comp.id, _SALT_METER + u64(i)), MeterState)
+		s, _ := ui_retained_state(ctx, ui_salt_id(comp.id, _SALT_METER + u64(i)), MeterState)
 		if sig.clicked && s.clipped {
 			s.clipped = false
 			clip_reset = true
@@ -1377,7 +1388,7 @@ _meter_update :: proc(s: ^MeterState, norm, dt, fall: f32) {
 ui_led :: proc(ctx: ^UIContext, on: bool, loc := #caller_location) {
 	comp := ui_open_component(ctx, loc)
 	t := ui_theme(ctx)
-	v, _ := ui_retained(ctx, ui_salt_key(comp.id, _SALT_LED), f32)
+	v, _ := ui_retained_state(ctx, ui_salt_id(comp.id, _SALT_LED), f32)
 	if on {
 		v^ = 1
 	} else {
@@ -1397,14 +1408,14 @@ ui_toggle :: proc{ui_toggle_param, ui_toggle_binding}
 ui_toggle_param :: proc(ctx: ^UIContext, param: $P, label := "", loc := #caller_location) -> (changed: bool) where intrinsics.type_is_enum(P) || P == ParamIndex {
 	idx := ParamIndex(param)
 	_ui_push_key_raw(ctx, u64(idx))
-	defer ui_pop_key(ctx)
+	defer ui_pop_id(ctx)
 	return ui_toggle_binding(ctx, bind_param(ctx.plugin, idx), label, loc)
 }
 
 ui_toggle_binding :: proc(ctx: ^UIContext, bind: Binding, label := "", loc := #caller_location) -> (changed: bool) {
 	b_val := bind
 	comp := ui_open_component(ctx, loc)
-	sig := ui_signal(ctx, comp)
+	sig := ui_make_interactive(ctx, comp)
 	t := ui_theme(ctx)
 	size := _painter_size(&t.toggle, DEFAULT_THEME.toggle.size)
 	if sig.hovered {
@@ -1417,9 +1428,9 @@ ui_toggle_binding :: proc(ctx: ^UIContext, bind: Binding, label := "", loc := #c
 		on = !on
 		next := f32(1) if on else 0
 		if p, ok := b_val.param.?; ok {
-			_ui_param_edit_begin(ctx, p, sig.key)
+			_ui_param_edit_begin(ctx, p, sig.id)
 			b_val.set(&b_val, next)
-			_ui_param_edit_end_owner(ctx, sig.key)
+			_ui_param_edit_end_owner(ctx, sig.id)
 		} else {
 			if b_val.begin != nil do b_val.begin(&b_val)
 			b_val.set(&b_val, next)
@@ -1428,7 +1439,7 @@ ui_toggle_binding :: proc(ctx: ^UIContext, bind: Binding, label := "", loc := #c
 		changed = true
 		sig.changed = true
 	}
-	val_t := ui_animate(ctx, ui_salt_key(comp.id, _SALT_VALUE_ANIM), 1 if on else 0, 18)
+	val_t := ui_animate(ctx, ui_salt_id(comp.id, _SALT_VALUE_ANIM), 1 if on else 0, 18)
 	if label != "" {
 		comp.layout = {dir = .Horizontal, gap = t.gap * 1.5, align_y = .Center}
 		sw := ui_open_component(ctx)
@@ -1463,7 +1474,7 @@ ui_knob :: proc{ui_knob_param, ui_knob_binding}
 ui_knob_param :: proc(ctx: ^UIContext, param: $P, label := "", loc := #caller_location) -> (changed: bool) where intrinsics.type_is_enum(P) || P == ParamIndex {
 	idx := ParamIndex(param)
 	_ui_push_key_raw(ctx, u64(idx))
-	defer ui_pop_key(ctx)
+	defer ui_pop_id(ctx)
 	return ui_knob_binding(ctx, bind_param(ctx.plugin, idx), label, loc)
 }
 
@@ -1471,7 +1482,7 @@ ui_knob_binding :: proc(ctx: ^UIContext, bind: Binding, label := "", loc := #cal
 	b_val := bind
 	d := _ui_decor_begin(ctx, &b_val, label, .Below, true, true, false, nil, nil, loc)
 	comp := ui_open_component(ctx, loc)
-	sig := ui_signal(ctx, comp)
+	sig := ui_make_interactive(ctx, comp)
 	t := ui_theme(ctx)
 	changed = ui_edit_value(ctx, sig, &b_val)
 	sig.changed = changed
@@ -1528,7 +1539,7 @@ ui_number_box :: proc{ui_number_box_param, ui_number_box_binding}
 ui_number_box_param :: proc(ctx: ^UIContext, param: $P, label := "", loc := #caller_location) -> (changed: bool) where intrinsics.type_is_enum(P) || P == ParamIndex {
 	idx := ParamIndex(param)
 	_ui_push_key_raw(ctx, u64(idx))
-	defer ui_pop_key(ctx)
+	defer ui_pop_id(ctx)
 	return ui_number_box_binding(ctx, bind_param(ctx.plugin, idx), label, loc)
 }
 
@@ -1536,7 +1547,7 @@ ui_number_box_binding :: proc(ctx: ^UIContext, bind: Binding, label := "", loc :
 	b_val := bind
 	d := _ui_decor_begin(ctx, &b_val, label, .Left, false, true, true, nil, nil, loc)
 	comp := ui_open_component(ctx, loc)
-	sig := ui_signal(ctx, comp)
+	sig := ui_make_interactive(ctx, comp)
 	t := ui_theme(ctx)
 	changed = ui_edit_value(ctx, sig, &b_val)
 	sig.changed = changed
@@ -1560,8 +1571,8 @@ ui_number_box_binding :: proc(ctx: ^UIContext, bind: Binding, label := "", loc :
 	return
 }
 
-// Last frame's size of the open panel, for switching layout by size
-ui_size :: proc(ctx: ^UIContext) -> (size: Vec2f, ok: bool) {
+// Last frame's size of the open container, for switching layout by size
+ui_current_container_size :: proc(ctx: ^UIContext) -> (size: Vec2f, ok: bool) {
 	c := ctx.current_component
 	if c == ctx.root do return {c.calc_bounds.w, c.calc_bounds.h}, true
 	c.measured = true
@@ -2121,7 +2132,7 @@ test_ui_size_reads_last_frame :: proc(t: ^testing.T) {
 	for i in 0 ..< 2 {
 		_test_init_ctx(&ctx)
 		_test_open_comp(&ctx, ui_fixed(120), ui_fixed(40))
-		sizes[i], oks[i] = ui_size(&ctx)
+		sizes[i], oks[i] = ui_current_container_size(&ctx)
 		_test_close_comp(&ctx)
 		_ui_layout_components(&ctx)
 		_ui_update_retained(&ctx)
@@ -2144,14 +2155,14 @@ test_popover_anchors_nests_and_dismisses :: proc(t: ^testing.T) {
 		_ui_update_popups(ctx)
 		_test_init_ctx(ctx)
 		btn = _test_open_comp(ctx, ui_fixed(60), ui_fixed(20))
-		ui_signal(ctx, btn)
+		ui_make_interactive(ctx, btn)
 		_test_close_comp(ctx)
-		if ui_popover(ctx, outer_open, {anchor = .OutsideBottom, flip = true}, {dir = .Vertical, w = ui_fixed(100), h = ui_fixed(80)}) {
+		if ui_popover(ctx, outer_open, {side = .OutsideBottom}, {dir = .Vertical, w = ui_fixed(100), h = ui_fixed(80)}) {
 			outer_pop = ctx.current_component
 			inner_btn := _test_open_comp(ctx, ui_fixed(50), ui_fixed(20))
-			ui_signal(ctx, inner_btn)
+			ui_make_interactive(ctx, inner_btn)
 			_test_close_comp(ctx)
-			if ui_popover(ctx, inner_open, {anchor = .OutsideRight, flip = true}, {dir = .Vertical, w = ui_fixed(60), h = ui_fixed(40)}) {
+			if ui_popover(ctx, inner_open, {side = .OutsideRight}, {dir = .Vertical, w = ui_fixed(60), h = ui_fixed(40)}) {
 				inner_pop = ctx.current_component
 			}
 		}
@@ -2195,12 +2206,12 @@ test_context_menu_opens_on_right_click_and_closes_on_item_click :: proc(t: ^test
 		_ui_update_popups(ctx)
 		_test_init_ctx(ctx)
 		target := _test_open_comp(ctx, ui_fixed(100), ui_fixed(100))
-		ui_signal(ctx, target)
+		ui_make_interactive(ctx, target)
 		_test_close_comp(ctx)
 		if ui_context_menu(ctx) {
 			menu = ctx.current_component
 			item = _test_open_comp(ctx, ui_fixed(80), ui_fixed(24))
-			if ui_signal(ctx, item).clicked {
+			if ui_make_interactive(ctx, item).clicked {
 				_ui_close_enclosing_popup(ctx, item.parent)
 				item_clicked = true
 			}
@@ -2486,7 +2497,7 @@ test_edit_value_wheel_and_scroll_arbitration :: proc(t: ^testing.T) {
 	param_set_display_mod(&plug, TestParam.Gain, 0.25)
 	_test_init_ctx(&ctx)
 	comp := _test_open_comp(&ctx, ui_fixed(40), ui_fixed(40))
-	cs := ui_signal(&ctx, comp)
+	cs := ui_make_interactive(&ctx, comp)
 	ui_edit_value(&ctx, cs, &bind)
 	_test_close_comp(&ctx)
 	testing.expect(t, .Bipolar in comp.paint_args.state && .Modulated in comp.paint_args.state, "auto paint flags wired")
