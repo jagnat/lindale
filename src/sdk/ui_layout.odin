@@ -34,6 +34,7 @@ Layout :: struct {
 	align_x: AlignX,
 	align_y: AlignY,
 	distribute: LayoutDistribution,
+	wrap: bool, // horizontal containers wrap children into rows against solved width
 	clip: bool, // scissors itself and its children, for drawing and hit testing
 	scroll: bit_set[Axis], // wheel scrolls the content, clips like clip
 	cols: int, // grid, filled row by row
@@ -67,6 +68,7 @@ ComponentOverrides :: struct {
 	align_x: Maybe(AlignX),
 	align_y: Maybe(AlignY),
 	span: int,
+	rect: Maybe(RectF32),
 	float: Maybe(FloatPlacement),
 	theme: ^Theme,
 	paint_user: rawptr,
@@ -135,18 +137,45 @@ _ui_layout_components :: proc(ctx: ^UIContext) {
 	_ui_position_components(ctx)
 }
 
+_out_of_flow :: proc(c: ^Component) -> bool {
+	return c.floating || c.explicit_rect != nil
+}
+
 _ui_wrap_pass :: proc(ctx: ^UIContext) {
-	if ctx.plugin == nil || ctx.plugin.draw == nil do return
-	d := ctx.plugin.draw
+	d := ctx.plugin.draw if ctx.plugin != nil else nil
 	alloc := ui_frame_allocator(ctx)
 	it := _ui_iterate_pre_order(ctx)
 	for c in _ui_next_pre_order(&it) {
-		td, ok := &c.paint_args.widget_data.(TextPaintData)
-		if !ok || td.overflow != .Wrap do continue
-		style := c.paint_args.text_style
-		td.lines = _text_wrap_lines(d, c.paint_args.text, style, c.calc_bounds.w, alloc)
-		line_h := draw_measure_text(d, " ", style).y
-		c.layout.h = ui_fixed(f32(max(len(td.lines), 1)) * line_h)
+		if d != nil {
+			if td, ok := &c.paint_args.widget_data.(TextPaintData); ok && td.overflow == .Wrap {
+				style := c.paint_args.text_style
+				td.lines = _text_wrap_lines(d, c.paint_args.text, style, c.calc_bounds.w, alloc)
+				line_h := draw_measure_text(d, " ", style).y
+				c.layout.h = ui_fixed(f32(max(len(td.lines), 1)) * line_h)
+			}
+		}
+		if c.layout.wrap && (c.layout.dir == .Horizontal || c.layout.dir == .Auto) {
+			lo, hi := _axis_padding(c, true)
+			avail_w := c.calc_bounds.w - lo - hi
+			gap := _grid_gap(c, true)
+			row_idx := 0
+			row_w: f32
+			has_child := false
+			cit := _ui_iterate_children(c)
+			for child in _ui_next_child(&cit) {
+				if _out_of_flow(child) do continue
+				cw := child.calc_bounds.w
+				if has_child && row_w > 0 && row_w + gap + cw > avail_w {
+					row_idx += 1
+					row_w = cw
+				} else {
+					row_w += (gap if row_w > 0 else 0) + cw
+				}
+				child.wrap_row = row_idx
+				has_child = true
+			}
+			c.wrap_row_count = row_idx + 1 if has_child else 0
+		}
 	}
 }
 
@@ -182,7 +211,7 @@ _along :: proc(c: ^Component, horiz: bool) -> bool {
 _flow_count :: proc(c: ^Component) -> (n: int) {
 	it := _ui_iterate_children(c)
 	for child in _ui_next_child(&it) {
-		if !child.floating do n += 1
+		if !_out_of_flow(child) do n += 1
 	}
 	return
 }
@@ -221,7 +250,7 @@ _grid_track_count :: proc(c: ^Component, horiz: bool) -> int {
 	col, row, rows := 0, 0, 0
 	it := _ui_iterate_children(c)
 	for child in _ui_next_child(&it) {
-		if child.floating do continue
+		if _out_of_flow(child) do continue
 		_, c_row := _grid_next_cell(&col, &row, _grid_child_span(child, cols), cols)
 		rows = max(rows, c_row + 1)
 	}
@@ -247,7 +276,7 @@ _grid_aspect_col_ref_h :: proc(c: ^Component, col_idx: int) -> f32 {
 	best: f32
 	it := _ui_iterate_children(c)
 	for child in _ui_next_child(&it) {
-		if child.floating do continue
+		if _out_of_flow(child) do continue
 		span := _grid_child_span(child, cols)
 		c_col, _ := _grid_next_cell(&col, &row, span, cols)
 		if col_idx >= c_col && col_idx < c_col + span && child.layout.h.type == .Fixed {
@@ -275,7 +304,7 @@ _grid_fit_track :: proc(ctx: ^UIContext, c: ^Component, horiz: bool, t: int) -> 
 	col, row := 0, 0
 	it := _ui_iterate_children(c)
 	for child in _ui_next_child(&it) {
-		if child.floating do continue
+		if _out_of_flow(child) do continue
 		span := _grid_child_span(child, cols)
 		c_col, c_row := _grid_next_cell(&col, &row, span, cols)
 		if horiz {
@@ -353,7 +382,7 @@ _ui_content_size :: proc(ctx: ^UIContext, c: ^Component, horiz: bool) -> f32 {
 			col, row := 0, 0
 			it := _ui_iterate_children(c)
 			for child in _ui_next_child(&it) {
-				if child.floating do continue
+				if _out_of_flow(child) do continue
 				span := _grid_child_span(child, cols)
 				_grid_next_cell(&col, &row, span, cols)
 				if span > 1 do size = math.max(size, _axis_size(child, true)^)
@@ -361,12 +390,27 @@ _ui_content_size :: proc(ctx: ^UIContext, c: ^Component, horiz: bool) -> f32 {
 		}
 		return size + lo + hi
 	}
+	if !horiz && c.layout.wrap && c.wrap_row_count > 0 {
+		row_gap := _grid_gap(c, false)
+		for r in 0 ..< c.wrap_row_count {
+			rh: f32
+			it := _ui_iterate_children(c)
+			for child in _ui_next_child(&it) {
+				if _out_of_flow(child) || child.wrap_row != r do continue
+				rh = math.max(rh, child.calc_bounds.h)
+			}
+			size += rh
+		}
+		if c.wrap_row_count > 1 do size += row_gap * f32(c.wrap_row_count - 1)
+		return size + lo + hi
+	}
 	along := _along(c, horiz)
 	fit_parent := _axis_sizing(c, horiz).type == .Fit
+	if horiz && c.layout.wrap && !fit_parent do along = false
 	count: int
 	it := _ui_iterate_children(c)
 	for child in _ui_next_child(&it) {
-		if child.floating do continue
+		if _out_of_flow(child) do continue
 		count += 1
 		child_size := _axis_size(child, horiz)^
 		if fit_parent {
@@ -435,6 +479,7 @@ _ui_size_grid_children :: proc(ctx: ^UIContext, comp: ^Component, horiz: bool) {
 	col, row := 0, 0
 	it := _ui_iterate_children(comp)
 	for c in _ui_next_child(&it) {
+		if c.explicit_rect != nil do continue
 		space := content
 		if !c.floating {
 			span := _grid_child_span(c, cols)
@@ -458,6 +503,7 @@ _ui_size_grid_children :: proc(ctx: ^UIContext, comp: ^Component, horiz: bool) {
 ScrollState :: struct {
 	offset: Vec2f,
 	content, view: Vec2f, // last layout
+	gutter: Vec2f, // reserved scrollbar thickness from last frame (x = right for Y bar, y = bottom for X bar)
 }
 
 _ui_scroll_state :: proc(ctx: ^UIContext, id: Id) -> ^ScrollState {
@@ -465,23 +511,60 @@ _ui_scroll_state :: proc(ctx: ^UIContext, id: Id) -> ^ScrollState {
 	return s
 }
 
-// Wheel applied and clamped to the content, kept across frames
-_ui_scroll :: proc(ctx: ^UIContext, c: ^Component) {
-	s := _ui_scroll_state(ctx, c.id)
-	for a in c.layout.scroll {
-		i, horiz := int(a), a == .X
-		can_scroll := !ctx.wheel_consumed && (ctx.wheel_scroll_id == 0 || ctx.wheel_scroll_id == c.id)
-		if can_scroll && ctx.scroll_target[a] == c.id && ctx.mouse.scroll_delta[i] != 0 {
-			s.offset[i] -= ctx.mouse.scroll_delta[i]
-			ctx.wheel_scroll_id = c.id
-			ctx.wheel_scroll_pos = ctx.mouse.pos
-			ctx.wheel_scroll_until = ctx.now + _WHEEL_SCROLL_LOCK_S
-		}
-		s.content[i] = _ui_content_size(ctx, c, horiz)
-		s.view[i] = _axis_size(c, horiz)^
-		s.offset[i] = clamp(s.offset[i], 0, math.max(s.content[i] - s.view[i], 0))
+_ui_find_component_by_id :: proc(ctx: ^UIContext, id: Id) -> ^Component {
+	if id == 0 do return nil
+	it := _ui_iterate_pre_order(ctx)
+	for c in _ui_next_pre_order(&it) {
+		if c.id == id do return c
 	}
-	c.scroll = s.offset
+	return nil
+}
+
+// Updates scroll content/view metrics and chains wheel delta from innermost hovered scroll container outward
+_ui_apply_wheel_scroll :: proc(ctx: ^UIContext) {
+	it := _ui_iterate_pre_order(ctx)
+	for c in _ui_next_pre_order(&it) {
+		if c.layout.scroll == {} do continue
+		s := _ui_scroll_state(ctx, c.id)
+		for a in c.layout.scroll {
+			i, horiz := int(a), a == .X
+			s.content[i] = _ui_content_size(ctx, c, horiz)
+			s.view[i] = _axis_size(c, horiz)^
+		}
+	}
+	if !ctx.wheel_consumed && ctx.mouse.scroll_delta != {} {
+		for a in Axis {
+			i := int(a)
+			rem := ctx.mouse.scroll_delta[i]
+			if rem == 0 do continue
+			target := _ui_find_component_by_id(ctx, ctx.scroll_target[a])
+			for c := target; c != nil && rem != 0; c = c.parent {
+				if !(a in c.layout.scroll) || c.disabled do continue
+				s := _ui_scroll_state(ctx, c.id)
+				max_off := math.max(s.content[i] - s.view[i], 0)
+				old := clamp(s.offset[i], 0, max_off)
+				next := clamp(old - rem, 0, max_off)
+				used := old - next
+				if used != 0 {
+					s.offset[i] = next
+					rem -= used
+					ctx.wheel_scroll_id = c.id
+					ctx.wheel_scroll_pos = ctx.mouse.pos
+					ctx.wheel_scroll_until = ctx.now + _WHEEL_SCROLL_LOCK_S
+				}
+			}
+		}
+	}
+	it = _ui_iterate_pre_order(ctx)
+	for c in _ui_next_pre_order(&it) {
+		if c.layout.scroll == {} do continue
+		s := _ui_scroll_state(ctx, c.id)
+		for a in c.layout.scroll {
+			i := int(a)
+			s.offset[i] = clamp(s.offset[i], 0, math.max(s.content[i] - s.view[i], 0))
+		}
+		c.scroll = s.offset
+	}
 }
 
 // Each child aligned within its cell (or spanned cells)
@@ -494,7 +577,7 @@ _ui_place_grid_children :: proc(ctx: ^UIContext, comp: ^Component) {
 	col, row := 0, 0
 	it := _ui_iterate_children(comp)
 	for c in _ui_next_child(&it) {
-		if c.floating do continue
+		if _out_of_flow(c) do continue
 		span := _grid_child_span(c, cols)
 		c_col, c_row := _grid_next_cell(&col, &row, span, cols)
 		x := comp.calc_bounds.x + comp.layout.padding.left
@@ -515,6 +598,63 @@ _ui_place_grid_children :: proc(ctx: ^UIContext, comp: ^Component) {
 	}
 }
 
+_ui_place_wrap_children :: proc(ctx: ^UIContext, comp: ^Component) {
+	col_gap := _grid_gap(comp, true)
+	row_gap := _grid_gap(comp, false)
+	pb := comp.calc_bounds
+	pad := comp.layout.padding
+	content_w := pb.w - pad.left - pad.right
+	content_h := pb.h - pad.top - pad.bottom
+
+	row_heights := make([]f32, comp.wrap_row_count, ui_frame_allocator(ctx))
+	row_widths := make([]f32, comp.wrap_row_count, ui_frame_allocator(ctx))
+	row_counts := make([]int, comp.wrap_row_count, ui_frame_allocator(ctx))
+	it := _ui_iterate_children(comp)
+	for c in _ui_next_child(&it) {
+		if _out_of_flow(c) do continue
+		r := c.wrap_row
+		row_heights[r] = math.max(row_heights[r], c.calc_bounds.h)
+		if row_counts[r] > 0 do row_widths[r] += col_gap
+		row_widths[r] += c.calc_bounds.w
+		row_counts[r] += 1
+	}
+
+	total_h: f32
+	for rh in row_heights do total_h += rh
+	if comp.wrap_row_count > 1 do total_h += row_gap * f32(comp.wrap_row_count - 1)
+	dy := content_h - total_h
+	if .Y in comp.layout.scroll do dy = math.max(dy, 0)
+	y := pb.y + pad.top + math.max(dy, 0) * _align_factor(int(comp.layout.align_y))
+
+	for r in 0 ..< comp.wrap_row_count {
+		free := content_w - row_widths[r]
+		if .X in comp.layout.scroll do free = math.max(free, 0)
+		x := pb.x + pad.left
+		spread: f32
+		if free > 0 {
+			switch comp.layout.distribute {
+			case .Packed: x += free * _align_factor(int(comp.layout.align_x))
+			case .SpaceBetween:
+				if row_counts[r] > 1 do spread = free / f32(row_counts[r] - 1)
+			case .SpaceEvenly:
+				n := row_counts[r]
+				even := (free + col_gap * f32(max(n - 1, 0))) / f32(n + 1)
+				spread = math.max(even - col_gap, 0)
+				x += even if even >= col_gap else free / 2
+			}
+		}
+		cit := _ui_iterate_children(comp)
+		for c in _ui_next_child(&cit) {
+			if _out_of_flow(c) || c.wrap_row != r do continue
+			align_y := c.align_self_y.? or_else comp.layout.align_y
+			c.calc_bounds.x = x
+			c.calc_bounds.y = y + (row_heights[r] - c.calc_bounds.h) * _align_factor(int(align_y))
+			x += c.calc_bounds.w + col_gap + spread
+		}
+		y += row_heights[r] + row_gap
+	}
+}
+
 _ui_size_children_on_axis :: proc(comp: ^Component, horiz: bool) {
 	along := _along(comp, horiz)
 	lo, hi := _axis_padding(comp, horiz)
@@ -522,6 +662,7 @@ _ui_size_children_on_axis :: proc(comp: ^Component, horiz: bool) {
 
 	it := _ui_iterate_children(comp)
 	for c in _ui_next_child(&it) {
+		if c.explicit_rect != nil do continue
 		s := _axis_sizing(c, horiz)
 		if s.type == .Percent {
 			_axis_size(c, horiz)^ = _clamp_sizing(s.value * content, s)
@@ -529,14 +670,14 @@ _ui_size_children_on_axis :: proc(comp: ^Component, horiz: bool) {
 			_axis_size(c, horiz)^ = math.max(_axis_size(c, horiz)^, _clamp_sizing(content, s))
 		}
 	}
-	if !along do return
+	if !along || (horiz && comp.layout.wrap) do return
 
 	// split leftover by weight, pin anything outside floor or max and re-split
 	free := content
 	count: int
 	it = _ui_iterate_children(comp)
 	for c in _ui_next_child(&it) {
-		if c.floating do continue
+		if _out_of_flow(c) do continue
 		count += 1
 		c.grow_frozen = false
 		if _axis_sizing(c, horiz).type != .Grow do free -= _axis_size(c, horiz)^
@@ -549,7 +690,7 @@ _ui_size_children_on_axis :: proc(comp: ^Component, horiz: bool) {
 		it = _ui_iterate_children(comp)
 		for c in _ui_next_child(&it) {
 			s := _axis_sizing(c, horiz)
-			if c.floating || s.type != .Grow do continue
+			if _out_of_flow(c) || s.type != .Grow do continue
 			if c.grow_frozen {
 				space -= _axis_size(c, horiz)^
 			} else {
@@ -563,7 +704,7 @@ _ui_size_children_on_axis :: proc(comp: ^Component, horiz: bool) {
 		it = _ui_iterate_children(comp)
 		for c in _ui_next_child(&it) {
 			s := _axis_sizing(c, horiz)
-			if c.floating || s.type != .Grow || c.grow_frozen do continue
+			if _out_of_flow(c) || s.type != .Grow || c.grow_frozen do continue
 			share := space * _grow_weight(s) / weight_sum
 			if share < _axis_size(c, horiz)^ {
 				c.grow_frozen = true
@@ -579,7 +720,7 @@ _ui_size_children_on_axis :: proc(comp: ^Component, horiz: bool) {
 		it = _ui_iterate_children(comp)
 		for c in _ui_next_child(&it) {
 			s := _axis_sizing(c, horiz)
-			if c.floating || s.type != .Grow || c.grow_frozen do continue
+			if _out_of_flow(c) || s.type != .Grow || c.grow_frozen do continue
 			_axis_size(c, horiz)^ = space * _grow_weight(s) / weight_sum
 		}
 		return
@@ -619,6 +760,7 @@ _ui_start_cursor :: proc(ctx: ^UIContext, c: ^Component) {
 }
 
 _ui_position_components :: proc(ctx: ^UIContext) {
+	_ui_apply_wheel_scroll(ctx)
 	_ui_start_cursor(ctx, ctx.root)
 	ctx.max_float_depth = 0
 	it := _ui_iterate_pre_order(ctx)
@@ -689,8 +831,11 @@ _ui_position_components :: proc(ctx: ^UIContext) {
 			root := ctx.root.calc_bounds
 			c.calc_bounds.x = clamp(c.calc_bounds.x, root.x, math.max(root.x, root.x + root.w - c.calc_bounds.w))
 			c.calc_bounds.y = clamp(c.calc_bounds.y, root.y, math.max(root.y, root.y + root.h - c.calc_bounds.h))
-		} else if parent.layout.dir == .Grid {
-			// placed with its siblings by _ui_place_grid_children
+		} else if r, has_rect := c.explicit_rect.?; has_rect {
+			c.calc_bounds.x = pb.x + pad.left + r.x
+			c.calc_bounds.y = pb.y + pad.top + r.y
+		} else if parent.layout.dir == .Grid || (parent.layout.wrap && parent.wrap_row_count > 0) {
+			// placed with its siblings by _ui_place_grid_children or _ui_place_wrap_children
 		} else if parent.layout.dir == .Stack {
 			align_x := c.align_self_x.? or_else parent.layout.align_x
 			align_y := c.align_self_y.? or_else parent.layout.align_y
@@ -720,9 +865,12 @@ _ui_position_components :: proc(ctx: ^UIContext) {
 			c.calc_bounds.y -= parent.scroll.y
 		}
 
-		if c.layout.scroll != {} do _ui_scroll(ctx, c)
 		_ui_start_cursor(ctx, c)
-		if c.layout.dir == .Grid do _ui_place_grid_children(ctx, c)
+		if c.layout.dir == .Grid {
+			_ui_place_grid_children(ctx, c)
+		} else if c.layout.wrap && c.wrap_row_count > 0 {
+			_ui_place_wrap_children(ctx, c)
+		}
 	}
 }
 
@@ -1578,4 +1726,144 @@ test_grid_col_span_and_wrap :: proc(t: ^testing.T) {
 	_ui_layout_components(&ctx)
 
 	testing.expect(t, _approx(last.calc_bounds.x + last.calc_bounds.w, 546), "right edge of last column matches grid width")
+}
+
+@(test)
+test_layout_wrap_breaks_rows_and_expands_fit_height :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	ctx: UIContext
+	_test_init_ctx(&ctx)
+	box := _test_open_comp(&ctx, ui_fixed(150), ui_fit(), .Horizontal, child_gaps = 10)
+	box.layout.wrap = true
+	a := _test_leaf(&ctx, ui_fixed(60), ui_fixed(20))
+	b := _test_leaf(&ctx, ui_fixed(60), ui_fixed(30))
+	c := _test_leaf(&ctx, ui_fixed(60), ui_fixed(25))
+	d := _test_leaf(&ctx, ui_fixed(40), ui_fixed(25))
+	_test_close_comp(&ctx)
+
+	_ui_layout_components(&ctx)
+
+	// Row 0: a (60) + 10 + b (60) = 130 <= 150, height 30
+	// Row 1: c (60) + 10 + d (40) = 110 <= 150, height 25
+	// Total height: 30 + 10 + 25 = 65
+	testing.expect_value(t, box.wrap_row_count, 2)
+	testing.expect(t, _approx(box.calc_bounds.h, 65), "fit height sums wrapped rows + row gap")
+	testing.expect(t, _approx(a.calc_bounds.x, 0) && _approx(b.calc_bounds.x, 70), "row 0 items")
+	testing.expect(t, _approx(c.calc_bounds.x, 0) && _approx(c.calc_bounds.y, 40), "row 1 starts below row 0")
+	testing.expect(t, _approx(d.calc_bounds.x, 70) && _approx(d.calc_bounds.y, 40), "row 1 second item")
+
+	// Grow wrap container shrinks below unwrapped width to share space with a fixed sibling
+	_test_init_ctx(&ctx)
+	row := _test_open_comp(&ctx, ui_fixed(250), ui_fit(), .Horizontal, child_gaps = 10)
+	wrap_box := _test_open_comp(&ctx, ui_grow(), ui_fit(), .Horizontal, child_gaps = 10)
+	wrap_box.layout.wrap = true
+	for _ in 0 ..< 4 do _test_leaf(&ctx, ui_fixed(60), ui_fixed(20))
+	_test_close_comp(&ctx)
+	side := _test_leaf(&ctx, ui_fixed(100), ui_fixed(20))
+	_test_close_comp(&ctx)
+
+	_ui_layout_components(&ctx)
+
+	// 250 - 100 - 10 = 140 for wrap_box -> 2 items per row (60+10+60=130 <= 140), 2 rows
+	testing.expect(t, _approx(wrap_box.calc_bounds.w, 140) && _approx(side.calc_bounds.x, 150), "wrap grow shrinks to fit sibling")
+	testing.expect_value(t, wrap_box.wrap_row_count, 2)
+}
+
+@(test)
+test_scroll_area_reserves_gutter_and_cleans_corner :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	ctx: UIContext
+	ctx.theme = DEFAULT_THEME
+	frame :: proc(ctx: ^UIContext, child_w, child_h: f32) -> (content, y_bar, x_bar: ^Component) {
+		_test_init_ctx(ctx)
+		if ui_scroll_area(ctx, {w = ui_fixed(100), h = ui_fixed(100), scroll = {.X, .Y}}) {
+			content = ctx.current_component
+			_test_leaf(ctx, ui_fixed(child_w), ui_fixed(child_h))
+		}
+		area := ctx.root.first_child
+		_ui_layout_components(ctx)
+		it := _ui_iterate_children(area)
+		for ch in _ui_next_child(&it) {
+			if ch == content do continue
+			bar := ch.first_child if ch.first_child != nil else ch
+			if bar.paint_args.orientation == .Vertical do y_bar = bar
+			if bar.paint_args.orientation == .Horizontal do x_bar = bar
+		}
+		return
+	}
+
+	// Frame 1 measures overflow; Frame 2 reserves both gutters and shortens both bars at the corner
+	frame(&ctx, 200, 200)
+	content, y_bar, x_bar := frame(&ctx, 200, 200)
+	thick := DEFAULT_THEME.scrollbar.size.x
+	testing.expect(t, y_bar != nil && x_bar != nil, "both scrollbars appear")
+	testing.expect(t, _approx(content.layout.padding.right, thick) && _approx(content.layout.padding.bottom, thick), "gutters reserved in content padding")
+	testing.expect(t, _approx(y_bar.calc_bounds.h, 100 - thick) && _approx(x_bar.calc_bounds.w, 100 - thick), "corner left clean")
+
+	// Shrinking content to 95x95 (fits un-guttered 100x100) clears both bars without mutual latch
+	frame(&ctx, 95, 95)
+	_, y_bar, x_bar = frame(&ctx, 95, 95)
+	testing.expect(t, y_bar == nil && x_bar == nil, "both bars clear when content fits un-guttered viewport")
+}
+
+@(test)
+test_next_rect_clips_and_scrolls_unlike_float :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	ctx: UIContext
+	_test_init_ctx(&ctx)
+	box := _test_open_comp(&ctx, ui_fixed(100), ui_fixed(80), .Vertical)
+	box.layout.scroll = {.Y}
+	box.layout.padding = ui_pad(10)
+	_test_leaf(&ctx, ui_fixed(80), ui_fixed(200))
+	ui_set_next_rect(&ctx, {15, 50, 40, 20})
+	pinned := _test_leaf(&ctx, ui_fixed(1), ui_fixed(1))
+	ui_set_next_float(&ctx, {align_x = .Right, align_y = .Bottom, offset = {10, 10}})
+	floated := _test_leaf(&ctx, ui_fixed(40), ui_fixed(20))
+	_test_close_comp(&ctx)
+
+	ctx.scroll_target[.Y] = box.id
+	ctx.mouse.scroll_delta = {0, -20}
+	_ui_layout_components(&ctx)
+	_ui_resolve_clips(&ctx)
+
+	// pinned is placed at parent content (10,10) + (15,50) - scroll (0,20) = (25, 40), clipped to box
+	testing.expect(t, _approx(pinned.calc_bounds.x, 25) && _approx(pinned.calc_bounds.y, 40), "explicit rect offset by padding and scroll")
+	testing.expect(t, _approx(pinned.calc_bounds.w, 40) && _approx(pinned.calc_bounds.h, 20), "explicit rect sets size")
+	testing.expect_value(t, pinned.clip_rect, box.calc_bounds)
+	testing.expect_value(t, floated.clip_rect, ctx.root.calc_bounds)
+}
+
+@(test)
+test_scroll_chaining_and_scroll_to :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	ctx: UIContext
+	frame :: proc(ctx: ^UIContext, delta: f32) -> (outer, inner: ^Component) {
+		_test_init_ctx(ctx)
+		outer = _test_open_comp(ctx, ui_fixed(100), ui_fixed(100), .Vertical)
+		outer.layout.scroll = {.Y}
+		inner = _test_open_comp(ctx, ui_fixed(100), ui_fixed(60), .Vertical)
+		inner.layout.scroll = {.Y}
+		_test_leaf(ctx, ui_fixed(80), ui_fixed(100)) // 40px scroll range
+		_test_close_comp(ctx)
+		_test_leaf(ctx, ui_fixed(80), ui_fixed(200)) // outer has 160px scroll range
+		_test_close_comp(ctx)
+		ctx.scroll_target[.Y] = inner.id
+		ctx.mouse.scroll_delta = {0, delta}
+		_ui_layout_components(ctx)
+		return
+	}
+
+	// Scroll down 70px on inner (max 40px): inner consumes 40px, outer chains leftover 30px
+	outer, inner := frame(&ctx, -70)
+	testing.expect(t, _approx(inner.scroll.y, 40) && _approx(outer.scroll.y, 30), "leftover wheel chains to outer scroll")
+
+	// ui_list_scroll_to brings row 8 (row_h = 20 -> y = 160..180) into 100px viewport -> offset = 80
+	_test_init_ctx(&ctx)
+	list := _test_open_comp(&ctx, ui_fixed(100), ui_fixed(100), .Vertical)
+	list.layout.scroll = {.Y}
+	s := _ui_scroll_state(&ctx, list.id)
+	s.content.y, s.view.y = 400, 100
+	ui_list_scroll_to(&ctx, 8, 20)
+	_test_close_comp(&ctx)
+	testing.expect(t, _approx(s.offset.y, 80), "ui_list_scroll_to scrolls minimally to show row 8")
 }

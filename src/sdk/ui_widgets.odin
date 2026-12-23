@@ -413,6 +413,11 @@ ui_set_next_span :: proc(ctx: ^UIContext, cols: int) {
 	ctx.next_pending = true
 }
 
+ui_set_next_rect :: proc(ctx: ^UIContext, rect: RectF32) {
+	ctx.next.rect = rect
+	ctx.next_pending = true
+}
+
 ui_set_next_float :: proc(ctx: ^UIContext, placement: FloatPlacement) {
 	ctx.next.float = placement
 	ctx.next_pending = true
@@ -566,9 +571,20 @@ ui_scroll_area :: proc(ctx: ^UIContext, layout: Layout = {}, loc := #caller_loca
 	if l.scroll == {} do l.scroll = {.Y}
 	if l.w.type != .Fit do l.w = ui_grow()
 	if l.h.type != .Fit do l.h = ui_grow()
-	ui_set_layout(ctx, content, l)
 	// before the content, so a list builds the rows the bar scrolled to
 	s := _ui_scroll_state(ctx, content.id)
+	t := ui_theme(ctx)
+	thick := _painter_size(&t.scrollbar, DEFAULT_THEME.scrollbar.size).x
+	// Un-guttered check breaks mutual X/Y scrollbar latch when content shrinks back to fit
+	raw_w := s.content.x - s.gutter.x
+	raw_h := s.content.y - s.gutter.y
+	both_fit := (!(.X in l.scroll) || raw_w <= s.view.x) && (!(.Y in l.scroll) || raw_h <= s.view.y)
+	show_x := !both_fit && .X in l.scroll && s.content.x > s.view.x
+	show_y := !both_fit && .Y in l.scroll && s.content.y > s.view.y
+	s.gutter = {thick if show_y else 0, thick if show_x else 0}
+	l.padding.right += s.gutter.x
+	l.padding.bottom += s.gutter.y
+	ui_set_layout(ctx, content, l)
 	disabled := area.disabled
 	for a in l.scroll do _ui_scrollbar_drag(ctx, ui_salt_id(area.id, _SALT_SCROLLBAR + u64(a)), s, a, disabled)
 	return true
@@ -579,20 +595,34 @@ _ui_scroll_area_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Sour
 	area := ctx.current_component
 	s := _ui_scroll_state(ctx, content.id)
 	t := ui_theme(ctx)
-	thick := ui_fixed(_painter_size(&t.scrollbar, DEFAULT_THEME.scrollbar.size).x)
+	thick_px := _painter_size(&t.scrollbar, DEFAULT_THEME.scrollbar.size).x
+	thick := ui_fixed(thick_px)
+	show_y := s.gutter.x > 0
+	show_x := s.gutter.y > 0
 	for a in content.layout.scroll {
 		i := int(a)
-		if s.content[i] <= s.view[i] do continue
+		if (a == .Y && !show_y) || (a == .X && !show_x) do continue
+		slot: ^Component
+		if show_x && show_y {
+			slot = ui_open_component(ctx)
+			if a == .Y {
+				slot.layout = {w = thick, h = ui_grow(), padding = {0, 0, 0, thick_px}}
+				slot.align_self_x = .Right
+			} else {
+				slot.layout = {w = ui_grow(), h = thick, padding = {0, 0, thick_px, 0}}
+				slot.align_self_y = .Bottom
+			}
+		}
 		bar := ui_open_component(ctx)
 		bar.id = ui_salt_id(area.id, _SALT_SCROLLBAR + u64(a))
 		bar.interactive = true
 		bar.retained = _ui_retained_get(ctx, bar.id)
 		if a == .Y {
 			bar.layout.w, bar.layout.h = thick, ui_grow()
-			bar.align_self_x = .Right
+			if slot == nil do bar.align_self_x = .Right
 		} else {
 			bar.layout.w, bar.layout.h = ui_grow(), thick
-			bar.align_self_y = .Bottom
+			if slot == nil do bar.align_self_y = .Bottom
 		}
 		bar.paint_args = {
 			orientation = .Vertical if a == .Y else .Horizontal,
@@ -600,6 +630,7 @@ _ui_scroll_area_close :: proc(ctx: ^UIContext, layout: Layout, loc: runtime.Sour
 		}
 		ui_set_painter(bar, &t.scrollbar, paint_scrollbar)
 		ui_close_component(ctx)
+		if slot != nil do ui_close_component(ctx)
 	}
 	ui_close_component(ctx)
 }
@@ -649,6 +680,39 @@ ui_list_get_visible_range :: proc(ctx: ^UIContext, count: int, row_h: f32) -> (f
 	c.layout.padding.top += f32(first) * pitch
 	c.layout.padding.bottom += f32(count - last) * pitch
 	return
+}
+
+// Scrolls the nearest enclosing scroll container minimally to bring rect (content coords) into view
+ui_scroll_to :: proc(ctx: ^UIContext, rect: RectF32) {
+	c := ctx.current_component
+	for c != nil && c.layout.scroll == {} do c = c.parent
+	if c == nil do return
+	s := _ui_scroll_state(ctx, c.id)
+	for a in c.layout.scroll {
+		i := int(a)
+		lo := rect.x if a == .X else rect.y
+		sz := rect.w if a == .X else rect.h
+		view := s.view[i]
+		if view <= 0 {
+			s.offset[i] = math.max(lo, 0)
+			continue
+		}
+		if lo < s.offset[i] {
+			s.offset[i] = lo
+		} else if lo + sz > s.offset[i] + view {
+			s.offset[i] = lo + sz - view
+		}
+		if s.content[i] > 0 do s.offset[i] = clamp(s.offset[i], 0, math.max(s.content[i] - view, 0))
+	}
+}
+
+ui_list_scroll_to :: proc(ctx: ^UIContext, row: int, row_h: f32) {
+	c := ctx.current_component
+	for c != nil && !(.Y in c.layout.scroll) do c = c.parent
+	if c == nil do return
+	pitch := row_h + c.layout.gap
+	y := c.layout.padding.top + f32(max(row, 0)) * pitch
+	ui_scroll_to(ctx, {0, y, 0, row_h})
 }
 
 // grows on both axes by default, paint gets user as p.user_ptr

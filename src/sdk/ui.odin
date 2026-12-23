@@ -431,6 +431,7 @@ Component :: struct {
 	align_self_x: Maybe(AlignX),
 	align_self_y: Maybe(AlignY),
 	col_span: int, // grid, 0 or 1 = single column
+	explicit_rect: Maybe(RectF32), // parent-content design coords, out of flow, clipped by parent
 
 	// out of flow, drawn on top, clamped to root
 	floating: bool,
@@ -446,6 +447,8 @@ Component :: struct {
 	clip_rect: RectF32, // after snapping
 	grow_frozen: bool, // grow pass scratch
 	grid_col_w, grid_row_h: []f32, // solved grid tracks, frame-allocated
+	wrap_row: int, // row index assigned by _ui_wrap_pass
+	wrap_row_count: int, // number of wrapped rows for Layout.wrap containers
 	scroll: Vec2f, // positioning pass scratch, this frame's offset
 
 	parent: ^Component,
@@ -1058,6 +1061,11 @@ ui_close_component :: proc(ctx: ^UIContext) {
 	if x, ok := over.align_x.?; ok do comp.align_self_x = x
 	if y, ok := over.align_y.?; ok do comp.align_self_y = y
 	if over.span > 0 do comp.col_span = over.span
+	if r, ok := over.rect.?; ok {
+		comp.explicit_rect = r
+		comp.layout.w = ui_fixed(r.w)
+		comp.layout.h = ui_fixed(r.h)
+	}
 	if f, ok := over.float.?; ok {
 		comp.floating = true
 		comp.float = f
