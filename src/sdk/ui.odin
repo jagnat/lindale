@@ -9,6 +9,8 @@ import "core:log"
 import "core:testing"
 import b "../bridge"
 
+Cursor :: b.Cursor
+
 TextRole :: enum { Body, Small, Caption, Title, Value }
 
 ColorRole :: enum { Fill, FillHover, FillActive, FillSelected, Track, Text, Border }
@@ -538,6 +540,8 @@ UIContext :: struct {
 	drag_source_id: Id,
 	drag_active: bool,
 	drag_dropped: bool,
+	requested_cursor: Cursor,
+	applied_cursor: Cursor,
 	last_signal: Signal,
 	last_comp: ^Component, // of last_signal, hit regions attach to it
 	raw_mouse: MouseState, // unzoomed, drained from plugin.input
@@ -832,6 +836,26 @@ ui_drop_target :: proc(ctx: ^UIContext, tag: u32) -> (payload: DragPayload, hove
 	over := ctx.hit_id != 0 && (ctx.hit_id == comp.id || _ui_is_descendant(ctx, ctx.hit_id, comp.id))
 	if !over do return {}, false, false
 	return ctx.drag_payload, true, ctx.drag_dropped
+}
+
+// Resets to .Default each frame; syncs OS cursor at frame end on change
+ui_set_cursor :: proc(ctx: ^UIContext, c: Cursor) {
+	ctx.requested_cursor = c
+}
+
+// Reads clipboard text into the frame allocator
+ui_clipboard_get :: proc(ctx: ^UIContext) -> string {
+	if ctx.plugin == nil || ctx.plugin.host == nil || ctx.plugin.host.platform == nil do return ""
+	fn := ctx.plugin.host.platform.clipboard_get
+	if fn == nil do return ""
+	return fn(ctx.plugin.host.renderer, ui_frame_allocator(ctx))
+}
+
+ui_clipboard_set :: proc(ctx: ^UIContext, text: string) {
+	if ctx.plugin == nil || ctx.plugin.host == nil || ctx.plugin.host.platform == nil do return
+	fn := ctx.plugin.host.platform.clipboard_set
+	if fn == nil do return
+	fn(ctx.plugin.host.renderer, text)
 }
 
 ui_frame_dt :: proc(ctx: ^UIContext) -> f32 {
@@ -1272,6 +1296,7 @@ ui_frame_begin :: proc(ctx: ^UIContext) {
 	ctx.next_pending = false
 	ctx.last_comp = nil
 	ctx.last_signal = {}
+	ctx.requested_cursor = .Default
 	ctx.frame_counter += 1
 	ctx.root = _ui_alloc_component(ctx)
 	size := ctx.plugin.host.platform.get_size(ctx.plugin.host.renderer)
@@ -1299,6 +1324,12 @@ ui_frame_end :: proc(ctx: ^UIContext) {
 	if ctx.pending_theme != nil {
 		ctx.theme = ctx.pending_theme^
 		ctx.pending_theme = nil
+	}
+	if ctx.requested_cursor != ctx.applied_cursor {
+		ctx.applied_cursor = ctx.requested_cursor
+		if ctx.plugin != nil && ctx.plugin.host != nil && ctx.plugin.host.platform != nil && ctx.plugin.host.platform.set_cursor != nil {
+			ctx.plugin.host.platform.set_cursor(ctx.plugin.host.renderer, ctx.applied_cursor)
+		}
 	}
 	ctx.current_component = nil
 }

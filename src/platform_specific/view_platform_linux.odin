@@ -5,8 +5,10 @@ import "core:fmt"
 import "core:log"
 import "core:math"
 import "core:math/linalg"
+import "core:mem"
 import "core:strconv"
 import "core:strings"
+import "core:time"
 
 import gl "vendor:OpenGL"
 import "vendor:x11/xlib"
@@ -97,6 +99,12 @@ GLRenderer :: struct {
 	focus_serial: uint,
 	last_click_time: xlib.Time,
 	last_click_button: bridge.MouseButton,
+	cursors: [bridge.Cursor]xlib.Cursor,
+	atom_clipboard: xlib.Atom,
+	atom_utf8: xlib.Atom,
+	atom_targets: xlib.Atom,
+	atom_prop: xlib.Atom,
+	clipboard_text: string,
 	on_repaint: proc "c" (rawptr),
 	on_repaint_data: rawptr,
 	ctx: runtime.Context,
@@ -136,6 +144,10 @@ renderer_create :: proc(parent: rawptr, width, height: i32) -> bridge.Renderer {
 	renderer.ctx = context
 	// held keys repeat without fake releases
 	xlib.XkbSetDetectableAutoRepeat(display, true, nil)
+	renderer.atom_clipboard = xlib.InternAtom(display, "CLIPBOARD", false)
+	renderer.atom_utf8 = xlib.InternAtom(display, "UTF8_STRING", false)
+	renderer.atom_targets = xlib.InternAtom(display, "TARGETS", false)
+	renderer.atom_prop = xlib.InternAtom(display, "LINDALE_CLIPBOARD", false)
 
 	renderer.scale_factor = get_scale_factor(display)
 	renderer.logical_width = width
@@ -272,6 +284,10 @@ renderer_destroy :: proc(r: bridge.Renderer) {
 		glXDestroyContext(renderer.display, renderer.gl_context)
 	}
 
+	for cur in renderer.cursors {
+		if cur != 0 do xlib.FreeCursor(renderer.display, cur)
+	}
+	delete(renderer.clipboard_text)
 	if renderer.window != 0 do xlib.DestroyWindow(renderer.display, renderer.window)
 	if renderer.colormap != 0 do xlib.FreeColormap(renderer.display, renderer.colormap)
 	xlib.CloseDisplay(renderer.display)
@@ -478,6 +494,35 @@ process_events :: proc(renderer: ^GLRenderer) {
 				for c in buf[:n] do bridge.input_push(input, bridge.TextEvent{rune(c)})
 			}
 
+		case .SelectionRequest:
+			ev := &event.xselectionrequest
+			reply: xlib.XEvent
+			reply.type = .SelectionNotify
+			reply.xselection = {
+				type = .SelectionNotify,
+				display = ev.display,
+				requestor = ev.requestor,
+				selection = ev.selection,
+				target = ev.target,
+				property = xlib.None,
+				time = ev.time,
+			}
+			prop := ev.property if ev.property != xlib.None else ev.target
+			if ev.selection == renderer.atom_clipboard {
+				XA_STRING :: xlib.Atom(31)
+				PROP_MODE_REPLACE :: i32(0)
+				if ev.target == renderer.atom_targets {
+					targets := [3]xlib.Atom{renderer.atom_targets, renderer.atom_utf8, XA_STRING}
+					xlib.ChangeProperty(renderer.display, ev.requestor, prop, xlib.XA_ATOM, 32, PROP_MODE_REPLACE, ([^]u8)(&targets[0]), len(targets))
+					reply.xselection.property = prop
+				} else if ev.target == renderer.atom_utf8 || ev.target == XA_STRING {
+					xlib.ChangeProperty(renderer.display, ev.requestor, prop, ev.target, 8, PROP_MODE_REPLACE, raw_data(renderer.clipboard_text), i32(len(renderer.clipboard_text)))
+					reply.xselection.property = prop
+				}
+			}
+			xlib.SendEvent(renderer.display, ev.requestor, false, {}, &reply)
+			xlib.Flush(renderer.display)
+
 		case .FocusOut:
 			// NotifyPointer comes from taking focus, older serials predate SetInputFocus
 			if event.xfocus.detail == .NotifyPointer || event.xfocus.serial < renderer.focus_serial do continue
@@ -504,6 +549,76 @@ renderer_resize :: proc(r: bridge.Renderer, width, height: i32) {
 	xlib.Flush(renderer.display)
 
 	resize_internal(renderer, width, height, renderer.scale_factor)
+}
+
+_x_cursor_shape :: proc(c: bridge.Cursor) -> xlib.CursorShape {
+	switch c {
+	case .Default: return .XC_left_ptr
+	case .Pointer: return .XC_hand2
+	case .ResizeX: return .XC_sb_h_double_arrow
+	case .ResizeY: return .XC_sb_v_double_arrow
+	case .Text:    return .XC_xterm
+	case .Grab:    return .XC_fleur
+	}
+	return .XC_left_ptr
+}
+
+renderer_set_cursor :: proc(r: bridge.Renderer, c: bridge.Cursor) {
+	renderer := cast(^GLRenderer)r
+	if renderer == nil || renderer.window == 0 do return
+	if c == .Default {
+		xlib.UndefineCursor(renderer.display, renderer.window)
+	} else {
+		if renderer.cursors[c] == 0 {
+			renderer.cursors[c] = xlib.CreateFontCursor(renderer.display, _x_cursor_shape(c))
+		}
+		xlib.DefineCursor(renderer.display, renderer.window, renderer.cursors[c])
+	}
+	xlib.Flush(renderer.display)
+}
+
+renderer_clipboard_get :: proc(r: bridge.Renderer, alloc: mem.Allocator) -> string {
+	renderer := cast(^GLRenderer)r
+	if renderer == nil || renderer.window == 0 do return ""
+	d := renderer.display
+	owner := xlib.GetSelectionOwner(d, renderer.atom_clipboard)
+	if owner == xlib.None do return ""
+	if owner == renderer.window do return strings.clone(renderer.clipboard_text, alloc)
+
+	xlib.DeleteProperty(d, renderer.window, renderer.atom_prop)
+	xlib.ConvertSelection(d, renderer.atom_clipboard, renderer.atom_utf8, renderer.atom_prop, renderer.window, xlib.CurrentTime)
+	xlib.Flush(d)
+
+	ev: xlib.XEvent
+	deadline := time.tick_now()
+	got := false
+	for time.duration_milliseconds(time.tick_since(deadline)) < 100 {
+		if xlib.CheckTypedWindowEvent(d, renderer.window, .SelectionNotify, &ev) {
+			got = ev.xselection.property != xlib.None
+			break
+		}
+		time.sleep(time.Millisecond)
+	}
+	if !got do return ""
+
+	actual_type: xlib.Atom
+	actual_format: i32
+	nitems, bytes_after: uint
+	data: [^]u8
+	status := xlib.GetWindowProperty(d, renderer.window, renderer.atom_prop, 0, 1 << 20, true, xlib.AnyPropertyType, &actual_type, &actual_format, &nitems, &bytes_after, &data)
+	if status != 0 || data == nil do return ""
+	defer xlib.Free(data)
+	if actual_format != 8 || nitems == 0 do return ""
+	return strings.clone(string(data[:nitems]), alloc)
+}
+
+renderer_clipboard_set :: proc(r: bridge.Renderer, text: string) {
+	renderer := cast(^GLRenderer)r
+	if renderer == nil || renderer.window == 0 do return
+	delete(renderer.clipboard_text)
+	renderer.clipboard_text = strings.clone(text)
+	xlib.SetSelectionOwner(renderer.display, renderer.atom_clipboard, renderer.window, xlib.CurrentTime)
+	xlib.Flush(renderer.display)
 }
 
 @(private="file")

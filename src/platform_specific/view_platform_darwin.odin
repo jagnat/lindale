@@ -3,6 +3,8 @@ package platform_specific
 import "base:runtime"
 import "core:log"
 import "core:math/linalg"
+import "core:mem"
+import "core:strings"
 
 import F "vendor:darwin/AppKit"
 import MTL "vendor:darwin/Metal"
@@ -23,9 +25,13 @@ foreign ObjCRuntime {
 	objc_msgSendSuper2 :: proc "c" (super: rawptr, op: ^intrinsics.objc_selector, #c_vararg args: ..any) -> ^intrinsics.objc_object ---
 }
 
-// Minimal binding for NSTrackingArea (not in Odin's vendor libs)
+// Minimal bindings (not in Odin's vendor libs)
 @(objc_class="NSTrackingArea")
 NSTrackingArea :: struct { using _: intrinsics.objc_object }
+@(objc_class="NSCursor")
+NSCursor :: struct { using _: intrinsics.objc_object }
+@(objc_class="NSPasteboard")
+NSPasteboard :: struct { using _: intrinsics.objc_object }
 
 shader_source := #load("shader.metal")
 
@@ -99,6 +105,7 @@ LindaleMetalViewVar :: struct {
 	ctx: runtime.Context,
 	input: ^bridge.InputQueue,
 	editing: bool, // keys go to the host otherwise
+	cursor: bridge.Cursor,
 	on_repaint: proc "c" (rawptr),
 	on_repaint_data: rawptr,
 }
@@ -201,6 +208,23 @@ LindaleMetalView_wantsUpdateLayer :: proc (self: ^LindaleMetalView) -> F.BOOL {
 @(objc_type=LindaleMetalView, objc_implement)
 LindaleMetalView_isFlipped :: proc (self: ^LindaleMetalView) -> F.BOOL {
 	return true
+}
+
+_mac_cursor :: proc(c: bridge.Cursor) -> ^NSCursor {
+	switch c {
+	case .Default: return intrinsics.objc_send(^NSCursor, NSCursor, "arrowCursor")
+	case .Pointer: return intrinsics.objc_send(^NSCursor, NSCursor, "pointingHandCursor")
+	case .ResizeX: return intrinsics.objc_send(^NSCursor, NSCursor, "resizeLeftRightCursor")
+	case .ResizeY: return intrinsics.objc_send(^NSCursor, NSCursor, "resizeUpDownCursor")
+	case .Text:    return intrinsics.objc_send(^NSCursor, NSCursor, "IBeamCursor")
+	case .Grab:    return intrinsics.objc_send(^NSCursor, NSCursor, "closedHandCursor")
+	}
+	return intrinsics.objc_send(^NSCursor, NSCursor, "arrowCursor")
+}
+
+@(objc_type=LindaleMetalView, objc_implement, objc_selector="cursorUpdate:")
+LindaleMetalView_cursorUpdate :: proc (self: ^LindaleMetalView, event: ^F.Event) {
+	intrinsics.objc_send(nil, _mac_cursor(self.cursor), "set")
 }
 
 @(private)
@@ -474,6 +498,31 @@ renderer_resize :: proc(r: bridge.Renderer, width, height: i32) {
 	if renderer == nil do return
 	scale_factor := get_backing_scale_factor(renderer)
 	resize_internal(renderer, width, height, scale_factor)
+}
+
+renderer_set_cursor :: proc(r: bridge.Renderer, c: bridge.Cursor) {
+	renderer := cast(^MetalRenderer)r
+	if renderer == nil || renderer.view == nil do return
+	renderer.view.cursor = c
+	intrinsics.objc_send(nil, _mac_cursor(c), "set")
+}
+
+renderer_clipboard_get :: proc(r: bridge.Renderer, alloc: mem.Allocator) -> string {
+	pb := intrinsics.objc_send(^NSPasteboard, NSPasteboard, "generalPasteboard")
+	if pb == nil do return ""
+	ns_str := intrinsics.objc_send(^F.String, pb, "stringForType:", F.AT("public.utf8-plain-text"))
+	if ns_str == nil do return ""
+	return strings.clone(ns_str->odinString(), alloc)
+}
+
+renderer_clipboard_set :: proc(r: bridge.Renderer, text: string) {
+	pb := intrinsics.objc_send(^NSPasteboard, NSPasteboard, "generalPasteboard")
+	if pb == nil do return
+	intrinsics.objc_send(F.Integer, pb, "clearContents")
+	ns_str := F.String.alloc()->initWithBytes(raw_data(text), F.UInteger(len(text)), F.UTF8StringEncoding)
+	if ns_str == nil do return
+	defer ns_str->release()
+	intrinsics.objc_send(F.BOOL, pb, "setString:forType:", ns_str, F.AT("public.utf8-plain-text"))
 }
 
 @(private)

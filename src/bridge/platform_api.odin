@@ -36,6 +36,8 @@ KeyModifiers :: enum {
 
 MouseButton :: enum { Left, Right, Middle }
 
+Cursor :: enum { Default, Pointer, ResizeX, ResizeY, Text, Grab }
+
 MouseState :: struct {
 	pos: Vec2f,
 	down: bit_set[MouseButton],
@@ -272,8 +274,11 @@ PlatformApi :: struct {
 	upload_instances:  proc(r: Renderer, instances: []DrawInstance),
 	begin_pass:        proc(r: Renderer, clear_color: ColorF32),
 	end_pass:          proc(r: Renderer),
-	draw:              proc(r: Renderer, cmd: DrawCommand),
+	draw:               proc(r: Renderer, cmd: DrawCommand),
 	set_keyboard_focus: proc(r: Renderer, focus: bool),
+	set_cursor:         proc(r: Renderer, c: Cursor),
+	clipboard_get:      proc(r: Renderer, alloc: mem.Allocator) -> string,
+	clipboard_set:      proc(r: Renderer, text: string),
 }
 
 @(test)

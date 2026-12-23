@@ -16,11 +16,24 @@ import "../bridge"
 
 // GetModuleHandleExW isn't bound in core:sys/windows
 foreign import kernel32 "system:Kernel32.lib"
+foreign import user32 "system:User32.lib"
 
 @(default_calling_convention="system")
 foreign kernel32 {
 	GetModuleHandleExW :: proc(flags: win.DWORD, module_name: win.LPCWSTR, module: ^win.HMODULE) -> win.BOOL ---
 }
+
+@(default_calling_convention="system")
+foreign user32 {
+	OpenClipboard :: proc(hwnd: win.HWND) -> win.BOOL ---
+	CloseClipboard :: proc() -> win.BOOL ---
+	EmptyClipboard :: proc() -> win.BOOL ---
+	GetClipboardData :: proc(format: win.UINT) -> win.HANDLE ---
+	SetClipboardData :: proc(format: win.UINT, mem: win.HANDLE) -> win.HANDLE ---
+}
+
+CF_UNICODETEXT :: 13
+GMEM_MOVEABLE :: 0x0002
 
 GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT :: 0x00000002
 GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS       :: 0x00000004
@@ -31,7 +44,7 @@ shader_source := #load("shader.hlsl", string)
 window_class_atom: win.ATOM
 
 @(private="file")
-arrow_cursor: win.HCURSOR
+win_cursors: [bridge.Cursor]win.HCURSOR
 
 TextureSlot :: struct {
 	texture: ^d3d11.ITexture2D,
@@ -80,6 +93,7 @@ DX11Renderer :: struct {
 	input: ^bridge.InputQueue,
 	buttons: bit_set[bridge.MouseButton], // held, for capture
 	editing: bool, // keys go to the parent otherwise
+	cursor: bridge.Cursor,
 	prev_focus: win.HWND,
 	high_surrogate: u16,
 	on_repaint: proc "c" (rawptr),
@@ -122,12 +136,24 @@ self_module :: proc() -> win.HINSTANCE {
 	return win.HINSTANCE(hmod)
 }
 
+_win_cursor :: proc "system" (c: bridge.Cursor) -> win.HCURSOR {
+	h := win_cursors[c]
+	return h if h != nil else win_cursors[.Default]
+}
+
 @(private)
 register_window_class :: proc() {
 	if window_class_atom != 0 do return
 
 	h_instance := self_module()
-	arrow_cursor = win.LoadCursorW(nil, transmute(win.LPCWSTR)uintptr(32512))
+	win_cursors = {
+		.Default = win.LoadCursorW(nil, transmute(win.LPCWSTR)uintptr(32512)), // IDC_ARROW
+		.Pointer = win.LoadCursorW(nil, transmute(win.LPCWSTR)uintptr(32649)), // IDC_HAND
+		.ResizeX = win.LoadCursorW(nil, transmute(win.LPCWSTR)uintptr(32644)), // IDC_SIZEWE
+		.ResizeY = win.LoadCursorW(nil, transmute(win.LPCWSTR)uintptr(32645)), // IDC_SIZENS
+		.Text    = win.LoadCursorW(nil, transmute(win.LPCWSTR)uintptr(32513)), // IDC_IBEAM
+		.Grab    = win.LoadCursorW(nil, transmute(win.LPCWSTR)uintptr(32649)), // IDC_HAND
+	}
 	// a Win32 window class is process-global, so two
 	// Lindale plugins in one host must not register the same name
 	class_name := win.utf8_to_wstring(fmt.tprintf("LindalePlugin_%s\x00", bridge.BUILD_ID))
@@ -138,7 +164,7 @@ register_window_class :: proc() {
 		lpfnWndProc = lindale_wndproc,
 		hInstance = h_instance,
 		lpszClassName = class_name,
-		hCursor = arrow_cursor,
+		hCursor = win_cursors[.Default],
 	}
 
 	window_class_atom = win.RegisterClassExW(&wcex)
@@ -587,12 +613,56 @@ lindale_wndproc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wParam: win.WPA
 
 	case win.WM_SETCURSOR:
 		if win.LOWORD(u32(lParam)) == win.HTCLIENT {
-			win.SetCursor(arrow_cursor)
+			win.SetCursor(_win_cursor(renderer.cursor))
 			return 1
 		}
 	}
 
 	return win.DefWindowProcW(hwnd, msg, wParam, lParam)
+}
+
+renderer_set_cursor :: proc(r: bridge.Renderer, c: bridge.Cursor) {
+	renderer := cast(^DX11Renderer)r
+	if renderer == nil do return
+	renderer.cursor = c
+	win.SetCursor(_win_cursor(c))
+}
+
+renderer_clipboard_get :: proc(r: bridge.Renderer, alloc: mem.Allocator) -> string {
+	renderer := cast(^DX11Renderer)r
+	if renderer == nil do return ""
+	if !OpenClipboard(renderer.hwnd) do return ""
+	defer CloseClipboard()
+	h := GetClipboardData(CF_UNICODETEXT)
+	if h == nil do return ""
+	ptr := win.GlobalLock(win.HGLOBAL(h))
+	if ptr == nil do return ""
+	defer win.GlobalUnlock(win.HGLOBAL(h))
+	s, err := win.wstring_to_utf8(win.wstring(ptr), -1, alloc)
+	return s if err == nil else ""
+}
+
+renderer_clipboard_set :: proc(r: bridge.Renderer, text: string) {
+	renderer := cast(^DX11Renderer)r
+	if renderer == nil do return
+	if !OpenClipboard(renderer.hwnd) do return
+	defer CloseClipboard()
+	EmptyClipboard()
+	w := win.utf8_to_utf16(text, context.temp_allocator)
+	nbytes := uint(len(w) + 1) * size_of(u16)
+	h := win.HGLOBAL(win.GlobalAlloc(GMEM_MOVEABLE, nbytes))
+	if h == nil do return
+	ptr := win.GlobalLock(h)
+	if ptr == nil {
+		win.GlobalFree(h)
+		return
+	}
+	if len(w) > 0 do mem.copy(ptr, raw_data(w), len(w) * size_of(u16))
+	([^]u16)(ptr)[len(w)] = 0
+	win.GlobalUnlock(h)
+	if SetClipboardData(CF_UNICODETEXT, win.HANDLE(h)) == nil {
+		win.GlobalFree(h)
+	}
 }
 
 renderer_resize :: proc(r: bridge.Renderer, width, height: i32) {

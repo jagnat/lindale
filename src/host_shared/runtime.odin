@@ -283,8 +283,11 @@ controller_runtime_attach_view :: proc(
 		upload_instances  = plat.renderer_upload_instances,
 		begin_pass        = plat.renderer_begin_pass,
 		end_pass          = plat.renderer_end_pass,
-		draw              = plat.renderer_draw,
+		draw               = plat.renderer_draw,
 		set_keyboard_focus = plat.renderer_set_keyboard_focus,
+		set_cursor         = plat.renderer_set_cursor,
+		clipboard_get      = plat.renderer_clipboard_get,
+		clipboard_set      = plat.renderer_clipboard_set,
 	}
 	rt.host_ctx.platform = &rt.platform_api
 	rt.host_ctx.renderer = rt.renderer
