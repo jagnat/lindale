@@ -380,6 +380,7 @@ Retained :: struct #align(16) {
 	payload_type: typeid,
 	key: Id,
 	parent: Id,
+	glide_group: Id,
 	rect: RectF32, // last frame
 	clip: RectF32,
 	hover_t, active_t: f32,
@@ -409,9 +410,15 @@ PointConstraint :: struct {
 	bounds: Maybe(RectF32), // 0..1 space, nil = {0, 0, 1, 1}
 }
 
+DragPayload :: struct {
+	tag: u32,
+	data: rawptr,
+}
+
 HitRegion :: struct {
 	next: ^HitRegion,
 	key: Id,
+	glide_group: Id,
 	rect: RectF32, // parent local
 	norm_pos: Vec2f,
 	radius: f32,
@@ -424,6 +431,7 @@ HitRegion :: struct {
 
 Component :: struct {
 	id: Id,
+	glide_group: Id,
 	interactive: bool, // set by ui_make_interactive
 	disabled: bool,
 	layout: Layout,
@@ -521,6 +529,15 @@ UIContext :: struct {
 	wheel_scroll_pos: Vec2f,
 	wheel_scroll_until: f64,
 	wheel_consumed: bool,
+	glide_stack: [UI_MAX_DEPTH]Id,
+	glide_depth: int,
+	glide_active_group: Id,
+	glide_prev_id: Id,
+	glide_entered_id: Id,
+	drag_payload: DragPayload,
+	drag_source_id: Id,
+	drag_active: bool,
+	drag_dropped: bool,
 	last_signal: Signal,
 	last_comp: ^Component, // of last_signal, hit regions attach to it
 	raw_mouse: MouseState, // unzoomed, drained from plugin.input
@@ -696,6 +713,7 @@ ui_animate :: proc(ctx: ^UIContext, id: Id, target: f32, rate: f32 = 14) -> f32 
 // Uses last frame's rect with this frame's mouse, so input lands on the frame it happens
 ui_make_interactive :: proc(ctx: ^UIContext, c: ^Component) -> Signal {
 	c.interactive = true
+	c.glide_group = ctx.glide_stack[ctx.glide_depth - 1] if ctx.glide_depth > 0 else 0
 	c.retained = _ui_retained_get(ctx, c.id)
 	s := _ui_signal_rect(ctx, c.id, c.retained.rect, c.disabled)
 	ctx.last_signal = s
@@ -714,9 +732,19 @@ _ui_signal_rect :: proc(ctx: ^UIContext, id: Id, rect: RectF32, disabled: bool) 
 		s.double_clicked = .Left in m.double_clicked
 		s.right_clicked = .Right in m.pressed
 	}
+	if id == ctx.glide_entered_id && !disabled {
+		s.pressed = true
+		ctx.drag_start = m.pos
+	}
 	if s.pressed {
 		ctx.active_id = id
 		ctx.drag_start = m.pos
+		if r, ok := ctx.retained_map[id]; ok && r.glide_group != 0 {
+			ctx.glide_active_group = r.glide_group
+		}
+	}
+	if id == ctx.glide_prev_id {
+		s.released = true
 	}
 	if ctx.active_id == id {
 		s.drag_offset = m.pos - ctx.drag_start
@@ -737,7 +765,7 @@ ui_hit_region :: proc(ctx: ^UIContext, index: Id, rect: RectF32) -> Signal {
 	k := _key_mix(c.id, index)
 	k = k if k != 0 else 1
 	h := new(HitRegion, ui_frame_allocator(ctx))
-	h^ = {key = k, rect = rect}
+	h^ = {key = k, glide_group = ctx.glide_stack[ctx.glide_depth - 1] if ctx.glide_depth > 0 else 0, rect = rect}
 	if c.regions_tail != nil {
 		c.regions_tail.next = h
 	} else {
@@ -745,6 +773,65 @@ ui_hit_region :: proc(ctx: ^UIContext, index: Id, rect: RectF32) -> Signal {
 	}
 	c.regions_tail = h
 	return _ui_signal_rect(ctx, k, _ui_retained_get(ctx, k).rect, c.disabled)
+}
+
+// Siblings inside this scope transfer active press across each other while left button is held
+@(deferred_in = _ui_glide_end)
+ui_glide_scoped :: proc(ctx: ^UIContext, loc := #caller_location) -> bool {
+	assert(ctx.glide_depth < UI_MAX_DEPTH)
+	parent_id := ctx.current_component.id if ctx.current_component != nil else 0
+	ctx.glide_stack[ctx.glide_depth] = _ui_make_key(ctx, parent_id, loc)
+	ctx.glide_depth += 1
+	return true
+}
+_ui_glide_end :: proc(ctx: ^UIContext, loc: runtime.Source_Code_Location) {
+	assert(ctx.glide_depth > 0)
+	ctx.glide_depth -= 1
+}
+
+_DRAG_THRESHOLD_PX :: f32(4)
+
+_ui_update_drag :: proc(ctx: ^UIContext) {
+	if ctx.drag_dropped || ctx.keys.focus_lost || (.Escape in ctx.keys.pressed && ctx.edit_key == 0) {
+		ctx.drag_active = false
+		ctx.drag_dropped = false
+		ctx.drag_source_id = 0
+		ctx.drag_payload = {}
+		return
+	}
+	if ctx.drag_active && .Left not_in ctx.mouse.down {
+		ctx.drag_dropped = true
+	}
+}
+
+// Attaches payload to the last widget once dragged past the drag threshold
+ui_drag_source :: proc(ctx: ^UIContext, payload: DragPayload) -> (dragging: bool) {
+	comp := ctx.last_comp
+	if comp == nil || comp.disabled do return false
+	sig := ctx.last_signal
+	if sig.dragging && !ctx.drag_active && !ctx.drag_dropped {
+		d := sig.drag_offset
+		if d.x * d.x + d.y * d.y >= _DRAG_THRESHOLD_PX * _DRAG_THRESHOLD_PX {
+			ctx.drag_active = true
+			ctx.drag_source_id = comp.id
+			ctx.drag_payload = payload
+		}
+	}
+	if ctx.drag_active && ctx.drag_source_id == comp.id {
+		ctx.drag_payload = payload
+		return !ctx.drag_dropped
+	}
+	return false
+}
+
+// Reports hover and drop on the last widget for an active drag with matching tag
+ui_drop_target :: proc(ctx: ^UIContext, tag: u32) -> (payload: DragPayload, hovered, dropped: bool) {
+	comp := ctx.last_comp
+	if comp == nil || comp.disabled do return {}, false, false
+	if !ctx.drag_active || ctx.drag_payload.tag != tag do return {}, false, false
+	over := ctx.hit_id != 0 && (ctx.hit_id == comp.id || _ui_is_descendant(ctx, ctx.hit_id, comp.id))
+	if !over do return {}, false, false
+	return ctx.drag_payload, true, ctx.drag_dropped
 }
 
 ui_frame_dt :: proc(ctx: ^UIContext) -> f32 {
@@ -1166,6 +1253,7 @@ ui_frame_begin :: proc(ctx: ^UIContext) {
 	_ui_edit_expire(ctx)
 	_ui_update_wheel_lock(ctx)
 	_ui_hit_test(ctx)
+	_ui_update_drag(ctx)
 	_ui_update_edit(ctx)
 	_ui_update_popups(ctx)
 	ctx.first_chunk.count = 0
@@ -1173,6 +1261,7 @@ ui_frame_begin :: proc(ctx: ^UIContext) {
 	ctx.current_chunk = &ctx.first_chunk
 	ctx.component_count = 0
 	ctx.key_depth = 0
+	ctx.glide_depth = 0
 	ctx.site_counts = make(map[Id]u32, 256, ui_frame_allocator(ctx))
 	ctx.override_count = 0
 	ctx.theme_depth = 0
@@ -1219,6 +1308,8 @@ _ui_hit_test :: proc(ctx: ^UIContext) {
 	ctx.hovered_id = 0
 	ctx.hit_id = 0
 	ctx.scroll_target = {}
+	ctx.glide_prev_id = 0
+	ctx.glide_entered_id = 0
 	top, block_z: u32
 	scroll_z: [Axis]u32
 	for ch := ctx.retained_chunks; ch != nil; ch = ch.next do for &r in ch.pool[:ch.count] {
@@ -1240,6 +1331,20 @@ _ui_hit_test :: proc(ctx: ^UIContext) {
 			top = r.z
 			ctx.hit_id = r.key
 			ctx.hovered_id = r.key if r.interactive && !r.disabled else 0
+		}
+	}
+	if .Left not_in ctx.mouse.down {
+		ctx.glide_active_group = 0
+	} else if ctx.glide_active_group != 0 {
+		hov_r, hov_ok := ctx.retained_map[ctx.hovered_id]
+		in_group := hov_ok && hov_r.glide_group == ctx.glide_active_group
+		if in_group && ctx.hovered_id != ctx.active_id {
+			ctx.glide_prev_id = ctx.active_id
+			ctx.glide_entered_id = ctx.hovered_id
+			ctx.active_id = ctx.hovered_id
+		} else if !in_group && ctx.active_id != 0 {
+			ctx.glide_prev_id = ctx.active_id
+			ctx.active_id = 0
 		}
 	}
 	// only the dragged widget hovers mid drag
@@ -1276,6 +1381,7 @@ _ui_update_retained :: proc(ctx: ^UIContext) {
 		r.blocks = c.blocks_input
 		r.interactive = c.interactive
 		r.disabled = disabled
+		r.glide_group = c.glide_group
 		r.has_rect = true
 		r.circle = false
 		r.scroll = c.layout.scroll
@@ -1300,6 +1406,7 @@ _ui_update_retained :: proc(ctx: ^UIContext) {
 			hr.z = z
 			hr.interactive = true
 			hr.disabled = disabled
+			hr.glide_group = h.glide_group
 			hr.has_rect = true
 			hr.circle = h.circle
 			hr.parent = c.id
@@ -2209,4 +2316,99 @@ test_frame_begin_drains_input :: proc(t: ^testing.T) {
 	b.input_push(&plug.input, b.MouseButtonEvent{button = .Left, down = true, pos = {20, 10}})
 	ui_frame_begin(ctx)
 	testing.expect(t, ctx.mouse.pos == {10, 5} && ctx.mouse.pressed == {.Left} && plug.input.count == 0)
+}
+
+@(test)
+test_glide_transfers_press_across_siblings :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	plug: PluginController
+	ctx := UIContext{plugin = &plug}
+	frame :: proc(ctx: ^UIContext, mouse: MouseState) -> (pressed, released: [3]bool) {
+		ctx.mouse = mouse
+		_ui_hit_test(ctx)
+		_test_init_ctx(ctx)
+		if ui_glide_scoped(ctx) {
+			c := _test_open_comp(ctx, ui_fixed(90), ui_fixed(30))
+			ui_make_interactive(ctx, c)
+			for i in 0 ..< 3 {
+				s := ui_hit_region(ctx, Id(i), {f32(i) * 30, 0, 30, 30})
+				pressed[i] = s.pressed
+				released[i] = s.released
+			}
+			_test_close_comp(ctx)
+		}
+		_ui_layout_components(ctx)
+		_ui_resolve_clips(ctx)
+		_ui_update_retained(ctx)
+		return
+	}
+
+	// Warm up rects
+	frame(&ctx, {})
+	// Press key 0
+	p, r := frame(&ctx, {pos = {15, 15}, down = {.Left}, pressed = {.Left}})
+	testing.expect(t, p == {true, false, false} && r == {false, false, false}, "key 0 pressed")
+	// Glide onto key 1
+	p, r = frame(&ctx, {pos = {45, 15}, down = {.Left}})
+	testing.expect(t, p == {false, true, false} && r == {true, false, false}, "glide releases key 0 and presses key 1")
+	// Hold on key 1 (no re-trigger)
+	p, r = frame(&ctx, {pos = {48, 15}, down = {.Left}})
+	testing.expect(t, p == {false, false, false} && r == {false, false, false}, "staying on key 1 does not re-trigger")
+	// Glide off keys into empty space
+	p, r = frame(&ctx, {pos = {120, 15}, down = {.Left}})
+	testing.expect(t, p == {false, false, false} && r == {false, true, false}, "gliding off releases key 1")
+	// Glide back onto key 2 while still holding left button
+	p, r = frame(&ctx, {pos = {75, 15}, down = {.Left}})
+	testing.expect(t, p == {false, false, true} && r == {false, false, false}, "re-entering group presses key 2")
+	// Release mouse
+	p, r = frame(&ctx, {pos = {75, 15}, released = {.Left}})
+	testing.expect(t, p == {false, false, false} && r == {false, false, true}, "release ends key 2")
+}
+
+@(test)
+test_drag_source_and_drop_target :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	plug: PluginController
+	ctx := UIContext{plugin = &plug}
+	TAG :: u32(42)
+	val := 123
+
+	frame :: proc(ctx: ^UIContext, mouse: MouseState, val: ^int) -> (dragging, hovered, dropped: bool, got: rawptr) {
+		ctx.mouse = mouse
+		_ui_hit_test(ctx)
+		_ui_update_drag(ctx)
+		_test_init_ctx(ctx)
+		src := _test_open_comp(ctx, ui_fixed(40), ui_fixed(30))
+		ui_make_interactive(ctx, src)
+		_test_close_comp(ctx)
+		dragging = ui_drag_source(ctx, {tag = TAG, data = val})
+
+		dst := _test_open_comp(ctx, ui_fixed(40), ui_fixed(30))
+		ui_make_interactive(ctx, dst)
+		_test_close_comp(ctx)
+		payload, h, d := ui_drop_target(ctx, TAG)
+		hovered, dropped, got = h, d, payload.data
+
+		_ui_layout_components(ctx)
+		_ui_resolve_clips(ctx)
+		_ui_update_retained(ctx)
+		return
+	}
+
+	// Warm up rects: src at x=0..40, dst at x=40..80
+	frame(&ctx, {}, &val)
+	// Press src and move only 2px (below 4px threshold)
+	dragging, hovered, dropped, got := frame(&ctx, {pos = {10, 15}, down = {.Left}, pressed = {.Left}}, &val)
+	testing.expect(t, !dragging && !hovered && !dropped, "press alone does not start drag")
+	dragging, hovered, dropped, got = frame(&ctx, {pos = {12, 15}, down = {.Left}}, &val)
+	testing.expect(t, !dragging, "below 4px threshold does not start drag")
+	// Move past threshold onto dst
+	dragging, hovered, dropped, got = frame(&ctx, {pos = {55, 15}, down = {.Left}}, &val)
+	testing.expect(t, dragging && hovered && !dropped && got == &val, "drag past threshold hovers target with payload")
+	// Release over dst -> dropped
+	dragging, hovered, dropped, got = frame(&ctx, {pos = {55, 15}, released = {.Left}}, &val)
+	testing.expect(t, !dragging && hovered && dropped && got == &val, "release over target triggers drop")
+	// Next frame clears drag state
+	dragging, hovered, dropped, _ = frame(&ctx, {pos = {55, 15}}, &val)
+	testing.expect(t, !dragging && !hovered && !dropped, "drag state cleared after drop frame")
 }
