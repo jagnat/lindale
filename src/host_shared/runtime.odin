@@ -295,6 +295,8 @@ controller_runtime_attach_view :: proc(
 		file_dialog_poll   = plat.renderer_file_dialog_poll,
 		file_dialog_active = plat.renderer_file_dialog_active,
 		file_drop_poll     = plat.renderer_file_drop_poll,
+		file_drop_hover    = plat.renderer_file_drop_hover,
+		file_drop_accept   = plat.renderer_file_drop_accept,
 	}
 	rt.host_ctx.platform = &rt.platform_api
 	rt.host_ctx.renderer = rt.renderer

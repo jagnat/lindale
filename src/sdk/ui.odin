@@ -395,6 +395,7 @@ Retained :: struct #align(16) {
 	z: u32, // draw order, zero = not hit tested
 	blocks: bool,
 	interactive: bool,
+	accepts_drag: bit_set[DragKind],
 	disabled: bool,
 	has_rect: bool,
 	circle: bool,
@@ -416,6 +417,8 @@ PointConstraint :: struct {
 	axis: enum { Both, X, Y },
 	bounds: Maybe(RectF32), // 0..1 space, nil = {0, 0, 1, 1}
 }
+
+DragKind :: enum { File, Widget }
 
 DragPayload :: struct {
 	tag: u32,
@@ -454,6 +457,7 @@ Component :: struct {
 	float: FloatPlacement,
 	float_anchor: ^Component, // nil = parent
 	blocks_input: bool, // swallows hover for anything underneath
+	accepts_drag: bit_set[DragKind],
 
 	// sized at frame end, widths before heights
 	calc_bounds: RectF32,
@@ -471,7 +475,7 @@ Component :: struct {
 	last_child: ^Component,
 	next_sibling: ^Component,
 	theme: ^Theme, // nil = use ctx.theme
-	retained: ^Retained, // interactive components only, valid until the sweep at frame end
+	retained: ^Retained, // hit tested components only, valid until the sweep at frame end
 	regions, regions_tail: ^HitRegion,
 	measured: bool, // ui_size asked, keeps its rect
 	paint: PaintProc, // nil = nothing drawn
@@ -555,9 +559,7 @@ UIContext :: struct {
 	applied_cursor: Cursor,
 	dialog_results: [dynamic]UIDialogResult,
 	drop_paths: []string,
-	drop_pos: Vec2f,
-	drop_hit_id: Id,
-	drop_pending: bool,
+	drag_targets: [DragKind]Maybe(Id), // under the pointer, set at frame begin
 	last_signal: Signal,
 	last_comp: ^Component, // of last_signal, hit regions attach to it
 	raw_mouse: MouseState, // unzoomed, drained from plugin.input
@@ -812,6 +814,7 @@ _ui_glide_end :: proc(ctx: ^UIContext, loc: runtime.Source_Code_Location) {
 _DRAG_THRESHOLD_PX :: f32(4)
 
 _ui_update_drag :: proc(ctx: ^UIContext) {
+	ctx.drag_targets[.Widget] = nil
 	if ctx.drag_dropped || ctx.keys.focus_lost || (.Escape in ctx.keys.pressed && ctx.edit_key == 0) {
 		ctx.drag_active = false
 		ctx.drag_dropped = false
@@ -822,6 +825,7 @@ _ui_update_drag :: proc(ctx: ^UIContext) {
 	if ctx.drag_active && .Left not_in ctx.mouse.down {
 		ctx.drag_dropped = true
 	}
+	if ctx.drag_active do ctx.drag_targets[.Widget] = _ui_drag_target(ctx, ctx.mouse.pos, .Widget)
 }
 
 // Attaches payload to the last widget once dragged past the drag threshold
@@ -844,13 +848,10 @@ ui_drag_source :: proc(ctx: ^UIContext, payload: DragPayload) -> (dragging: bool
 	return false
 }
 
-// Reports hover and drop on the last widget for an active drag with matching tag
-ui_drop_target :: proc(ctx: ^UIContext, tag: u32) -> (payload: DragPayload, hovered, dropped: bool) {
-	comp := ctx.last_comp
-	if comp == nil || comp.disabled do return {}, false, false
+// Drags from ui_drag_source with a matching tag, same target rules as ui_accept_file_drag
+ui_accept_widget_drag :: proc(ctx: ^UIContext, tag: u32) -> (payload: DragPayload, hovered, dropped: bool) {
 	if !ctx.drag_active || ctx.drag_payload.tag != tag do return {}, false, false
-	over := ctx.hit_id != 0 && (ctx.hit_id == comp.id || _ui_is_descendant(ctx, ctx.hit_id, comp.id))
-	if !over do return {}, false, false
+	if !_ui_accept_drag(ctx, .Widget) do return {}, false, false
 	return ctx.drag_payload, true, ctx.drag_dropped
 }
 
@@ -892,8 +893,7 @@ _ui_clear_held_input :: proc(ctx: ^UIContext) {
 	ctx.raw_mouse = {pos = ctx.raw_mouse.pos}
 	ctx.mouse = {pos = ctx.mouse.pos}
 	ctx.drop_paths = nil
-	ctx.drop_hit_id = 0
-	ctx.drop_pending = false
+	ctx.drag_targets = {}
 	if ctx.plugin != nil {
 		ctx.plugin.keys = {}
 		ctx.plugin.input = {}
@@ -920,7 +920,7 @@ ui_file_dialog_open :: proc(ctx: ^UIContext, id: u32, req: FileDialogRequest) ->
 	return true
 }
 
-ui_file_dialog :: proc(ctx: ^UIContext, id: u32) -> (paths: []string, status: FileDialogStatus, done: bool) {
+ui_file_dialog_poll :: proc(ctx: ^UIContext, id: u32) -> (paths: []string, status: FileDialogStatus, done: bool) {
 	for res, i in ctx.dialog_results {
 		if res.id == id {
 			alloc := ui_frame_allocator(ctx)
@@ -943,13 +943,22 @@ ui_file_dialog :: proc(ctx: ^UIContext, id: u32) -> (paths: []string, status: Fi
 	return nil, {}, false
 }
 
-ui_file_drop :: proc(ctx: ^UIContext) -> (paths: []string, dropped: bool) {
-	comp := ctx.last_comp
-	if !ctx.drop_pending || comp == nil || comp.disabled do return nil, false
-	if ctx.drop_hit_id == 0 do return nil, false
-	if ctx.drop_hit_id != comp.id && !_ui_is_descendant(ctx, ctx.drop_hit_id, comp.id) do return nil, false
-	ctx.drop_pending = false
-	return ctx.drop_paths, true
+// For the last thing added to the open container, or the container itself when empty
+ui_accept_file_drag :: proc(ctx: ^UIContext) -> (paths: []string, hovered, dropped: bool) {
+	if !_ui_accept_drag(ctx, .File) do return nil, false, false
+	return ctx.drop_paths, true, len(ctx.drop_paths) > 0
+}
+
+_ui_accept_drag :: proc(ctx: ^UIContext, kind: DragKind) -> (hovered: bool) {
+	comp := ctx.current_component.last_child
+	if comp == nil {
+		comp = ctx.current_component
+	} else if comp.blocks_input && ctx.last_comp != nil {
+		comp = ctx.last_comp // a popup opened by it
+	}
+	comp.accepts_drag += {kind}
+	target, ok := ctx.drag_targets[kind].?
+	return ok && target == comp.id && !comp.disabled
 }
 
 ui_frame_dt :: proc(ctx: ^UIContext) -> f32 {
@@ -1384,8 +1393,7 @@ ui_frame_begin :: proc(ctx: ^UIContext) {
 	}
 
 	ctx.drop_paths = nil
-	ctx.drop_hit_id = 0
-	ctx.drop_pending = false
+	ctx.drag_targets = {}
 	ctx.now += f64(ui_frame_dt(ctx))
 	_ui_edit_expire(ctx)
 	if dialog_open {
@@ -1409,15 +1417,7 @@ ui_frame_begin :: proc(ctx: ^UIContext) {
 		_ui_update_drag(ctx)
 		_ui_update_edit(ctx)
 		_ui_update_popups(ctx)
-		if has_plat && ctx.plugin.host.platform.file_drop_poll != nil {
-			alloc := ui_frame_allocator(ctx)
-			if paths, pos, ok := ctx.plugin.host.platform.file_drop_poll(ctx.plugin.host.renderer, alloc); ok {
-				ctx.drop_paths = paths
-				ctx.drop_pos = pos / zoom
-				ctx.drop_hit_id = _ui_hit_test_point(ctx, ctx.drop_pos)
-				ctx.drop_pending = true
-			}
-		}
+		_ui_update_file_drop(ctx, zoom)
 	}
 	ctx.first_chunk.count = 0
 	ctx.first_chunk.next = nil
@@ -1473,9 +1473,9 @@ ui_frame_end :: proc(ctx: ^UIContext) {
 	ctx.current_component = nil
 }
 
-_ui_hit_test_point :: proc(ctx: ^UIContext, pos: Vec2f) -> Id {
-	top: u32
-	hit: Id
+// Deepest component under pos that accepts this kind of drag, from last frame's rects
+_ui_drag_target :: proc(ctx: ^UIContext, pos: Vec2f, kind: DragKind) -> Maybe(Id) {
+	hit: ^Retained
 	for ch := ctx.retained_chunks; ch != nil; ch = ch.next do for &r in ch.pool[:ch.count] {
 		if r.z == 0 || r.clip.w <= 0 || r.clip.h <= 0 do continue
 		if !rect_contains(r.rect, pos) || !rect_contains(r.clip, pos) do continue
@@ -1484,12 +1484,33 @@ _ui_hit_test_point :: proc(ctx: ^UIContext, pos: Vec2f) -> Id {
 			d := pos - Vec2f{r.rect.x + rad, r.rect.y + rad}
 			if d.x * d.x + d.y * d.y > rad * rad do continue
 		}
-		if (r.blocks || r.interactive) && r.z > top {
-			top = r.z
-			hit = r.key
-		}
+		if (r.blocks || r.interactive || kind in r.accepts_drag) && (hit == nil || r.z > hit.z) do hit = &r
 	}
-	return hit
+	for _ in 0 ..< UI_MAX_DEPTH {
+		if hit == nil do break
+		// floating or overflowing children can be outside their parent
+		inside := rect_contains(hit.rect, pos) && rect_contains(hit.clip, pos)
+		if kind in hit.accepts_drag && inside do return nil if hit.disabled else hit.key
+		// a popup doesn't pass drops to what is behind it
+		if hit.blocks do break
+		hit = ctx.retained_map[hit.parent]
+	}
+	return nil
+}
+
+_ui_update_file_drop :: proc(ctx: ^UIContext, zoom: f32) {
+	if ctx.plugin == nil || ctx.plugin.host == nil || ctx.plugin.host.platform == nil do return
+	plat := ctx.plugin.host.platform
+	rend := ctx.plugin.host.renderer
+	if plat.file_drop_poll == nil || plat.file_drop_hover == nil || plat.file_drop_accept == nil do return
+	if pos, hovering := plat.file_drop_hover(rend); hovering {
+		ctx.drag_targets[.File] = _ui_drag_target(ctx, pos / zoom, .File)
+	}
+	plat.file_drop_accept(rend, ctx.drag_targets[.File] != nil)
+	if paths, pos, ok := plat.file_drop_poll(rend, ui_frame_allocator(ctx)); ok {
+		ctx.drop_paths = paths
+		ctx.drag_targets[.File] = _ui_drag_target(ctx, pos / zoom, .File)
+	}
 }
 
 // Last frame's rects against this frame's mouse, topmost wins
@@ -1555,7 +1576,7 @@ _ui_update_retained :: proc(ctx: ^UIContext) {
 	active_seen := false
 	it := _ui_iterate_draw_order(ctx)
 	for c in _ui_next_draw_order(&it) {
-		if !c.interactive && !c.blocks_input && c.layout.scroll == {} {
+		if !c.interactive && !c.blocks_input && c.accepts_drag == {} && c.layout.scroll == {} {
 			if c.measured {
 				r := _ui_retained_get(ctx, c.id)
 				r.rect = c.calc_bounds
@@ -1569,6 +1590,7 @@ _ui_update_retained :: proc(ctx: ^UIContext) {
 		r.z = z
 		r.blocks = c.blocks_input
 		r.interactive = c.interactive
+		r.accepts_drag = c.accepts_drag
 		r.disabled = disabled
 		r.glide_group = c.glide_group
 		r.has_rect = true
@@ -2575,7 +2597,7 @@ test_drag_source_and_drop_target :: proc(t: ^testing.T) {
 		dst := _test_open_comp(ctx, ui_fixed(40), ui_fixed(30))
 		ui_make_interactive(ctx, dst)
 		_test_close_comp(ctx)
-		payload, h, d := ui_drop_target(ctx, TAG)
+		payload, h, d := ui_accept_widget_drag(ctx, TAG)
 		hovered, dropped, got = h, d, payload.data
 
 		_ui_layout_components(ctx)
@@ -2593,6 +2615,8 @@ test_drag_source_and_drop_target :: proc(t: ^testing.T) {
 	testing.expect(t, !dragging, "below 4px threshold does not start drag")
 	// Move past threshold onto dst
 	dragging, hovered, dropped, got = frame(&ctx, {pos = {55, 15}, down = {.Left}}, &val)
+	testing.expect(t, dragging && !hovered, "targets are found the frame after a drag starts")
+	dragging, hovered, dropped, got = frame(&ctx, {pos = {55, 15}, down = {.Left}}, &val)
 	testing.expect(t, dragging && hovered && !dropped && got == &val, "drag past threshold hovers target with payload")
 	// Release over dst -> dropped
 	dragging, hovered, dropped, got = frame(&ctx, {pos = {55, 15}, released = {.Left}}, &val)
@@ -2600,6 +2624,109 @@ test_drag_source_and_drop_target :: proc(t: ^testing.T) {
 	// Next frame clears drag state
 	dragging, hovered, dropped, _ = frame(&ctx, {pos = {55, 15}}, &val)
 	testing.expect(t, !dragging && !hovered && !dropped, "drag state cleared after drop frame")
+}
+
+@(test)
+test_widget_drag_targets :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	plug: PluginController
+	ctx := UIContext{plugin = &plug}
+	TAG :: u32(1)
+	OTHER_TAG :: u32(2)
+	Target :: enum { Outer, Inner, Label, Off, Popup_Owner }
+
+	frame :: proc(ctx: ^UIContext, mouse: MouseState) -> (hovered, dropped: bit_set[Target]) {
+		place :: proc(ctx: ^UIContext, r: RectF32) -> ^Component {
+			ui_set_next_rect(ctx, r)
+			return ui_open_component(ctx)
+		}
+		accept :: proc(ctx: ^UIContext, tag: u32, target: Target, hovered, dropped: ^bit_set[Target]) {
+			_, h, d := ui_accept_widget_drag(ctx, tag)
+			if h do hovered^ += {target}
+			if d do dropped^ += {target}
+		}
+		ctx.mouse = mouse
+		_ui_hit_test(ctx)
+		_ui_update_drag(ctx)
+		_test_init_ctx(ctx)
+		if ui_id_scoped(ctx, 1) {
+			src := place(ctx, {200, 0, 20, 20})
+			ui_make_interactive(ctx, src)
+			ui_close_component(ctx)
+			ui_drag_source(ctx, {tag = TAG})
+		}
+		if ui_id_scoped(ctx, 2) {
+			place(ctx, {0, 0, 100, 100})
+			accept(ctx, TAG, .Outer, &hovered, &dropped)
+			if ui_id_scoped(ctx, 3) {
+				place(ctx, {0, 0, 40, 40})
+				accept(ctx, TAG, .Inner, &hovered, &dropped)
+				ui_close_component(ctx)
+			}
+			if ui_id_scoped(ctx, 4) {
+				place(ctx, {60, 0, 40, 40})
+				accept(ctx, OTHER_TAG, .Inner, &hovered, &dropped)
+				ui_close_component(ctx)
+			}
+			if ui_id_scoped(ctx, 5) {
+				popup := place(ctx, {60, 60, 40, 40})
+				popup.blocks_input = true
+				ui_close_component(ctx)
+			}
+			ui_close_component(ctx)
+		}
+		if ui_id_scoped(ctx, 6) {
+			place(ctx, {120, 0, 40, 40})
+			ui_close_component(ctx)
+			accept(ctx, OTHER_TAG, .Label, &hovered, &dropped)
+			accept(ctx, TAG, .Label, &hovered, &dropped)
+		}
+		if ui_disabled_scoped(ctx, true) {
+			if ui_id_scoped(ctx, 7) {
+				place(ctx, {120, 60, 40, 40})
+				ui_close_component(ctx)
+				accept(ctx, TAG, .Off, &hovered, &dropped)
+			}
+		}
+		if ui_id_scoped(ctx, 8) {
+			button := place(ctx, {0, 120, 20, 20})
+			ui_make_interactive(ctx, button)
+			ui_close_component(ctx)
+			ui_set_next_float(ctx, {offset = {40, 120}})
+			popup := ui_open_component(ctx)
+			popup.layout = {w = ui_fixed(20), h = ui_fixed(20)}
+			popup.blocks_input = true
+			ui_close_component(ctx)
+			accept(ctx, TAG, .Popup_Owner, &hovered, &dropped)
+		}
+		_ui_layout_components(ctx)
+		_ui_resolve_clips(ctx)
+		_ui_update_retained(ctx)
+		return
+	}
+
+	cases := [?]struct { pos: Vec2f, want: bit_set[Target], name: string }{
+		{{20, 80}, {.Outer}, "empty space of a container"},
+		{{20, 20}, {.Inner}, "deepest target wins"},
+		{{80, 20}, {.Outer}, "child with another tag passes it on"},
+		{{80, 80}, {}, "popup blocks the target behind it"},
+		{{130, 20}, {.Label}, "widget that isn't interactive, with two tags"},
+		{{130, 80}, {}, "disabled target"},
+		{{10, 130}, {.Popup_Owner}, "widget with a popup open"},
+		{{50, 130}, {}, "popup of the target"},
+		{{190, 190}, {}, "no target"},
+	}
+	frame(&ctx, {})
+	for c in cases {
+		frame(&ctx, {pos = {210, 10}, down = {.Left}, pressed = {.Left}})
+		frame(&ctx, {pos = c.pos, down = {.Left}})
+		hovered, dropped := frame(&ctx, {pos = c.pos, down = {.Left}})
+		testing.expectf(t, hovered == c.want && dropped == {}, "hover on %s: %v", c.name, hovered)
+		_, dropped = frame(&ctx, {pos = c.pos, released = {.Left}})
+		testing.expectf(t, dropped == c.want, "drop on %s: %v", c.name, dropped)
+		hovered, dropped = frame(&ctx, {pos = c.pos})
+		testing.expectf(t, hovered == {} && dropped == {}, "a drop on %s lasts one frame", c.name)
+	}
 }
 
 @(test)
@@ -2645,29 +2772,29 @@ test_file_dialog_persists_until_claimed :: proc(t: ^testing.T) {
 	ctx := UIContext{plugin = &plug}
 
 	ui_frame_begin(&ctx)
-	_, _, done_other := ui_file_dialog(&ctx, 99)
+	_, _, done_other := ui_file_dialog_poll(&ctx, 99)
 	testing.expect(t, !done_other, "unrelated dialog id does not claim result")
 	ctx.current_component = nil
 
 	ui_frame_begin(&ctx)
-	paths, status, done := ui_file_dialog(&ctx, 7)
+	paths, status, done := ui_file_dialog_poll(&ctx, 7)
 	testing.expect(t, done && status == .Accepted && len(paths) == 1 && paths[0] == "/tmp/kick.wav", "unclaimed dialog result persists across frames")
-	_, _, done2 := ui_file_dialog(&ctx, 7)
+	_, _, done2 := ui_file_dialog_poll(&ctx, 7)
 	testing.expect(t, !done2, "claimed result is consumed")
 
-	c_paths, c_status, c_done := ui_file_dialog(&ctx, 8)
+	c_paths, c_status, c_done := ui_file_dialog_poll(&ctx, 8)
 	testing.expect(t, c_done && c_status == .Cancelled && len(c_paths) == 0, "cancelled status arrives with no paths")
 
-	f_paths, f_status, f_done := ui_file_dialog(&ctx, 9)
+	f_paths, f_status, f_done := ui_file_dialog_poll(&ctx, 9)
 	testing.expect(t, f_done && f_status == .Failed && len(f_paths) == 0, "failed status arrives with no paths")
 	ctx.current_component = nil
 
 	fake.step = 0
 	ui_frame_begin(&ctx)
 	testing.expect(t, ui_file_dialog_open(&ctx, 7, {mode = .Open}))
-	_, _, stale := ui_file_dialog(&ctx, 7)
+	_, _, stale := ui_file_dialog_poll(&ctx, 7)
 	testing.expect(t, !stale, "reopening an id drops its unclaimed result")
-	_, _, kept := ui_file_dialog(&ctx, 8)
+	_, _, kept := ui_file_dialog_poll(&ctx, 8)
 	testing.expect(t, kept, "other ids keep their results")
 	ctx.current_component = nil
 }
@@ -2765,7 +2892,7 @@ test_file_dialog_blocks_and_clears_input :: proc(t: ^testing.T) {
 	ui_frame_begin(&ctx)
 	testing.expect(t, ctx.mouse.pressed == {} && ctx.mouse.down == {}, "no mouse input while dialog is open")
 	testing.expect(t, ctx.keys.pressed == {} && ctx.keys.text_len == 0, "no keyboard input while dialog is open")
-	testing.expect(t, !ctx.drop_pending && len(ctx.drop_paths) == 0, "no file drop while dialog is open")
+	testing.expect(t, ctx.drag_targets[.File] == nil && len(ctx.drop_paths) == 0, "no file drop while dialog is open")
 	testing.expect(t, plug.input.count == 0, "queued input discarded while dialog is open")
 	ctx.current_component = nil
 
@@ -2777,37 +2904,150 @@ test_file_dialog_blocks_and_clears_input :: proc(t: ^testing.T) {
 }
 
 @(test)
-test_file_drop_respects_z_order :: proc(t: ^testing.T) {
+test_file_drop_targets :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	plug: PluginController
+	FakeDrop :: struct {
+		pos: Vec2f,
+		hovering, dropped, accepted: bool,
+	}
+	fake: FakeDrop
+	plat := b.PlatformApi{
+		get_size = proc(r: b.Renderer) -> b.RendererSize {
+			return {logical_width = 200, logical_height = 200, scale_factor = 1, physical_width = 200, physical_height = 200}
+		},
+		file_drop_hover = proc(r: b.Renderer) -> (Vec2f, bool) {
+			f := (^FakeDrop)(r)
+			return f.pos, f.hovering
+		},
+		file_drop_accept = proc(r: b.Renderer, accept: bool) {
+			(^FakeDrop)(r).accepted = accept
+		},
+		file_drop_poll = proc(r: b.Renderer, alloc: mem.Allocator) -> ([]string, Vec2f, bool) {
+			f := (^FakeDrop)(r)
+			if !f.dropped do return nil, {}, false
+			f.dropped = false
+			p := make([]string, 1, alloc)
+			p[0] = "/tmp/sample.wav"
+			return p, f.pos, true
+		},
+	}
+	host := b.HostContext{
+		platform = &plat,
+		renderer = b.Renderer(&fake),
+		frame_allocator = context.temp_allocator,
+		session_allocator = context.temp_allocator,
+	}
+	plug := PluginController{host = &host}
 	ctx := UIContext{plugin = &plug}
 
-	_test_init_ctx(&ctx)
-	bg := _test_open_comp(&ctx, ui_fixed(100), ui_fixed(100))
-	ui_make_interactive(&ctx, bg)
-	_test_close_comp(&ctx)
+	Target :: enum { Outer, Inner, Label, Off, Float, Popup_Owner, Parent }
+	place :: proc(ctx: ^UIContext, r: RectF32) -> ^Component {
+		ui_set_next_rect(ctx, r)
+		return ui_open_component(ctx)
+	}
+	frame :: proc(ctx: ^UIContext) -> (hovered, dropped: bit_set[Target]) {
+		mark :: proc(hovered, dropped: ^bit_set[Target], target: Target, paths: []string, h, d: bool) {
+			if h do hovered^ += {target}
+			if d && len(paths) == 1 do dropped^ += {target}
+		}
+		ui_frame_begin(ctx)
+		if ui_id_scoped(ctx, 1) {
+			place(ctx, {0, 0, 100, 100})
+			p, h, d := ui_accept_file_drag(ctx)
+			mark(&hovered, &dropped, .Outer, p, h, d)
+			if ui_id_scoped(ctx, 2) {
+				place(ctx, {0, 0, 40, 40})
+				p, h, d = ui_accept_file_drag(ctx)
+				mark(&hovered, &dropped, .Inner, p, h, d)
+				ui_close_component(ctx)
+			}
+			if ui_id_scoped(ctx, 3) {
+				popup := place(ctx, {60, 60, 40, 40})
+				popup.blocks_input = true
+				ui_close_component(ctx)
+			}
+			ui_close_component(ctx)
+		}
+		if ui_id_scoped(ctx, 4) {
+			place(ctx, {120, 0, 40, 40})
+			ui_close_component(ctx)
+			p, h, d := ui_accept_file_drag(ctx)
+			mark(&hovered, &dropped, .Label, p, h, d)
+		}
+		if ui_disabled_scoped(ctx, true) {
+			if ui_id_scoped(ctx, 5) {
+				place(ctx, {120, 60, 40, 40})
+				ui_close_component(ctx)
+				p, h, d := ui_accept_file_drag(ctx)
+				mark(&hovered, &dropped, .Off, p, h, d)
+			}
+		}
+		if ui_id_scoped(ctx, 6) {
+			button := place(ctx, {0, 120, 20, 20})
+			ui_make_interactive(ctx, button)
+			ui_close_component(ctx)
+			ui_set_next_float(ctx, {offset = {40, 120}})
+			float := ui_open_component(ctx)
+			float.layout = {w = ui_fixed(20), h = ui_fixed(20)}
+			ui_close_component(ctx)
+			p, h, d := ui_accept_file_drag(ctx)
+			mark(&hovered, &dropped, .Float, p, h, d)
+		}
+		if ui_id_scoped(ctx, 7) {
+			button := place(ctx, {80, 120, 20, 20})
+			ui_make_interactive(ctx, button)
+			ui_close_component(ctx)
+			ui_set_next_float(ctx, {offset = {120, 120}})
+			popup := ui_open_component(ctx)
+			popup.layout = {w = ui_fixed(20), h = ui_fixed(20)}
+			popup.blocks_input = true
+			ui_close_component(ctx)
+			p, h, d := ui_accept_file_drag(ctx)
+			mark(&hovered, &dropped, .Popup_Owner, p, h, d)
+		}
+		if ui_id_scoped(ctx, 8) {
+			place(ctx, {0, 160, 20, 20})
+			p, h, d := ui_accept_file_drag(ctx)
+			mark(&hovered, &dropped, .Parent, p, h, d)
+			ui_set_next_float(ctx, {offset = {40, 0}})
+			child := ui_open_component(ctx)
+			child.layout = {w = ui_fixed(20), h = ui_fixed(20)}
+			ui_make_interactive(ctx, child)
+			ui_close_component(ctx)
+			ui_close_component(ctx)
+		}
+		_ui_layout_components(ctx)
+		_ui_resolve_clips(ctx)
+		_ui_update_retained(ctx)
+		return
+	}
 
-	ui_set_next_float(&ctx, {})
-	popup := _test_open_comp(&ctx, ui_fixed(60), ui_fixed(60))
-	popup.blocks_input = true
-	_test_close_comp(&ctx)
+	frame(&ctx)
+	cases := [?]struct { pos: Vec2f, want: bit_set[Target], name: string }{
+		{{50, 20}, {.Outer}, "plain container"},
+		{{20, 20}, {.Inner}, "deepest target wins"},
+		{{80, 80}, {}, "popup blocks the target behind it"},
+		{{130, 20}, {.Label}, "widget that isn't interactive"},
+		{{130, 80}, {}, "disabled target"},
+		{{10, 130}, {}, "widget before a floating target"},
+		{{50, 130}, {.Float}, "floating target"},
+		{{90, 130}, {.Popup_Owner}, "widget with a popup open"},
+		{{130, 130}, {}, "popup of the target"},
+		{{10, 170}, {.Parent}, "target with a floating child"},
+		{{50, 170}, {}, "floating child outside its target"},
+		{{190, 190}, {}, "no target"},
+	}
+	for c in cases {
+		fake = {pos = c.pos, hovering = true}
+		hovered, dropped := frame(&ctx)
+		testing.expectf(t, hovered == c.want && dropped == {}, "hover on %s: %v", c.name, hovered)
+		testing.expectf(t, fake.accepted == (c.want != {}), "cursor on %s", c.name)
 
-	_ui_layout_components(&ctx)
-	_ui_resolve_clips(&ctx)
-	_ui_update_retained(&ctx)
-
-	dropped_paths := []string{"/tmp/sample.wav"}
-
-	ctx.drop_paths = dropped_paths
-	ctx.drop_pos = {30, 30}
-	ctx.drop_hit_id = _ui_hit_test_point(&ctx, ctx.drop_pos)
-	ctx.drop_pending = true
-	ctx.last_comp = bg
-	_, got_bg := ui_file_drop(&ctx)
-	testing.expect(t, !got_bg && ctx.drop_pending, "covered widget does not steal drop through popup")
-
-	ctx.drop_pos = {80, 80}
-	ctx.drop_hit_id = _ui_hit_test_point(&ctx, ctx.drop_pos)
-	paths, got_bg2 := ui_file_drop(&ctx)
-	testing.expect(t, got_bg2 && len(paths) == 1 && !ctx.drop_pending, "uncovered widget receives drop")
+		fake = {pos = c.pos, dropped = true}
+		_, dropped = frame(&ctx)
+		testing.expectf(t, dropped == c.want, "drop on %s: %v", c.name, dropped)
+		testing.expectf(t, !fake.accepted, "nothing to accept after a drop on %s", c.name)
+	}
+	hovered, dropped := frame(&ctx)
+	testing.expect(t, hovered == {} && dropped == {}, "a drop lasts one frame")
 }

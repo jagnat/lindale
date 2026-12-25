@@ -286,13 +286,43 @@ LindaleMetalView_cursorUpdate :: proc (self: ^LindaleMetalView, event: ^F.Event)
 
 @(objc_type=LindaleMetalView, objc_implement, objc_selector="draggingEntered:")
 LindaleMetalView_draggingEntered :: proc (self: ^LindaleMetalView, sender: ^NSObject) -> F.UInteger {
-	if self.drops == nil || _mac_dialog_open(self) do return 0
-	return 1 // NSDragOperationCopy
+	return _mac_drag_hover(self, sender)
+}
+
+@(objc_type=LindaleMetalView, objc_implement, objc_selector="draggingUpdated:")
+LindaleMetalView_draggingUpdated :: proc (self: ^LindaleMetalView, sender: ^NSObject) -> F.UInteger {
+	return _mac_drag_hover(self, sender)
+}
+
+@(objc_type=LindaleMetalView, objc_implement, objc_selector="draggingExited:")
+LindaleMetalView_draggingExited :: proc (self: ^LindaleMetalView, sender: ^NSObject) {
+	if self.drops != nil do self.drops.hovering = false
+}
+
+@(objc_type=LindaleMetalView, objc_implement, objc_selector="draggingEnded:")
+LindaleMetalView_draggingEnded :: proc (self: ^LindaleMetalView, sender: ^NSObject) {
+	if self.drops != nil do self.drops.hovering = false
+}
+
+_mac_drag_hover :: proc(self: ^LindaleMetalView, sender: ^NSObject) -> F.UInteger {
+	if self.drops == nil do return 0
+	self.drops.hovering = !_mac_dialog_open(self)
+	if !self.drops.hovering do return 0
+	loc := intrinsics.objc_send(F.Point, sender, "draggingLocation")
+	pt := intrinsics.objc_send(F.Point, self, "convertPoint:fromView:", loc, rawptr(nil))
+	self.drops.hover_pos = {f32(pt.x), f32(pt.y)}
+	return 1 if self.drops.accept else 0 // NSDragOperationCopy
 }
 
 @(objc_type=LindaleMetalView, objc_implement, objc_selector="performDragOperation:")
 LindaleMetalView_performDragOperation :: proc (self: ^LindaleMetalView, sender: ^NSObject) -> F.BOOL {
-	if self.drops == nil || _mac_dialog_open(self) do return false
+	if self.drops == nil do return false
+	_mac_drag_hover(self, sender)
+	// a fresh answer for where it was dropped
+	if self.on_repaint != nil do self.on_repaint(self.on_repaint_data)
+	accepted := _mac_drag_hover(self, sender) != 0
+	self.drops.hovering = false
+	if !accepted do return false
 	pb := intrinsics.objc_send(^NSPasteboard, sender, "draggingPasteboard")
 	if pb == nil do return false
 	url_cls := intrinsics.objc_find_class("NSURL")
@@ -301,10 +331,6 @@ LindaleMetalView_performDragOperation :: proc (self: ^LindaleMetalView, sender: 
 	if urls == nil do return false
 	count := int(intrinsics.objc_send(F.UInteger, urls, "count"))
 	if count == 0 do return false
-
-	loc := intrinsics.objc_send(F.Point, sender, "draggingLocation")
-	pt := intrinsics.objc_send(F.Point, self, "convertPoint:fromView:", loc, rawptr(nil))
-	pos := bridge.Vec2f{f32(pt.x), f32(pt.y)}
 
 	paths := make([dynamic]string, 0, count)
 	for i in 0 ..< count {
@@ -318,7 +344,7 @@ LindaleMetalView_performDragOperation :: proc (self: ^LindaleMetalView, sender: 
 		delete(paths)
 		return false
 	}
-	_drop_queue_push(self.drops, paths, pos)
+	_drop_queue_push(self.drops, paths, self.drops.hover_pos)
 	if self.on_repaint != nil do self.on_repaint(self.on_repaint_data)
 	return true
 }
@@ -909,6 +935,18 @@ renderer_file_drop_poll :: proc(r: bridge.Renderer, alloc: mem.Allocator) -> (pa
 	renderer := cast(^MetalRenderer)r
 	if renderer == nil do return nil, {}, false
 	return _drop_queue_poll(&renderer.drops, alloc)
+}
+
+renderer_file_drop_hover :: proc(r: bridge.Renderer) -> (pos: bridge.Vec2f, hovering: bool) {
+	renderer := cast(^MetalRenderer)r
+	if renderer == nil do return {}, false
+	return renderer.drops.hover_pos, renderer.drops.hovering
+}
+
+renderer_file_drop_accept :: proc(r: bridge.Renderer, accept: bool) {
+	renderer := cast(^MetalRenderer)r
+	if renderer == nil do return
+	renderer.drops.accept = accept
 }
 
 @(private)

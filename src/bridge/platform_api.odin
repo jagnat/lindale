@@ -301,6 +301,8 @@ PlatformApi :: struct {
 	file_dialog_poll:   proc(r: Renderer, alloc: mem.Allocator) -> (id: u32, paths: []string, status: FileDialogStatus, ok: bool),
 	file_dialog_active: proc(r: Renderer) -> bool,
 	file_drop_poll:     proc(r: Renderer, alloc: mem.Allocator) -> (paths: []string, pos: Vec2f, ok: bool),
+	file_drop_hover:    proc(r: Renderer) -> (pos: Vec2f, hovering: bool), // logical points from the view top left, before zoom
+	file_drop_accept:   proc(r: Renderer, accept: bool), // answers the hover, sets the OS cursor
 }
 
 @(test)

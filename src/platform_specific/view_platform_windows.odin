@@ -8,6 +8,7 @@ import "core:mem"
 import "core:math/linalg"
 import "core:strings"
 import "core:sync"
+import "core:testing"
 import "core:time"
 
 import d3d11 "vendor:directx/d3d11"
@@ -20,6 +21,7 @@ import "../bridge"
 // GetModuleHandleExW isn't bound in core:sys/windows
 foreign import kernel32 "system:Kernel32.lib"
 foreign import user32 "system:User32.lib"
+foreign import ole32 "system:Ole32.lib"
 
 @(default_calling_convention="system")
 foreign kernel32 {
@@ -35,6 +37,16 @@ foreign user32 {
 	SetClipboardData :: proc(format: win.UINT, mem: win.HANDLE) -> win.HANDLE ---
 	GetLastActivePopup :: proc(hWnd: win.HWND) -> win.HWND ---
 	FlashWindowEx :: proc(pfwi: ^FLASHWINFO) -> win.BOOL ---
+}
+
+@(default_calling_convention="system")
+foreign ole32 {
+	OleInitialize :: proc(reserved: rawptr) -> win.HRESULT ---
+	OleUninitialize :: proc() ---
+	RegisterDragDrop :: proc(hwnd: win.HWND, target: rawptr) -> win.HRESULT ---
+	RevokeDragDrop :: proc(hwnd: win.HWND) -> win.HRESULT ---
+	CoDisconnectObject :: proc(obj: rawptr, reserved: win.DWORD) -> win.HRESULT ---
+	ReleaseStgMedium :: proc(medium: ^STGMEDIUM) ---
 }
 
 WIN_HRESULT_CANCELLED :: win.HRESULT(-2147023673) // HRESULT_FROM_WIN32(ERROR_CANCELLED)
@@ -120,7 +132,8 @@ DX11Renderer :: struct {
 	cursor: bridge.Cursor,
 	dialogs: ^FileDialogInbox,
 	drops: FileDropQueue,
-	drop_enabled: bool,
+	drop_target: ^WinDropTarget,
+	ole_ready: bool,
 	prev_focus: win.HWND,
 	high_surrogate: u16,
 	on_repaint: proc "c" (rawptr),
@@ -241,8 +254,6 @@ renderer_create :: proc(parent: rawptr, width, height: i32, dialogs: ^FileDialog
 	// Store renderer pointer in window user data so WndProc can find it
 	win.SetWindowLongPtrW(renderer.hwnd, win.GWLP_USERDATA, transmute(win.LONG_PTR)renderer)
 	renderer.dialogs = dialogs
-	win.DragAcceptFiles(renderer.hwnd, true)
-	renderer.drop_enabled = true
 
 	log.infof("Created child HWND: %p, parent: %p, size: %dx%d", renderer.hwnd, parent_hwnd, renderer.physical_width, renderer.physical_height)
 
@@ -419,6 +430,7 @@ renderer_create :: proc(parent: rawptr, width, height: i32, dialogs: ^FileDialog
 	upload_texture_internal(renderer, renderer.white_texture, white_pixel)
 
 	resize_internal(renderer, width, height, renderer.scale_factor)
+	_win_drop_register(renderer)
 
 	return bridge.Renderer(renderer)
 }
@@ -435,6 +447,7 @@ renderer_destroy :: proc(r: bridge.Renderer) {
 		win.RemovePropW(renderer.parent_hwnd, prop_renderer)
 	}
 
+	_win_drop_unregister(renderer)
 	if renderer.hwnd != nil {
 		win.DestroyWindow(renderer.hwnd)
 	}
@@ -703,29 +716,6 @@ lindale_wndproc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wParam: win.WPA
 			win.SetCursor(_win_cursor(.Default if dialog_open else renderer.cursor))
 			return 1
 		}
-
-	case win.WM_DROPFILES:
-		hdrop := win.HDROP(wParam)
-		defer win.DragFinish(hdrop)
-		if dialog_open do return 0
-		context = renderer.ctx
-		pt: win.POINT
-		win.DragQueryPoint(hdrop, &pt)
-		pos := bridge.Vec2f{f32(pt.x), f32(pt.y)} / renderer.scale_factor
-		count := win.DragQueryFileW(hdrop, 0xFFFFFFFF, nil, 0)
-		paths := make([dynamic]string, 0, int(count))
-		for i in 0 ..< count {
-			n := win.DragQueryFileW(hdrop, i, nil, 0)
-			if n == 0 do continue
-			wbuf := make([]u16, n + 1, context.temp_allocator)
-			win.DragQueryFileW(hdrop, i, raw_data(wbuf), n + 1)
-			if s, err := win.wstring_to_utf8(win.wstring(raw_data(wbuf)), int(n), context.allocator); err == nil {
-				append(&paths, s)
-			}
-		}
-		_drop_queue_push(&renderer.drops, paths, pos)
-		if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data)
-		return 0
 	}
 
 	return win.DefWindowProcW(hwnd, msg, wParam, lParam)
@@ -1234,10 +1224,6 @@ renderer_file_dialog_open :: proc(r: bridge.Renderer, id: u32, req: bridge.FileD
 	}
 	if renderer.editing do renderer_set_keyboard_focus(r, false)
 	renderer.high_surrogate = 0
-	if renderer.drop_enabled {
-		win.DragAcceptFiles(renderer.hwnd, false)
-		renderer.drop_enabled = false
-	}
 	win.SetCursor(_win_cursor(.Default))
 	if renderer.input != nil do bridge.input_push(renderer.input, bridge.FocusLostEvent{})
 	return true
@@ -1259,6 +1245,284 @@ renderer_file_drop_poll :: proc(r: bridge.Renderer, alloc: mem.Allocator) -> (pa
 	renderer := cast(^DX11Renderer)r
 	if renderer == nil do return nil, {}, false
 	return _drop_queue_poll(&renderer.drops, alloc)
+}
+
+renderer_file_drop_hover :: proc(r: bridge.Renderer) -> (pos: bridge.Vec2f, hovering: bool) {
+	renderer := cast(^DX11Renderer)r
+	if renderer == nil do return {}, false
+	return renderer.drops.hover_pos, renderer.drops.hovering
+}
+
+renderer_file_drop_accept :: proc(r: bridge.Renderer, accept: bool) {
+	renderer := cast(^DX11Renderer)r
+	if renderer == nil do return
+	renderer.drops.accept = accept
+}
+
+_IID_IDropTarget := win.GUID{0x00000122, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}
+
+DROPEFFECT_COPY :: 1
+DROPEFFECT_LINK :: 4
+DVASPECT_CONTENT :: 1
+TYMED_HGLOBAL :: 1
+
+FORMATETC :: struct {
+	cfFormat: win.WORD,
+	ptd: rawptr,
+	dwAspect: win.DWORD,
+	lindex: win.LONG,
+	tymed: win.DWORD,
+}
+
+STGMEDIUM :: struct {
+	tymed: win.DWORD,
+	hGlobal: win.HGLOBAL,
+	pUnkForRelease: ^win.IUnknown,
+}
+
+IDataObject :: struct {
+	using Vtbl: ^IDataObjectVtbl,
+}
+
+// the rest of the vtable is unused
+IDataObjectVtbl :: struct {
+	using IUnknownVtbl: win.IUnknownVtbl,
+	GetData:      proc "system" (this: ^IDataObject, format: ^FORMATETC, medium: ^STGMEDIUM) -> win.HRESULT,
+	GetDataHere:  proc "system" (this: ^IDataObject, format: ^FORMATETC, medium: ^STGMEDIUM) -> win.HRESULT,
+	QueryGetData: proc "system" (this: ^IDataObject, format: ^FORMATETC) -> win.HRESULT,
+}
+
+IDropTargetVtbl :: struct {
+	using IUnknownVtbl: win.IUnknownVtbl,
+	DragEnter: proc "system" (this: ^WinDropTarget, data: ^IDataObject, keys: win.DWORD, pt: win.POINT, effect: ^win.DWORD) -> win.HRESULT,
+	DragOver:  proc "system" (this: ^WinDropTarget, keys: win.DWORD, pt: win.POINT, effect: ^win.DWORD) -> win.HRESULT,
+	DragLeave: proc "system" (this: ^WinDropTarget) -> win.HRESULT,
+	Drop:      proc "system" (this: ^WinDropTarget, data: ^IDataObject, keys: win.DWORD, pt: win.POINT, effect: ^win.DWORD) -> win.HRESULT,
+}
+
+// COM can hold this longer than the view lives
+WinDropTarget :: struct {
+	vtbl: ^IDropTargetVtbl,
+	refs: win.ULONG,
+	renderer: ^DX11Renderer, // nil after the view closes
+	has_files: bool,
+	allocator: mem.Allocator,
+}
+
+_win_hdrop_format := FORMATETC{
+	cfFormat = win.CF_HDROP,
+	dwAspect = DVASPECT_CONTENT,
+	lindex = -1,
+	tymed = TYMED_HGLOBAL,
+}
+
+_win_drop_qi :: proc "system" (this: ^win.IUnknown, riid: win.REFIID, ppv: ^rawptr) -> win.HRESULT {
+	if ppv == nil do return WIN_E_NOINTERFACE
+	if riid != nil && (riid^ == _IID_IUnknown || riid^ == _IID_IDropTarget) {
+		_win_drop_addref(this)
+		ppv^ = this
+		return win.S_OK
+	}
+	ppv^ = nil
+	return WIN_E_NOINTERFACE
+}
+
+_win_drop_addref :: proc "system" (this: ^win.IUnknown) -> win.ULONG {
+	target := (^WinDropTarget)(this)
+	return sync.atomic_add(&target.refs, 1) + 1
+}
+
+_win_drop_release :: proc "system" (this: ^win.IUnknown) -> win.ULONG {
+	target := (^WinDropTarget)(this)
+	left := sync.atomic_sub(&target.refs, 1) - 1
+	if left == 0 {
+		context = runtime.default_context()
+		free(target, target.allocator)
+	}
+	return left
+}
+
+_win_drop_hover :: proc(target: ^WinDropTarget, pt: win.POINT, effect: ^win.DWORD) {
+	allowed := effect^
+	effect^ = 0
+	r := target.renderer
+	if r == nil do return
+	r.drops.hovering = target.has_files && !_dialog_inbox_is_active(r.dialogs)
+	if !r.drops.hovering do return
+	client := pt
+	win.ScreenToClient(r.hwnd, &client)
+	r.drops.hover_pos = bridge.Vec2f{f32(client.x), f32(client.y)} / r.scale_factor
+	if !r.drops.accept do return
+	effect^ = DROPEFFECT_COPY if allowed & DROPEFFECT_COPY != 0 else allowed & DROPEFFECT_LINK
+}
+
+_win_drop_enter :: proc "system" (this: ^WinDropTarget, data: ^IDataObject, keys: win.DWORD, pt: win.POINT, effect: ^win.DWORD) -> win.HRESULT {
+	context = runtime.default_context()
+	this.has_files = data != nil && data->QueryGetData(&_win_hdrop_format) == win.S_OK
+	_win_drop_hover(this, pt, effect)
+	return win.S_OK
+}
+
+_win_drop_over :: proc "system" (this: ^WinDropTarget, keys: win.DWORD, pt: win.POINT, effect: ^win.DWORD) -> win.HRESULT {
+	context = runtime.default_context()
+	_win_drop_hover(this, pt, effect)
+	return win.S_OK
+}
+
+_win_drop_leave :: proc "system" (this: ^WinDropTarget) -> win.HRESULT {
+	if this.renderer != nil do this.renderer.drops.hovering = false
+	return win.S_OK
+}
+
+_win_drop_drop :: proc "system" (this: ^WinDropTarget, data: ^IDataObject, keys: win.DWORD, pt: win.POINT, effect: ^win.DWORD) -> win.HRESULT {
+	r := this.renderer
+	if r == nil {
+		effect^ = 0
+		return win.S_OK
+	}
+	context = r.ctx
+	allowed := effect^
+	_win_drop_hover(this, pt, effect)
+	// a fresh answer for where it was dropped
+	if r.on_repaint != nil do r.on_repaint(r.on_repaint_data)
+	effect^ = allowed
+	_win_drop_hover(this, pt, effect)
+	r.drops.hovering = false
+	if effect^ == 0 do return win.S_OK
+
+	medium: STGMEDIUM
+	if data->GetData(&_win_hdrop_format, &medium) < 0 {
+		effect^ = 0
+		return win.S_OK
+	}
+	defer ReleaseStgMedium(&medium)
+	hdrop := win.HDROP(medium.hGlobal)
+	count := win.DragQueryFileW(hdrop, 0xFFFFFFFF, nil, 0)
+	paths := make([dynamic]string, 0, int(count))
+	for i in 0 ..< count {
+		n := win.DragQueryFileW(hdrop, i, nil, 0)
+		if n == 0 do continue
+		wbuf := make([]u16, n + 1, context.temp_allocator)
+		win.DragQueryFileW(hdrop, i, raw_data(wbuf), n + 1)
+		if s, err := win.wstring_to_utf8(win.wstring(raw_data(wbuf)), int(n), context.allocator); err == nil {
+			append(&paths, s)
+		}
+	}
+	if len(paths) == 0 {
+		delete(paths)
+		effect^ = 0
+		return win.S_OK
+	}
+	_drop_queue_push(&r.drops, paths, r.drops.hover_pos)
+	if r.on_repaint != nil do r.on_repaint(r.on_repaint_data)
+	return win.S_OK
+}
+
+_win_drop_target_vtbl := IDropTargetVtbl{
+	QueryInterface = _win_drop_qi,
+	AddRef = _win_drop_addref,
+	Release = _win_drop_release,
+	DragEnter = _win_drop_enter,
+	DragOver = _win_drop_over,
+	DragLeave = _win_drop_leave,
+	Drop = _win_drop_drop,
+}
+
+_win_drop_register :: proc(renderer: ^DX11Renderer) {
+	// RegisterDragDrop needs this even if the host already set up COM
+	if hr := OleInitialize(nil); hr < 0 {
+		log.warnf("file drop is off, OleInitialize failed: 0x%08x", u32(hr))
+		return
+	}
+	renderer.ole_ready = true
+	target := new(WinDropTarget)
+	target^ = {vtbl = &_win_drop_target_vtbl, refs = 1, renderer = renderer, allocator = context.allocator}
+	if hr := RegisterDragDrop(renderer.hwnd, target); hr < 0 {
+		log.warnf("file drop is off, RegisterDragDrop failed: 0x%08x", u32(hr))
+		free(target)
+		return
+	}
+	renderer.drop_target = target
+}
+
+_win_drop_unregister :: proc(renderer: ^DX11Renderer) {
+	if target := renderer.drop_target; target != nil {
+		target.renderer = nil
+		RevokeDragDrop(renderer.hwnd)
+		// a drag can be over us now, so cut its calls before our code unloads
+		CoDisconnectObject(target, 0)
+		_win_drop_release((^win.IUnknown)(target))
+		renderer.drop_target = nil
+	}
+	if renderer.ole_ready do OleUninitialize()
+	renderer.ole_ready = false
+}
+
+@(test)
+test_win_drop_target :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	DropFiles :: struct {
+		offset: win.DWORD,
+		pt: win.POINT,
+		nc, wide: win.BOOL,
+		names: [16]u16,
+	}
+	fake_vtbl := IDataObjectVtbl{
+		GetData = proc "system" (this: ^IDataObject, format: ^FORMATETC, medium: ^STGMEDIUM) -> win.HRESULT {
+			h := win.HGLOBAL(win.GlobalAlloc(GMEM_MOVEABLE, size_of(DropFiles)))
+			files := (^DropFiles)(win.GlobalLock(h))
+			files^ = {offset = u32(offset_of(DropFiles, names)), wide = true}
+			for c, i in "C:\\a.wav" do files.names[i] = u16(c)
+			for c, i in "C:\\b" do files.names[9 + i] = u16(c)
+			win.GlobalUnlock(h)
+			medium^ = {tymed = TYMED_HGLOBAL, hGlobal = h}
+			return win.S_OK
+		},
+		QueryGetData = proc "system" (this: ^IDataObject, format: ^FORMATETC) -> win.HRESULT {
+			return win.S_OK if format.cfFormat == win.CF_HDROP else win.S_FALSE
+		},
+	}
+	data := IDataObject{Vtbl = &fake_vtbl}
+
+	r := DX11Renderer{scale_factor = 2, ctx = context}
+	r.hwnd = win.CreateWindowExW(0, win.L("STATIC"), nil, win.WS_POPUP, 100, 50, 300, 200, nil, nil, nil, nil)
+	defer win.DestroyWindow(r.hwnd)
+	defer _drop_queue_destroy(&r.drops)
+	_win_drop_register(&r)
+	target := r.drop_target
+	if !testing.expect(t, target != nil, "registered") do return
+
+	pt := win.POINT{120, 90}
+	effect: win.DWORD = DROPEFFECT_COPY | DROPEFFECT_LINK
+	target.vtbl.DragEnter(target, &data, 0, pt, &effect)
+	testing.expect(t, effect == 0 && r.drops.hovering && r.drops.hover_pos == {10, 20}, "refused until the ui accepts")
+
+	r.drops.accept = true
+	effect = DROPEFFECT_COPY | DROPEFFECT_LINK
+	target.vtbl.DragOver(target, 0, pt, &effect)
+	testing.expect(t, effect == DROPEFFECT_COPY, "accepted")
+
+	target.vtbl.DragLeave(target)
+	testing.expect(t, !r.drops.hovering, "leave ends the hover")
+
+	r.drops.accept = false
+	r.on_repaint_data = &r
+	r.on_repaint = proc "c" (data: rawptr) {
+		(^DX11Renderer)(data).drops.accept = true
+	}
+	effect = DROPEFFECT_COPY
+	target.vtbl.Drop(target, &data, 0, pt, &effect)
+	paths, pos, ok := _drop_queue_poll(&r.drops, context.temp_allocator)
+	testing.expect(t, ok && effect == DROPEFFECT_COPY && pos == {10, 20} && !r.drops.hovering)
+	testing.expectf(t, len(paths) == 2 && paths[0] == "C:\\a.wav" && paths[1] == "C:\\b", "%v", paths)
+
+	// a drag still holding the target when the view closes
+	target.vtbl.AddRef((^win.IUnknown)(target))
+	_win_drop_unregister(&r)
+	effect = DROPEFFECT_COPY
+	target.vtbl.DragOver(target, 0, pt, &effect)
+	testing.expect(t, effect == 0, "closed view refuses")
+	testing.expect_value(t, target.vtbl.Release((^win.IUnknown)(target)), 0)
 }
 
 renderer_resize :: proc(r: bridge.Renderer, width, height: i32) {
@@ -1432,12 +1696,6 @@ renderer_get_white_texture :: proc(r: bridge.Renderer) -> bridge.TextureHandle {
 renderer_poll :: proc(r: bridge.Renderer) {
 	renderer := cast(^DX11Renderer)r
 	if renderer == nil do return
-
-	want_drop := !_dialog_inbox_is_active(renderer.dialogs)
-	if want_drop != renderer.drop_enabled {
-		win.DragAcceptFiles(renderer.hwnd, win.BOOL(want_drop))
-		renderer.drop_enabled = want_drop
-	}
 
 	parent_rect: win.RECT
 	win.GetClientRect(renderer.parent_hwnd, &parent_rect)

@@ -126,8 +126,8 @@ GLRenderer :: struct {
 	xdnd_proxy_window: xlib.Window,
 	xdnd_source: xlib.Window,
 	xdnd_target: xlib.Window, // our parent when proxied
-	xdnd_pos: bridge.Vec2f,
 	xdnd_has_uri: bool,
+	xdnd_reply_due: bool,
 	clipboard_text: string,
 	dialogs: ^FileDialogInbox,
 	dialog_job: ^LinuxDialogJob,
@@ -649,6 +649,8 @@ process_events :: proc(renderer: ^GLRenderer) {
 			} else if cm.message_type == renderer.atom_xdnd_leave {
 				renderer.xdnd_has_uri = false
 				renderer.xdnd_source = 0
+				renderer.xdnd_reply_due = false
+				renderer.drops.hovering = false
 			} else if cm.message_type == renderer.atom_xdnd_position {
 				src := xlib.Window(cm.data.l[0])
 				renderer.xdnd_source = src
@@ -657,30 +659,18 @@ process_events :: proc(renderer: ^GLRenderer) {
 				wx, wy: i32
 				child: xlib.Window
 				xlib.TranslateCoordinates(renderer.display, xlib.DefaultRootWindow(renderer.display), renderer.window, root_x, root_y, &wx, &wy, &child)
-				renderer.xdnd_pos = get_mouse_pos(renderer, wx, wy)
-
-				reply: xlib.XEvent
-				reply.type = .ClientMessage
-				reply.xclient = {
-					type = .ClientMessage,
-					display = renderer.display,
-					window = src,
-					message_type = renderer.atom_xdnd_status,
-					format = 32,
-				}
-				reply.xclient.data.l[0] = int(cm.window)
-				if renderer.xdnd_has_uri && !dialog_open {
-					reply.xclient.data.l[1] = 1
-					reply.xclient.data.l[4] = int(renderer.atom_xdnd_action_copy)
-				}
-				_x_guard_begin(renderer.display)
-				xlib.SendEvent(renderer.display, src, false, {}, &reply)
-				_x_guard_end(renderer.display)
+				renderer.drops.hover_pos = get_mouse_pos(renderer, wx, wy)
+				renderer.drops.hovering = renderer.xdnd_has_uri && !dialog_open
+				// answered once the ui has seen the position
+				renderer.xdnd_target = cm.window
+				renderer.xdnd_reply_due = true
 			} else if cm.message_type == renderer.atom_xdnd_drop {
 				src := xlib.Window(cm.data.l[0])
 				renderer.xdnd_source = src
 				renderer.xdnd_target = cm.window
-				if !renderer.xdnd_has_uri || dialog_open {
+				renderer.xdnd_reply_due = false
+				renderer.drops.hovering = false
+				if !renderer.xdnd_has_uri || dialog_open || !renderer.drops.accept {
 					_xdnd_send_finished(renderer, src, false)
 					renderer.xdnd_source = 0
 				} else {
@@ -703,7 +693,7 @@ process_events :: proc(renderer: ^GLRenderer) {
 						if actual_format == 8 && nitems > 0 {
 							paths := _parse_uri_list(string(data[:nitems]))
 							accepted = len(paths) > 0
-							_drop_queue_push(&renderer.drops, paths, renderer.xdnd_pos)
+							_drop_queue_push(&renderer.drops, paths, renderer.drops.hover_pos)
 						}
 						xlib.Free(data)
 					}
@@ -855,6 +845,28 @@ _parse_uri_list :: proc(raw: string) -> [dynamic]string {
 		append(&paths, strings.to_string(b))
 	}
 	return paths
+}
+
+_xdnd_send_status :: proc(renderer: ^GLRenderer) {
+	if !renderer.xdnd_reply_due do return
+	renderer.xdnd_reply_due = false
+	reply: xlib.XEvent
+	reply.type = .ClientMessage
+	reply.xclient = {
+		type = .ClientMessage,
+		display = renderer.display,
+		window = renderer.xdnd_source,
+		message_type = renderer.atom_xdnd_status,
+		format = 32,
+	}
+	reply.xclient.data.l[0] = int(renderer.xdnd_target)
+	if renderer.drops.hovering && renderer.drops.accept {
+		reply.xclient.data.l[1] = 1
+		reply.xclient.data.l[4] = int(renderer.atom_xdnd_action_copy)
+	}
+	_x_guard_begin(renderer.display)
+	xlib.SendEvent(renderer.display, renderer.xdnd_source, false, {}, &reply)
+	_x_guard_end(renderer.display)
 }
 
 _xdnd_send_finished :: proc(renderer: ^GLRenderer, source: xlib.Window, accepted: bool) {
@@ -1453,6 +1465,19 @@ renderer_file_drop_poll :: proc(r: bridge.Renderer, alloc: mem.Allocator) -> (pa
 	return _drop_queue_poll(&renderer.drops, alloc)
 }
 
+renderer_file_drop_hover :: proc(r: bridge.Renderer) -> (pos: bridge.Vec2f, hovering: bool) {
+	renderer := cast(^GLRenderer)r
+	if renderer == nil do return {}, false
+	return renderer.drops.hover_pos, renderer.drops.hovering
+}
+
+renderer_file_drop_accept :: proc(r: bridge.Renderer, accept: bool) {
+	renderer := cast(^GLRenderer)r
+	if renderer == nil do return
+	renderer.drops.accept = accept
+	_xdnd_send_status(renderer)
+}
+
 @(private="file")
 resize_internal :: proc(renderer: ^GLRenderer, logical_width, logical_height: i32, scale_factor: f32) {
 	renderer.logical_width = logical_width
@@ -1611,6 +1636,7 @@ renderer_end_frame :: proc(r: bridge.Renderer) {
 	renderer := cast(^GLRenderer)r
 	if renderer == nil do return
 
+	_xdnd_send_status(renderer) // the ui may not have asked for drops
 	glXSwapBuffers(renderer.display, renderer.window)
 }
 

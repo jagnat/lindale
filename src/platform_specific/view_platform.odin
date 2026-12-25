@@ -209,7 +209,7 @@ _dialog_is_wildcard_filter :: proc(f: bridge.FileFilter) -> bool {
 	return false
 }
 
-// Rule 6: first filter's first extension; wildcard filters add nothing.
+// the first extension of the first filter, wildcards add nothing
 _dialog_save_default_ext :: proc(filters: []bridge.FileFilter) -> string {
 	if len(filters) == 0 do return ""
 	if _dialog_is_wildcard_filter(filters[0]) do return ""
@@ -227,7 +227,7 @@ _dialog_overwrite_message :: proc(name: string) -> string {
 	return fmt.tprintf("%s already exists.\nDo you want to replace it?", name)
 }
 
-// Rule 6: appends "." + default_ext if path has no extension.
+// only names without an extension get one, test.png stays as typed
 _dialog_apply_save_ext :: proc(path: string, default_ext: string, alloc := context.allocator) -> (result: string, added: bool) {
 	if default_ext == "" || path == "" || _dialog_has_extension(path) {
 		return strings.clone(path, alloc), false
@@ -246,6 +246,10 @@ FileDropEntry :: struct {
 FileDropQueue :: struct {
 	mu: sync.Mutex,
 	entries: [dynamic]FileDropEntry,
+	// ui thread only
+	hovering: bool,
+	hover_pos: bridge.Vec2f,
+	accept: bool,
 }
 
 _drop_queue_push :: proc(q: ^FileDropQueue, paths: [dynamic]string, pos: bridge.Vec2f) {
