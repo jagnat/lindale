@@ -183,6 +183,7 @@ ControllerRuntime :: struct {
 	param_values: bridge.ParamValues,
 	view_config: sdk.ViewConfig,
 	renderer: bridge.Renderer,
+	dialogs: ^plat.FileDialogInbox,
 	alloc: mem.Allocator,
 
 	frame_temp: runtime.Default_Temp_Allocator,
@@ -215,6 +216,7 @@ controller_runtime_init :: proc(
 		rt.param_values.values[i] = d.default_value
 	}
 
+	rt.dialogs = plat.file_dialog_inbox_create()
 	rt.host_ctx.persistent_allocator = alloc
 	runtime.default_temp_allocator_init(&rt.frame_temp, 4 * 1024 * 1024, alloc)
 	rt.host_ctx.frame_allocator = runtime.default_temp_allocator(&rt.frame_temp)
@@ -253,6 +255,7 @@ controller_runtime_sync :: proc(rt: ^ControllerRuntime, has_state: bool) -> HotM
 }
 
 controller_runtime_destroy :: proc(rt: ^ControllerRuntime) {
+	plat.file_dialog_inbox_destroy(rt.dialogs)
 	runtime.default_temp_allocator_destroy(&rt.frame_temp)
 	vm.arena_destroy(&rt.session_arena)
 	delete(rt.plugin.image_textures)
@@ -269,7 +272,7 @@ controller_runtime_attach_view :: proc(
 ) -> bool {
 	mod := controller_runtime_sync(rt, has_state)
 	bounds := rt.plugin.view_bounds
-	rt.renderer = plat.renderer_create(parent, bounds.w, bounds.h)
+	rt.renderer = plat.renderer_create(parent, bounds.w, bounds.h, rt.dialogs)
 	if rt.renderer == nil do return false
 
 	rt.platform_api = bridge.PlatformApi {
@@ -288,6 +291,10 @@ controller_runtime_attach_view :: proc(
 		set_cursor         = plat.renderer_set_cursor,
 		clipboard_get      = plat.renderer_clipboard_get,
 		clipboard_set      = plat.renderer_clipboard_set,
+		file_dialog_open   = plat.renderer_file_dialog_open,
+		file_dialog_poll   = plat.renderer_file_dialog_poll,
+		file_dialog_active = plat.renderer_file_dialog_active,
+		file_drop_poll     = plat.renderer_file_drop_poll,
 	}
 	rt.host_ctx.platform = &rt.platform_api
 	rt.host_ctx.renderer = rt.renderer

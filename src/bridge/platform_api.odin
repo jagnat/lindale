@@ -38,6 +38,24 @@ MouseButton :: enum { Left, Right, Middle }
 
 Cursor :: enum { Default, Pointer, ResizeX, ResizeY, Text, Grab }
 
+FileFilter :: struct {
+	name: string,
+	extensions: []string,
+}
+
+FileDialogMode :: enum { Open, OpenMultiple, Save }
+FileDialogStatus :: enum { Accepted, Cancelled, Failed }
+
+FileDialogRequest :: struct {
+	mode: FileDialogMode,
+	title: string,
+	directory: string, // empty = OS default
+	file_name: string, // suggested name
+	filters: []FileFilter, // empty = all files
+	pick_folders: bool, // folders instead of files, not for Save
+	skip_overwrite_prompt: bool, // Save only
+}
+
 MouseState :: struct {
 	pos: Vec2f,
 	down: bit_set[MouseButton],
@@ -279,6 +297,10 @@ PlatformApi :: struct {
 	set_cursor:         proc(r: Renderer, c: Cursor),
 	clipboard_get:      proc(r: Renderer, alloc: mem.Allocator) -> string,
 	clipboard_set:      proc(r: Renderer, text: string),
+	file_dialog_open:   proc(r: Renderer, id: u32, req: FileDialogRequest) -> bool,
+	file_dialog_poll:   proc(r: Renderer, alloc: mem.Allocator) -> (id: u32, paths: []string, status: FileDialogStatus, ok: bool),
+	file_dialog_active: proc(r: Renderer) -> bool,
+	file_drop_poll:     proc(r: Renderer, alloc: mem.Allocator) -> (paths: []string, pos: Vec2f, ok: bool),
 }
 
 @(test)

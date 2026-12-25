@@ -5,6 +5,8 @@ import "core:log"
 import "core:math/linalg"
 import "core:mem"
 import "core:strings"
+import "core:sync"
+import "core:sys/posix"
 
 import F "vendor:darwin/AppKit"
 import MTL "vendor:darwin/Metal"
@@ -15,6 +17,7 @@ import "base:intrinsics"
 import "../bridge"
 
 foreign import ObjCRuntime "system:objc"
+foreign import libsystem "system:System"
 
 ObjCSuper :: struct {
 	receiver:    ^intrinsics.objc_object,
@@ -25,6 +28,18 @@ foreign ObjCRuntime {
 	objc_msgSendSuper2 :: proc "c" (super: rawptr, op: ^intrinsics.objc_selector, #c_vararg args: ..any) -> ^intrinsics.objc_object ---
 }
 
+DlInfo :: struct {
+	fname: cstring,
+	fbase: rawptr,
+	sname: cstring,
+	saddr: rawptr,
+}
+
+foreign libsystem {
+	_NSConcreteStackBlock: intrinsics.objc_class
+	dladdr :: proc "c" (addr: rawptr, info: ^DlInfo) -> i32 ---
+}
+
 // Minimal bindings (not in Odin's vendor libs)
 @(objc_class="NSTrackingArea")
 NSTrackingArea :: struct { using _: intrinsics.objc_object }
@@ -32,6 +47,18 @@ NSTrackingArea :: struct { using _: intrinsics.objc_object }
 NSCursor :: struct { using _: intrinsics.objc_object }
 @(objc_class="NSPasteboard")
 NSPasteboard :: struct { using _: intrinsics.objc_object }
+@(objc_class="NSSavePanel")
+NSSavePanel :: struct { using _: intrinsics.objc_object }
+@(objc_class="NSOpenPanel")
+NSOpenPanel :: struct { using _: NSSavePanel }
+@(objc_class="NSURL")
+NSURL :: struct { using _: intrinsics.objc_object }
+@(objc_class="NSArray")
+NSArray :: struct { using _: intrinsics.objc_object }
+@(objc_class="NSMutableArray")
+NSMutableArray :: struct { using _: NSArray }
+@(objc_class="NSObject")
+NSObject :: struct { using _: intrinsics.objc_object }
 
 shader_source := #load("shader.metal")
 
@@ -84,6 +111,11 @@ MetalRenderer :: struct {
 
 	// For solid color rendering
 	white_texture: bridge.TextureHandle,
+
+	dialogs: ^FileDialogInbox,
+	active_panel: ^NSSavePanel,
+	drops: FileDropQueue,
+	logger: runtime.Logger,
 }
 
 // Obj-C class names are a process-global namespace. Suffix with random ID
@@ -104,6 +136,8 @@ LindaleMetalView :: struct {
 LindaleMetalViewVar :: struct {
 	ctx: runtime.Context,
 	input: ^bridge.InputQueue,
+	drops: ^FileDropQueue,
+	dialogs: ^FileDialogInbox,
 	editing: bool, // keys go to the host otherwise
 	cursor: bridge.Cursor,
 	on_repaint: proc "c" (rawptr),
@@ -125,9 +159,27 @@ lindale_metal_view_init_with_frame_and_context :: proc "c" (self: ^LindaleMetalV
 	return self
 }
 
+_mac_dialog_open :: proc(self: ^LindaleMetalView) -> bool {
+	return _dialog_inbox_is_active(self.dialogs)
+}
+
+_mac_bring_panel_front :: proc(self: ^LindaleMetalView) {
+	if self.dialogs == nil do return
+	panel: ^NSSavePanel
+	sync.mutex_lock(&self.dialogs.mu)
+	if renderer := cast(^MetalRenderer)self.dialogs.renderer; renderer != nil && renderer.active_panel != nil {
+		panel = intrinsics.objc_send(^NSSavePanel, renderer.active_panel, "retain")
+	}
+	sync.mutex_unlock(&self.dialogs.mu)
+	if panel != nil {
+		intrinsics.objc_send(nil, panel, "makeKeyAndOrderFront:", rawptr(nil))
+		intrinsics.objc_send(nil, panel, "release")
+	}
+}
+
 @(objc_type=LindaleMetalView, objc_implement)
 LindaleMetalView_acceptsFirstResponder :: proc (self: ^LindaleMetalView) -> F.BOOL {
-	return self.editing
+	return self.editing && !_mac_dialog_open(self)
 }
 
 @(objc_type=LindaleMetalView, objc_implement)
@@ -176,7 +228,7 @@ _mac_key :: proc (event: ^F.Event) -> (bridge.Key, bool) {
 @(objc_type=LindaleMetalView, objc_implement, objc_selector="keyDown:")
 LindaleMetalView_keyDown :: proc (self: ^LindaleMetalView, event: ^F.Event) {
 	// command shortcuts stay with the menus
-	if self.input == nil || !self.editing || .Command in event->modifierFlags() {
+	if self.input == nil || !self.editing || _mac_dialog_open(self) || .Command in event->modifierFlags() {
 		_view_super_event(self, intrinsics.objc_find_selector("keyDown:"), event)
 		return
 	}
@@ -195,6 +247,10 @@ LindaleMetalView_keyDown :: proc (self: ^LindaleMetalView, event: ^F.Event) {
 // always clear down or keys stick
 @(objc_type=LindaleMetalView, objc_implement, objc_selector="keyUp:")
 LindaleMetalView_keyUp :: proc (self: ^LindaleMetalView, event: ^F.Event) {
+	if _mac_dialog_open(self) {
+		_view_super_event(self, intrinsics.objc_find_selector("keyUp:"), event)
+		return
+	}
 	editing := self.editing
 	if key, ok := _mac_key(event); ok do _send_input(self, bridge.KeyEvent{key = key, mods = view_get_modifiers(event)})
 	if !editing do _view_super_event(self, intrinsics.objc_find_selector("keyUp:"), event)
@@ -224,7 +280,47 @@ _mac_cursor :: proc(c: bridge.Cursor) -> ^NSCursor {
 
 @(objc_type=LindaleMetalView, objc_implement, objc_selector="cursorUpdate:")
 LindaleMetalView_cursorUpdate :: proc (self: ^LindaleMetalView, event: ^F.Event) {
-	intrinsics.objc_send(nil, _mac_cursor(self.cursor), "set")
+	c := bridge.Cursor.Default if _mac_dialog_open(self) else self.cursor
+	intrinsics.objc_send(nil, _mac_cursor(c), "set")
+}
+
+@(objc_type=LindaleMetalView, objc_implement, objc_selector="draggingEntered:")
+LindaleMetalView_draggingEntered :: proc (self: ^LindaleMetalView, sender: ^NSObject) -> F.UInteger {
+	if self.drops == nil || _mac_dialog_open(self) do return 0
+	return 1 // NSDragOperationCopy
+}
+
+@(objc_type=LindaleMetalView, objc_implement, objc_selector="performDragOperation:")
+LindaleMetalView_performDragOperation :: proc (self: ^LindaleMetalView, sender: ^NSObject) -> F.BOOL {
+	if self.drops == nil || _mac_dialog_open(self) do return false
+	pb := intrinsics.objc_send(^NSPasteboard, sender, "draggingPasteboard")
+	if pb == nil do return false
+	url_cls := intrinsics.objc_find_class("NSURL")
+	classes := intrinsics.objc_send(^NSArray, NSArray, "arrayWithObject:", url_cls)
+	urls := intrinsics.objc_send(^NSArray, pb, "readObjectsForClasses:options:", classes, rawptr(nil))
+	if urls == nil do return false
+	count := int(intrinsics.objc_send(F.UInteger, urls, "count"))
+	if count == 0 do return false
+
+	loc := intrinsics.objc_send(F.Point, sender, "draggingLocation")
+	pt := intrinsics.objc_send(F.Point, self, "convertPoint:fromView:", loc, rawptr(nil))
+	pos := bridge.Vec2f{f32(pt.x), f32(pt.y)}
+
+	paths := make([dynamic]string, 0, count)
+	for i in 0 ..< count {
+		url := intrinsics.objc_send(^NSURL, urls, "objectAtIndex:", F.UInteger(i))
+		if url == nil || !intrinsics.objc_send(F.BOOL, url, "isFileURL") do continue
+		p := intrinsics.objc_send(^F.String, url, "path")
+		if p == nil do continue
+		append(&paths, strings.clone(p->odinString()))
+	}
+	if len(paths) == 0 {
+		delete(paths)
+		return false
+	}
+	_drop_queue_push(self.drops, paths, pos)
+	if self.on_repaint != nil do self.on_repaint(self.on_repaint_data)
+	return true
 }
 
 @(private)
@@ -247,36 +343,49 @@ view_get_modifiers :: proc(event: ^F.Event) -> bridge.KeyModifierSet {
 
 @(objc_type=LindaleMetalView, objc_implement, objc_selector="mouseDown:")
 LindaleMetalView_mouseDown :: proc (self: ^LindaleMetalView, event: ^F.Event) {
+	if _mac_dialog_open(self) {
+		_mac_bring_panel_front(self)
+		return
+	}
 	_send_input(self, bridge.MouseButtonEvent{.Left, true, event->clickCount() >= 2, view_get_mouse_pos(self, event), view_get_modifiers(event)})
 }
 
 @(objc_type=LindaleMetalView, objc_implement, objc_selector="mouseUp:")
 LindaleMetalView_mouseUp :: proc (self: ^LindaleMetalView, event: ^F.Event) {
+	if _mac_dialog_open(self) do return
 	_send_input(self, bridge.MouseButtonEvent{.Left, false, false, view_get_mouse_pos(self, event), view_get_modifiers(event)})
 }
 
 @(objc_type=LindaleMetalView, objc_implement, objc_selector="mouseDragged:")
 LindaleMetalView_mouseDragged :: proc (self: ^LindaleMetalView, event: ^F.Event) {
+	if _mac_dialog_open(self) do return
 	_send_input(self, bridge.MouseMoveEvent{view_get_mouse_pos(self, event), view_get_modifiers(event)})
 }
 
 @(objc_type=LindaleMetalView, objc_implement, objc_selector="mouseMoved:")
 LindaleMetalView_mouseMoved :: proc (self: ^LindaleMetalView, event: ^F.Event) {
+	if _mac_dialog_open(self) do return
 	_send_input(self, bridge.MouseMoveEvent{view_get_mouse_pos(self, event), view_get_modifiers(event)})
 }
 
 @(objc_type=LindaleMetalView, objc_implement, objc_selector="rightMouseDown:")
 LindaleMetalView_rightMouseDown :: proc (self: ^LindaleMetalView, event: ^F.Event) {
+	if _mac_dialog_open(self) {
+		_mac_bring_panel_front(self)
+		return
+	}
 	_send_input(self, bridge.MouseButtonEvent{.Right, true, event->clickCount() >= 2, view_get_mouse_pos(self, event), view_get_modifiers(event)})
 }
 
 @(objc_type=LindaleMetalView, objc_implement, objc_selector="rightMouseUp:")
 LindaleMetalView_rightMouseUp :: proc (self: ^LindaleMetalView, event: ^F.Event) {
+	if _mac_dialog_open(self) do return
 	_send_input(self, bridge.MouseButtonEvent{.Right, false, false, view_get_mouse_pos(self, event), view_get_modifiers(event)})
 }
 
 @(objc_type=LindaleMetalView, objc_implement, objc_selector="scrollWheel:")
 LindaleMetalView_scrollWheel :: proc (self: ^LindaleMetalView, event: ^F.Event) {
+	if _mac_dialog_open(self) do return
 	dx := intrinsics.objc_send(F.Float, event, "scrollingDeltaX")
 	dy := intrinsics.objc_send(F.Float, event, "scrollingDeltaY")
 	// trackpads report points, mouse wheels report lines
@@ -339,7 +448,7 @@ LindaleMetalView_makeBackingLayer :: proc(self: ^LindaleMetalView) -> ^CA.MetalL
 
 // Renderer lifecycle
 
-renderer_create :: proc(parent: rawptr, width, height: i32) -> bridge.Renderer {
+renderer_create :: proc(parent: rawptr, width, height: i32, dialogs: ^FileDialogInbox) -> bridge.Renderer {
 	frame := F.Rect{
 		origin = {0, 0},
 		size = {F.Float(width), F.Float(height)},
@@ -376,6 +485,12 @@ renderer_create :: proc(parent: rawptr, width, height: i32) -> bridge.Renderer {
 
 	renderer.view = view
 	renderer.layer = layer
+	renderer.dialogs = dialogs
+	renderer.logger = context.logger
+	view.drops = &renderer.drops
+	view.dialogs = dialogs
+	drag_types := intrinsics.objc_send(^NSArray, NSArray, "arrayWithObject:", F.AT("public.file-url"))
+	intrinsics.objc_send(nil, view, "registerForDraggedTypes:", drag_types)
 
 	renderer.command_queue = device->newCommandQueue()
 	if renderer.command_queue == nil {
@@ -413,6 +528,11 @@ renderer_create :: proc(parent: rawptr, width, height: i32) -> bridge.Renderer {
 	// Set initial projection (scale factor will be updated in renderer_begin_pass)
 	resize_internal(renderer, width, height, 1.0)
 
+	if dialogs != nil {
+		sync.mutex_lock(&dialogs.mu)
+		dialogs.renderer = bridge.Renderer(renderer)
+		sync.mutex_unlock(&dialogs.mu)
+	}
 	return bridge.Renderer(renderer)
 }
 
@@ -441,9 +561,28 @@ renderer_destroy :: proc(r: bridge.Renderer) {
 	}
 
 	if renderer.view != nil {
+		renderer.view.drops = nil
+		renderer.view.dialogs = nil
 		intrinsics.objc_send(nil, renderer.view, "removeFromSuperview")
 		renderer.view->release()
 	}
+
+	panel_to_cancel: ^NSSavePanel
+	if renderer.dialogs != nil {
+		sync.mutex_lock(&renderer.dialogs.mu)
+		renderer.dialogs.renderer = nil
+		if renderer.active_panel != nil {
+			panel_to_cancel = renderer.active_panel
+			renderer.active_panel = nil
+			renderer.dialogs.cancel_requested = true
+		}
+		sync.mutex_unlock(&renderer.dialogs.mu)
+	}
+	if panel_to_cancel != nil {
+		intrinsics.objc_send(nil, panel_to_cancel, "cancel:", rawptr(nil))
+		intrinsics.objc_send(nil, panel_to_cancel, "release")
+	}
+	_drop_queue_destroy(&renderer.drops)
 
 	if renderer.device != nil do renderer.device->release()
 
@@ -466,6 +605,7 @@ renderer_has_keyboard_focus :: proc(r: bridge.Renderer) -> bool {
 renderer_set_keyboard_focus :: proc(r: bridge.Renderer, focus: bool) {
 	renderer := cast(^MetalRenderer)r
 	if renderer == nil do return
+	if focus && _dialog_inbox_is_active(renderer.dialogs) do return
 	renderer.view.editing = focus // before focus moves, the responder procs check it
 	window := intrinsics.objc_send(^F.Window, renderer.view, "window")
 	view := cast(^F.Responder)renderer.view
@@ -504,6 +644,10 @@ renderer_set_cursor :: proc(r: bridge.Renderer, c: bridge.Cursor) {
 	renderer := cast(^MetalRenderer)r
 	if renderer == nil || renderer.view == nil do return
 	renderer.view.cursor = c
+	if _dialog_inbox_is_active(renderer.dialogs) {
+		intrinsics.objc_send(nil, _mac_cursor(.Default), "set")
+		return
+	}
 	intrinsics.objc_send(nil, _mac_cursor(c), "set")
 }
 
@@ -523,6 +667,248 @@ renderer_clipboard_set :: proc(r: bridge.Renderer, text: string) {
 	if ns_str == nil do return
 	defer ns_str->release()
 	intrinsics.objc_send(F.BOOL, pb, "setString:forType:", ns_str, F.AT("public.utf8-plain-text"))
+}
+
+MacBlockDescriptor :: struct {
+	reserved: uint,
+	size: uint,
+	copy: proc "c" (dst, src: rawptr),
+	dispose: proc "c" (src: rawptr),
+}
+
+MacDialogBlock :: struct {
+	isa: rawptr,
+	flags: i32,
+	reserved: i32,
+	invoke: proc "c" (block: ^MacDialogBlock, response: F.Integer),
+	descriptor: ^MacBlockDescriptor,
+	inbox: ^FileDialogInbox,
+	id: u32,
+	mode: bridge.FileDialogMode,
+	panel: ^NSSavePanel,
+	logger: runtime.Logger,
+}
+
+_mac_dialog_block_copy :: proc "c" (dst, src: rawptr) {
+	context = runtime.default_context()
+	b := (^MacDialogBlock)(dst)
+	_dialog_inbox_add_ref(b.inbox)
+	if b.panel != nil do intrinsics.objc_send(^NSSavePanel, b.panel, "retain")
+}
+
+_mac_dialog_block_dispose :: proc "c" (src: rawptr) {
+	context = runtime.default_context()
+	b := (^MacDialogBlock)(src)
+	if b.panel != nil do intrinsics.objc_send(nil, b.panel, "release")
+	_dialog_inbox_release(b.inbox)
+}
+
+_mac_dialog_block_desc := MacBlockDescriptor{
+	size = size_of(MacDialogBlock),
+	copy = _mac_dialog_block_copy,
+	dispose = _mac_dialog_block_dispose,
+}
+
+_mac_module_pinned: bool
+
+// a panel can complete after the host unloads us, so stay mapped
+_mac_pin_module :: proc() {
+	if _mac_module_pinned do return
+	info: DlInfo
+	if dladdr(&_mac_module_pinned, &info) == 0 do return
+	_mac_module_pinned = true
+	// never closed, and nil in the standalone where there is nothing to unload
+	posix.dlopen(info.fname, posix.RTLD_LOCAL + {.LAZY})
+}
+
+_mac_dialog_complete :: proc "c" (block: ^MacDialogBlock, response: F.Integer) {
+	context = runtime.default_context()
+	if _dialog_inbox_is_alive(block.inbox) do context.logger = block.logger
+	paths := make([dynamic]string)
+	status: bridge.FileDialogStatus
+	switch response {
+	case 1: // NSModalResponseOK
+		if block.mode == .OpenMultiple {
+			urls := intrinsics.objc_send(^NSArray, (^NSOpenPanel)(block.panel), "URLs")
+			if urls != nil {
+				count := int(intrinsics.objc_send(F.UInteger, urls, "count"))
+				for i in 0 ..< count {
+					url := intrinsics.objc_send(^NSURL, urls, "objectAtIndex:", F.UInteger(i))
+					if url == nil do continue
+					if p := intrinsics.objc_send(^F.String, url, "path"); p != nil {
+						append(&paths, strings.clone(p->odinString()))
+					}
+				}
+			}
+		} else {
+			if url := intrinsics.objc_send(^NSURL, block.panel, "URL"); url != nil {
+				if p := intrinsics.objc_send(^F.String, url, "path"); p != nil {
+					append(&paths, strings.clone(p->odinString()))
+				}
+			}
+		}
+		if len(paths) > 0 {
+			status = .Accepted
+		} else {
+			if _dialog_inbox_is_alive(block.inbox) do log.error("file dialog returned OK with no URLs")
+			status = .Failed
+		}
+	case 0: // NSModalResponseCancel
+		status = .Cancelled
+	case:
+		if _dialog_inbox_is_alive(block.inbox) do log.errorf("file dialog returned unexpected response: %d", response)
+		status = .Failed
+	}
+
+	_dialog_inbox_finish(block.inbox, block.id, paths, status)
+
+	panel_to_release: ^NSSavePanel
+	sync.mutex_lock(&block.inbox.mu)
+	if renderer := cast(^MetalRenderer)block.inbox.renderer; renderer != nil && renderer.active_panel == block.panel {
+		panel_to_release = renderer.active_panel
+		renderer.active_panel = nil
+	}
+	sync.mutex_unlock(&block.inbox.mu)
+	if panel_to_release != nil do intrinsics.objc_send(nil, panel_to_release, "release")
+}
+
+_mac_add_ext :: proc(exts: ^NSMutableArray, ext: string) {
+	ns_ext := F.String.alloc()->initWithBytes(raw_data(ext), F.UInteger(len(ext)), F.UTF8StringEncoding)
+	if ns_ext != nil {
+		intrinsics.objc_send(nil, exts, "addObject:", ns_ext)
+		ns_ext->release()
+	}
+}
+
+_mac_apply_filters :: proc(panel: ^NSSavePanel, mode: bridge.FileDialogMode, filters: []bridge.FileFilter) {
+	if len(filters) == 0 do return
+	if mode == .Save {
+		def_ext := _dialog_save_default_ext(filters)
+		if def_ext == "" do return
+		exts := intrinsics.objc_send(^NSMutableArray, NSMutableArray, "array")
+		if exts == nil do return
+		_mac_add_ext(exts, def_ext)
+		for f in filters {
+			for ext in f.extensions {
+				clean := _dialog_clean_ext(ext)
+				if clean == "" || clean == def_ext do continue
+				_mac_add_ext(exts, clean)
+			}
+		}
+		intrinsics.objc_send(nil, panel, "setAllowedFileTypes:", exts)
+		intrinsics.objc_send(nil, panel, "setAllowsOtherFileTypes:", F.BOOL(true))
+		return
+	}
+	for f in filters {
+		if _dialog_is_wildcard_filter(f) do return
+	}
+	exts := intrinsics.objc_send(^NSMutableArray, NSMutableArray, "array")
+	if exts == nil do return
+	for f in filters {
+		for ext in f.extensions {
+			clean := _dialog_clean_ext(ext)
+			if clean == "" do continue
+			_mac_add_ext(exts, clean)
+		}
+	}
+	if intrinsics.objc_send(F.UInteger, exts, "count") > 0 {
+		intrinsics.objc_send(nil, panel, "setAllowedFileTypes:", exts)
+	}
+}
+
+renderer_file_dialog_open :: proc(r: bridge.Renderer, id: u32, req: bridge.FileDialogRequest) -> bool {
+	renderer := cast(^MetalRenderer)r
+	if renderer == nil || (req.mode == .Save && req.pick_folders) do return false
+	if !_dialog_inbox_try_begin(renderer.dialogs, id) do return false
+
+	panel: ^NSSavePanel
+	if req.mode == .Save {
+		panel = intrinsics.objc_send(^NSSavePanel, NSSavePanel, "savePanel")
+	} else {
+		op := intrinsics.objc_send(^NSOpenPanel, NSOpenPanel, "openPanel")
+		if op != nil {
+			intrinsics.objc_send(nil, op, "setCanChooseFiles:", F.BOOL(!req.pick_folders))
+			intrinsics.objc_send(nil, op, "setCanChooseDirectories:", F.BOOL(req.pick_folders))
+			intrinsics.objc_send(nil, op, "setAllowsMultipleSelection:", F.BOOL(req.mode == .OpenMultiple))
+			panel = cast(^NSSavePanel)op
+		}
+	}
+	if panel == nil {
+		_dialog_inbox_abort(renderer.dialogs)
+		return false
+	}
+
+	if req.title != "" {
+		ns_title := F.String.alloc()->initWithBytes(raw_data(req.title), F.UInteger(len(req.title)), F.UTF8StringEncoding)
+		if ns_title != nil {
+			defer ns_title->release()
+			intrinsics.objc_send(nil, panel, "setTitle:", ns_title)
+		}
+	}
+	if req.directory != "" {
+		ns_dir := F.String.alloc()->initWithBytes(raw_data(req.directory), F.UInteger(len(req.directory)), F.UTF8StringEncoding)
+		if ns_dir != nil {
+			defer ns_dir->release()
+			url := intrinsics.objc_send(^NSURL, NSURL, "fileURLWithPath:isDirectory:", ns_dir, F.BOOL(true))
+			if url != nil do intrinsics.objc_send(nil, panel, "setDirectoryURL:", url)
+		}
+	}
+	if !req.pick_folders && req.file_name != "" {
+		ns_name := F.String.alloc()->initWithBytes(raw_data(req.file_name), F.UInteger(len(req.file_name)), F.UTF8StringEncoding)
+		if ns_name != nil {
+			defer ns_name->release()
+			intrinsics.objc_send(nil, panel, "setNameFieldStringValue:", ns_name)
+		}
+	}
+	if !req.pick_folders {
+		_mac_apply_filters(panel, req.mode, req.filters)
+	}
+
+	if renderer.view != nil {
+		if renderer.view.editing do renderer_set_keyboard_focus(r, false)
+		if renderer.view.input != nil do bridge.input_push(renderer.view.input, bridge.FocusLostEvent{})
+		intrinsics.objc_send(nil, _mac_cursor(.Default), "set")
+	}
+
+	_mac_pin_module()
+	intrinsics.objc_send(^NSSavePanel, panel, "retain")
+	sync.mutex_lock(&renderer.dialogs.mu)
+	renderer.active_panel = panel
+	sync.mutex_unlock(&renderer.dialogs.mu)
+
+	// beginWithCompletionHandler: copies the block to the heap
+	block := MacDialogBlock{
+		isa = &_NSConcreteStackBlock,
+		flags = 1 << 25, // BLOCK_HAS_COPY_DISPOSE
+		invoke = _mac_dialog_complete,
+		descriptor = &_mac_dialog_block_desc,
+		inbox = renderer.dialogs,
+		id = id,
+		mode = req.mode,
+		panel = panel,
+		logger = renderer.logger,
+	}
+	intrinsics.objc_send(nil, panel, "beginWithCompletionHandler:", rawptr(&block))
+	_dialog_inbox_release(renderer.dialogs)
+	return true
+}
+
+renderer_file_dialog_poll :: proc(r: bridge.Renderer, alloc: mem.Allocator) -> (id: u32, paths: []string, status: bridge.FileDialogStatus, ok: bool) {
+	renderer := cast(^MetalRenderer)r
+	if renderer == nil do return 0, nil, {}, false
+	return _dialog_inbox_poll(renderer.dialogs, alloc)
+}
+
+renderer_file_dialog_active :: proc(r: bridge.Renderer) -> bool {
+	renderer := cast(^MetalRenderer)r
+	if renderer == nil do return false
+	return _dialog_inbox_is_active(renderer.dialogs)
+}
+
+renderer_file_drop_poll :: proc(r: bridge.Renderer, alloc: mem.Allocator) -> (paths: []string, pos: bridge.Vec2f, ok: bool) {
+	renderer := cast(^MetalRenderer)r
+	if renderer == nil do return nil, {}, false
+	return _drop_queue_poll(&renderer.drops, alloc)
 }
 
 @(private)

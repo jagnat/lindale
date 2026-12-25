@@ -1,6 +1,7 @@
 package platform_specific
 
 import "base:runtime"
+import "core:c"
 import "core:fmt"
 import "core:log"
 import "core:math"
@@ -8,6 +9,11 @@ import "core:math/linalg"
 import "core:mem"
 import "core:strconv"
 import "core:strings"
+import "core:sync"
+import "core:sys/linux"
+import "core:sys/posix"
+import "core:testing"
+import "core:thread"
 import "core:time"
 
 import gl "vendor:OpenGL"
@@ -104,7 +110,28 @@ GLRenderer :: struct {
 	atom_utf8: xlib.Atom,
 	atom_targets: xlib.Atom,
 	atom_prop: xlib.Atom,
+	atom_xdnd_aware: xlib.Atom,
+	atom_xdnd_proxy: xlib.Atom,
+	atom_xdnd_enter: xlib.Atom,
+	atom_xdnd_leave: xlib.Atom,
+	atom_xdnd_type_list: xlib.Atom,
+	atom_xdnd_position: xlib.Atom,
+	atom_xdnd_status: xlib.Atom,
+	atom_xdnd_drop: xlib.Atom,
+	atom_xdnd_finished: xlib.Atom,
+	atom_xdnd_action_copy: xlib.Atom,
+	atom_xdnd_selection: xlib.Atom,
+	atom_uri_list: xlib.Atom,
+	atom_xdnd_prop: xlib.Atom,
+	xdnd_proxy_window: xlib.Window,
+	xdnd_source: xlib.Window,
+	xdnd_target: xlib.Window, // our parent when proxied
+	xdnd_pos: bridge.Vec2f,
+	xdnd_has_uri: bool,
 	clipboard_text: string,
+	dialogs: ^FileDialogInbox,
+	dialog_job: ^LinuxDialogJob,
+	drops: FileDropQueue,
 	on_repaint: proc "c" (rawptr),
 	on_repaint_data: rawptr,
 	ctx: runtime.Context,
@@ -129,7 +156,7 @@ set_proc_address :: proc(p: rawptr, name: cstring) {
 	(^rawptr)(p)^ = glXGetProcAddressARB(name)
 }
 
-renderer_create :: proc(parent: rawptr, width, height: i32) -> bridge.Renderer {
+renderer_create :: proc(parent: rawptr, width, height: i32, dialogs: ^FileDialogInbox) -> bridge.Renderer {
 	if parent == nil do return nil
 
 	display := xlib.OpenDisplay(nil)
@@ -148,6 +175,20 @@ renderer_create :: proc(parent: rawptr, width, height: i32) -> bridge.Renderer {
 	renderer.atom_utf8 = xlib.InternAtom(display, "UTF8_STRING", false)
 	renderer.atom_targets = xlib.InternAtom(display, "TARGETS", false)
 	renderer.atom_prop = xlib.InternAtom(display, "LINDALE_CLIPBOARD", false)
+	renderer.atom_xdnd_aware = xlib.InternAtom(display, "XdndAware", false)
+	renderer.atom_xdnd_proxy = xlib.InternAtom(display, "XdndProxy", false)
+	renderer.atom_xdnd_enter = xlib.InternAtom(display, "XdndEnter", false)
+	renderer.atom_xdnd_leave = xlib.InternAtom(display, "XdndLeave", false)
+	renderer.atom_xdnd_type_list = xlib.InternAtom(display, "XdndTypeList", false)
+	renderer.atom_xdnd_position = xlib.InternAtom(display, "XdndPosition", false)
+	renderer.atom_xdnd_status = xlib.InternAtom(display, "XdndStatus", false)
+	renderer.atom_xdnd_drop = xlib.InternAtom(display, "XdndDrop", false)
+	renderer.atom_xdnd_finished = xlib.InternAtom(display, "XdndFinished", false)
+	renderer.atom_xdnd_action_copy = xlib.InternAtom(display, "XdndActionCopy", false)
+	renderer.atom_xdnd_selection = xlib.InternAtom(display, "XdndSelection", false)
+	renderer.atom_uri_list = xlib.InternAtom(display, "text/uri-list", false)
+	renderer.atom_xdnd_prop = xlib.InternAtom(display, "LINDALE_XDND", false)
+	renderer.dialogs = dialogs
 
 	renderer.scale_factor = get_scale_factor(display)
 	renderer.logical_width = width
@@ -219,6 +260,25 @@ renderer_create :: proc(parent: rawptr, width, height: i32) -> bridge.Renderer {
 		return nil
 	}
 	xlib.MapWindow(display, renderer.window)
+	xdnd_ver := xlib.Atom(5)
+	xlib.ChangeProperty(display, renderer.window, renderer.atom_xdnd_aware, xlib.XA_ATOM, 32, 0, ([^]u8)(&xdnd_ver), 1)
+	// sources only look at top level windows, so proxy from the parent
+	{
+		actual_type: xlib.Atom
+		actual_format: i32
+		nitems, bytes_after: uint
+		prop_data: [^]u8
+		has_aware := xlib.GetWindowProperty(display, renderer.parent_window, renderer.atom_xdnd_aware, 0, 1, false, xlib.AnyPropertyType, &actual_type, &actual_format, &nitems, &bytes_after, &prop_data) == 0 && actual_type != xlib.None
+		if prop_data != nil do xlib.Free(prop_data)
+		if !has_aware {
+			XA_WINDOW :: xlib.Atom(33)
+			proxy := renderer.window
+			xlib.ChangeProperty(display, renderer.window, renderer.atom_xdnd_proxy, XA_WINDOW, 32, 0, ([^]u8)(&proxy), 1)
+			xlib.ChangeProperty(display, renderer.parent_window, renderer.atom_xdnd_aware, xlib.XA_ATOM, 32, 0, ([^]u8)(&xdnd_ver), 1)
+			xlib.ChangeProperty(display, renderer.parent_window, renderer.atom_xdnd_proxy, XA_WINDOW, 32, 0, ([^]u8)(&proxy), 1)
+			renderer.xdnd_proxy_window = renderer.parent_window
+		}
+	}
 	xlib.Flush(display)
 
 	log.infof("Created child window: %x, parent: %x, size: %dx%d", renderer.window, renderer.parent_window, renderer.physical_width, renderer.physical_height)
@@ -288,7 +348,22 @@ renderer_destroy :: proc(r: bridge.Renderer) {
 		if cur != 0 do xlib.FreeCursor(renderer.display, cur)
 	}
 	delete(renderer.clipboard_text)
+	if renderer.dialog_job != nil {
+		_dialog_inbox_request_cancel(renderer.dialogs)
+		sync.atomic_store(&renderer.dialog_job.cancelled, true)
+		thread.join(renderer.dialog_job.t)
+		thread.destroy(renderer.dialog_job.t)
+		_linux_dialog_job_free(renderer.dialog_job)
+		renderer.dialog_job = nil
+	}
+	_drop_queue_destroy(&renderer.drops)
+	_x_guard_begin(renderer.display)
+	if renderer.xdnd_proxy_window != 0 {
+		xlib.DeleteProperty(renderer.display, renderer.xdnd_proxy_window, renderer.atom_xdnd_proxy)
+		xlib.DeleteProperty(renderer.display, renderer.xdnd_proxy_window, renderer.atom_xdnd_aware)
+	}
 	if renderer.window != 0 do xlib.DestroyWindow(renderer.display, renderer.window)
+	_x_guard_end(renderer.display)
 	if renderer.colormap != 0 do xlib.FreeColormap(renderer.display, renderer.colormap)
 	xlib.CloseDisplay(renderer.display)
 
@@ -337,9 +412,8 @@ guarded_failed: bool
 @(private="file")
 host_error_handler: proc "c" (display: ^xlib.Display, event: ^xlib.XErrorEvent) -> i32
 
-// Focusing a destroyed or hidden window is an X error, and the default handler exits the host
-@(private="file")
-try_set_focus :: proc(display: ^xlib.Display, window: xlib.Window) -> (serial: uint, ok: bool) {
+// The default handler exits the host, so guard requests on windows that may be gone
+_x_guard_begin :: proc(display: ^xlib.Display) {
 	xlib.Sync(display, false) // earlier errors are not ours to hide
 	guarded_display = display
 	guarded_failed = false
@@ -348,16 +422,26 @@ try_set_focus :: proc(display: ^xlib.Display, window: xlib.Window) -> (serial: u
 		guarded_failed = true
 		return 0
 	})
-	serial = xlib.NextRequest(display)
-	xlib.SetInputFocus(display, window, .RevertToParent, xlib.CurrentTime)
+}
+
+_x_guard_end :: proc(display: ^xlib.Display) -> (ok: bool) {
 	xlib.Sync(display, false)
 	xlib.SetErrorHandler(host_error_handler)
-	return serial, !guarded_failed
+	return !guarded_failed
+}
+
+@(private="file")
+try_set_focus :: proc(display: ^xlib.Display, window: xlib.Window) -> (serial: uint, ok: bool) {
+	_x_guard_begin(display)
+	serial = xlib.NextRequest(display)
+	xlib.SetInputFocus(display, window, .RevertToParent, xlib.CurrentTime)
+	return serial, _x_guard_end(display)
 }
 
 renderer_set_keyboard_focus :: proc(r: bridge.Renderer, focus: bool) {
 	renderer := cast(^GLRenderer)r
 	if renderer == nil do return
+	if focus && _dialog_inbox_is_active(renderer.dialogs) do return
 	renderer.editing = focus
 	if focus {
 		if renderer.prev_focus == 0 {
@@ -440,13 +524,16 @@ process_events :: proc(renderer: ^GLRenderer) {
 		xlib.NextEvent(renderer.display, &event)
 		input := renderer.input
 		if input == nil do continue
+		dialog_open := _dialog_inbox_is_active(renderer.dialogs)
 
 		#partial switch event.type {
 		case .MotionNotify:
+			if dialog_open do continue
 			ev := &event.xmotion
 			bridge.input_push(input, bridge.MouseMoveEvent{get_mouse_pos(renderer, ev.x, ev.y), x_state_to_modifiers(ev.state)})
 
 		case .ButtonPress, .ButtonRelease:
+			if dialog_open do continue
 			ev := &event.xbutton
 			pos := get_mouse_pos(renderer, ev.x, ev.y)
 			mods := x_state_to_modifiers(ev.state)
@@ -471,6 +558,7 @@ process_events :: proc(renderer: ^GLRenderer) {
 			bridge.input_push(input, bridge.MouseButtonEvent{button, down, double, pos, mods})
 
 		case .KeyPress, .KeyRelease:
+			if dialog_open do continue
 			ev := &event.xkey
 			mods := x_state_to_modifiers(ev.state)
 			buf: [8]u8
@@ -523,6 +611,110 @@ process_events :: proc(renderer: ^GLRenderer) {
 			xlib.SendEvent(renderer.display, ev.requestor, false, {}, &reply)
 			xlib.Flush(renderer.display)
 
+		case .ClientMessage:
+			cm := &event.xclient
+			if cm.message_type == renderer.atom_xdnd_enter {
+				src := xlib.Window(cm.data.l[0])
+				renderer.xdnd_source = src
+				renderer.xdnd_has_uri = false
+				if dialog_open do continue
+				if (cm.data.l[1] & 1) != 0 {
+					actual_type: xlib.Atom
+					actual_format: i32
+					nitems, bytes_after: uint
+					data: [^]u8
+					_x_guard_begin(renderer.display)
+					status := xlib.GetWindowProperty(renderer.display, src, renderer.atom_xdnd_type_list, 0, 1024, false, xlib.XA_ATOM, &actual_type, &actual_format, &nitems, &bytes_after, &data)
+					_x_guard_end(renderer.display)
+					if status == 0 && data != nil {
+						if actual_format == 32 {
+							atoms := ([^]xlib.Atom)(data)[:nitems]
+							for a in atoms {
+								if a == renderer.atom_uri_list {
+									renderer.xdnd_has_uri = true
+									break
+								}
+							}
+						}
+						xlib.Free(data)
+					}
+				} else {
+					for k in 2 ..= 4 {
+						if xlib.Atom(cm.data.l[k]) == renderer.atom_uri_list {
+							renderer.xdnd_has_uri = true
+							break
+						}
+					}
+				}
+			} else if cm.message_type == renderer.atom_xdnd_leave {
+				renderer.xdnd_has_uri = false
+				renderer.xdnd_source = 0
+			} else if cm.message_type == renderer.atom_xdnd_position {
+				src := xlib.Window(cm.data.l[0])
+				renderer.xdnd_source = src
+				root_x := i32((cm.data.l[2] >> 16) & 0xFFFF)
+				root_y := i32(cm.data.l[2] & 0xFFFF)
+				wx, wy: i32
+				child: xlib.Window
+				xlib.TranslateCoordinates(renderer.display, xlib.DefaultRootWindow(renderer.display), renderer.window, root_x, root_y, &wx, &wy, &child)
+				renderer.xdnd_pos = get_mouse_pos(renderer, wx, wy)
+
+				reply: xlib.XEvent
+				reply.type = .ClientMessage
+				reply.xclient = {
+					type = .ClientMessage,
+					display = renderer.display,
+					window = src,
+					message_type = renderer.atom_xdnd_status,
+					format = 32,
+				}
+				reply.xclient.data.l[0] = int(cm.window)
+				if renderer.xdnd_has_uri && !dialog_open {
+					reply.xclient.data.l[1] = 1
+					reply.xclient.data.l[4] = int(renderer.atom_xdnd_action_copy)
+				}
+				_x_guard_begin(renderer.display)
+				xlib.SendEvent(renderer.display, src, false, {}, &reply)
+				_x_guard_end(renderer.display)
+			} else if cm.message_type == renderer.atom_xdnd_drop {
+				src := xlib.Window(cm.data.l[0])
+				renderer.xdnd_source = src
+				renderer.xdnd_target = cm.window
+				if !renderer.xdnd_has_uri || dialog_open {
+					_xdnd_send_finished(renderer, src, false)
+					renderer.xdnd_source = 0
+				} else {
+					ts := xlib.Time(cm.data.l[2]) if cm.data.l[2] != 0 else xlib.CurrentTime
+					xlib.ConvertSelection(renderer.display, renderer.atom_xdnd_selection, renderer.atom_uri_list, renderer.atom_xdnd_prop, renderer.window, ts)
+					xlib.Flush(renderer.display)
+				}
+			}
+
+		case .SelectionNotify:
+			ev := &event.xselection
+			if ev.selection == renderer.atom_xdnd_selection {
+				accepted := false
+				if ev.property != xlib.None && !dialog_open {
+					actual_type: xlib.Atom
+					actual_format: i32
+					nitems, bytes_after: uint
+					data: [^]u8
+					if xlib.GetWindowProperty(renderer.display, renderer.window, ev.property, 0, 1 << 20, true, xlib.AnyPropertyType, &actual_type, &actual_format, &nitems, &bytes_after, &data) == 0 && data != nil {
+						if actual_format == 8 && nitems > 0 {
+							paths := _parse_uri_list(string(data[:nitems]))
+							accepted = len(paths) > 0
+							_drop_queue_push(&renderer.drops, paths, renderer.xdnd_pos)
+						}
+						xlib.Free(data)
+					}
+				}
+				if renderer.xdnd_source != 0 {
+					_xdnd_send_finished(renderer, renderer.xdnd_source, accepted)
+				}
+				renderer.xdnd_source = 0
+				renderer.xdnd_has_uri = false
+			}
+
 		case .FocusOut:
 			// NotifyPointer comes from taking focus, older serials predate SetInputFocus
 			if event.xfocus.detail == .NotifyPointer || event.xfocus.serial < renderer.focus_serial do continue
@@ -566,7 +758,7 @@ _x_cursor_shape :: proc(c: bridge.Cursor) -> xlib.CursorShape {
 renderer_set_cursor :: proc(r: bridge.Renderer, c: bridge.Cursor) {
 	renderer := cast(^GLRenderer)r
 	if renderer == nil || renderer.window == 0 do return
-	if c == .Default {
+	if c == .Default || _dialog_inbox_is_active(renderer.dialogs) {
 		xlib.UndefineCursor(renderer.display, renderer.window)
 	} else {
 		if renderer.cursors[c] == 0 {
@@ -589,11 +781,16 @@ renderer_clipboard_get :: proc(r: bridge.Renderer, alloc: mem.Allocator) -> stri
 	xlib.ConvertSelection(d, renderer.atom_clipboard, renderer.atom_utf8, renderer.atom_prop, renderer.window, xlib.CurrentTime)
 	xlib.Flush(d)
 
+	_clipboard_notify_pred :: proc "c" (display: ^xlib.Display, event: ^xlib.XEvent, ctx: rawptr) -> b32 {
+		r := (^GLRenderer)(ctx)
+		return event.type == .SelectionNotify && event.xselection.requestor == r.window && event.xselection.selection == r.atom_clipboard
+	}
+
 	ev: xlib.XEvent
 	deadline := time.tick_now()
 	got := false
 	for time.duration_milliseconds(time.tick_since(deadline)) < 100 {
-		if xlib.CheckTypedWindowEvent(d, renderer.window, .SelectionNotify, &ev) {
+		if xlib.CheckIfEvent(d, &ev, _clipboard_notify_pred, renderer) {
 			got = ev.xselection.property != xlib.None
 			break
 		}
@@ -619,6 +816,641 @@ renderer_clipboard_set :: proc(r: bridge.Renderer, text: string) {
 	renderer.clipboard_text = strings.clone(text)
 	xlib.SetSelectionOwner(renderer.display, renderer.atom_clipboard, renderer.window, xlib.CurrentTime)
 	xlib.Flush(renderer.display)
+}
+
+_hex_val :: proc(c: u8) -> (u8, bool) {
+	switch c {
+	case '0'..='9': return c - '0', true
+	case 'a'..='f': return c - 'a' + 10, true
+	case 'A'..='F': return c - 'A' + 10, true
+	}
+	return 0, false
+}
+
+_parse_uri_list :: proc(raw: string) -> [dynamic]string {
+	paths := make([dynamic]string)
+	s := raw
+	for line in strings.split_lines_iterator(&s) {
+		trimmed := strings.trim_space(line)
+		if !strings.has_prefix(trimmed, "file://") do continue
+		rest := trimmed[len("file://"):]
+		// skip the host in file://localhost/path
+		slash := strings.index_byte(rest, '/')
+		if slash < 0 do continue
+		rest = rest[slash:]
+		b := strings.builder_make()
+		for i := 0; i < len(rest); {
+			if rest[i] == '%' && i + 2 < len(rest) {
+				hi, ok1 := _hex_val(rest[i + 1])
+				lo, ok2 := _hex_val(rest[i + 2])
+				if ok1 && ok2 {
+					strings.write_byte(&b, (hi << 4) | lo)
+					i += 3
+					continue
+				}
+			}
+			strings.write_byte(&b, rest[i])
+			i += 1
+		}
+		append(&paths, strings.to_string(b))
+	}
+	return paths
+}
+
+_xdnd_send_finished :: proc(renderer: ^GLRenderer, source: xlib.Window, accepted: bool) {
+	fin: xlib.XEvent
+	fin.type = .ClientMessage
+	fin.xclient = {
+		type = .ClientMessage,
+		display = renderer.display,
+		window = source,
+		message_type = renderer.atom_xdnd_finished,
+		format = 32,
+	}
+	fin.xclient.data.l[0] = int(renderer.xdnd_target)
+	if accepted {
+		fin.xclient.data.l[1] = 1
+		fin.xclient.data.l[2] = int(renderer.atom_xdnd_action_copy)
+	}
+	_x_guard_begin(renderer.display)
+	xlib.SendEvent(renderer.display, source, false, {}, &fin)
+	_x_guard_end(renderer.display)
+}
+
+LinuxDialogFilter :: struct {
+	name: string,
+	extensions: []string,
+}
+
+LinuxDialogJob :: struct {
+	inbox: ^FileDialogInbox,
+	id: u32,
+	mode: bridge.FileDialogMode,
+	tool: string,
+	is_zenity: bool,
+	title: string,
+	directory: string,
+	file_name: string,
+	default_ext: string,
+	filters: []LinuxDialogFilter,
+	pick_folders: bool,
+	skip_overwrite_prompt: bool,
+	logger: runtime.Logger,
+	t: ^thread.Thread,
+	cancelled: bool,
+	done: bool,
+}
+
+_linux_zenity_major_cached: int = -1
+
+_linux_dialog_job_free :: proc(job: ^LinuxDialogJob) {
+	delete(job.tool)
+	delete(job.title)
+	delete(job.directory)
+	delete(job.file_name)
+	delete(job.default_ext)
+	for f in job.filters {
+		delete(f.name)
+		for ext in f.extensions do delete(ext)
+		delete(f.extensions)
+	}
+	delete(job.filters)
+	free(job)
+}
+
+_linux_sweep_dialog :: proc(renderer: ^GLRenderer) {
+	j := renderer.dialog_job
+	if j != nil && sync.atomic_load(&j.done) {
+		thread.join(j.t)
+		thread.destroy(j.t)
+		_linux_dialog_job_free(j)
+		renderer.dialog_job = nil
+	}
+}
+
+// not ok if the host reaped our child, status is unknown then
+_linux_wait_dialog :: proc(job: ^LinuxDialogJob, pid: posix.pid_t) -> (status: c.int, ok: bool) {
+	for !sync.atomic_load(&job.cancelled) {
+		if r := posix.waitpid(pid, &status, {.NOHANG}); r != 0 do return status, r == pid
+		time.sleep(10 * time.Millisecond)
+	}
+	posix.killpg(pid, .SIGTERM)
+	for _ in 0 ..< 20 {
+		if r := posix.waitpid(pid, &status, {.NOHANG}); r != 0 do return status, r == pid
+		time.sleep(10 * time.Millisecond)
+	}
+	posix.killpg(pid, .SIGKILL)
+	for {
+		r := posix.waitpid(pid, &status, {})
+		if r == pid || posix.errno() != .EINTR do return status, r == pid
+	}
+}
+
+_linux_run_process :: proc(job: ^LinuxDialogJob, argv: []cstring) -> (stdout_s, stderr_s: string, status: c.int, ok: bool) {
+	out_fds: [2]posix.FD
+	// a fork elsewhere in the host must not hold these open
+	if linux.pipe2((^[2]linux.Fd)(&out_fds), {.CLOEXEC}) != .NONE do return "", "", 0, false
+	err_fds: [2]posix.FD
+	if linux.pipe2((^[2]linux.Fd)(&err_fds), {.CLOEXEC}) != .NONE {
+		posix.close(out_fds[0])
+		posix.close(out_fds[1])
+		return "", "", 0, false
+	}
+
+	pid := posix.fork()
+	if pid == 0 {
+		posix.setpgid(0, 0)
+		devnull := posix.open("/dev/null", {})
+		if devnull >= 0 {
+			posix.dup2(devnull, posix.STDIN_FILENO)
+			posix.close(devnull)
+		}
+		posix.dup2(out_fds[1], posix.STDOUT_FILENO)
+		posix.dup2(err_fds[1], posix.STDERR_FILENO)
+		posix.close(out_fds[0])
+		posix.close(out_fds[1])
+		posix.close(err_fds[0])
+		posix.close(err_fds[1])
+		posix.execvp(argv[0], raw_data(argv))
+		posix._exit(127)
+	}
+	if pid < 0 {
+		posix.close(out_fds[0])
+		posix.close(out_fds[1])
+		posix.close(err_fds[0])
+		posix.close(err_fds[1])
+		return "", "", 0, false
+	}
+
+	posix.close(out_fds[1])
+	posix.close(err_fds[1])
+	posix.setpgid(pid, pid) // child may not have run yet
+
+	out := strings.builder_make(context.temp_allocator)
+	err := strings.builder_make(context.temp_allocator)
+	buf: [1024]u8
+	out_open := true
+	err_open := true
+
+	for !sync.atomic_load(&job.cancelled) && (out_open || err_open) {
+		pfds: [2]posix.pollfd
+		nfd: posix.nfds_t
+		out_idx := -1
+		err_idx := -1
+		if out_open {
+			out_idx = int(nfd)
+			pfds[nfd] = {fd = out_fds[0], events = {.IN}}
+			nfd += 1
+		}
+		if err_open {
+			err_idx = int(nfd)
+			pfds[nfd] = {fd = err_fds[0], events = {.IN}}
+			nfd += 1
+		}
+		if posix.poll(&pfds[0], nfd, 50) <= 0 do continue
+		if out_idx >= 0 && pfds[out_idx].revents != {} {
+			n := posix.read(out_fds[0], &buf[0], len(buf))
+			if n <= 0 {
+				out_open = false
+			} else {
+				strings.write_bytes(&out, buf[:n])
+			}
+		}
+		if err_idx >= 0 && pfds[err_idx].revents != {} {
+			n := posix.read(err_fds[0], &buf[0], len(buf))
+			if n <= 0 {
+				err_open = false
+			} else if strings.builder_len(err) < 4096 {
+				keep := min(int(n), 4096 - strings.builder_len(err))
+				strings.write_bytes(&err, buf[:keep])
+			}
+		}
+	}
+	posix.close(out_fds[0])
+	posix.close(err_fds[0])
+
+	status, ok = _linux_wait_dialog(job, pid)
+	return strings.to_string(out), strings.trim_space(strings.to_string(err)), status, ok
+}
+
+@(test)
+test_linux_process_exit_status :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	job: LinuxDialogJob
+	argv := [?]cstring{"/bin/sh", "-c", "echo hi; exit 1", nil}
+	out, _, status, ok := _linux_run_process(&job, argv[:])
+	testing.expect(t, ok && out == "hi\n" && posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 1)
+
+	old := posix.signal(.SIGCHLD, auto_cast posix.SIG_IGN)
+	defer posix.signal(.SIGCHLD, old)
+	_, _, _, ok = _linux_run_process(&job, argv[:])
+	testing.expect(t, !ok, "a lost exit status is not success")
+}
+
+_linux_zenity_major :: proc(job: ^LinuxDialogJob) -> int {
+	cached := sync.atomic_load(&_linux_zenity_major_cached)
+	if cached >= 0 do return cached
+	argv := [?]cstring{strings.clone_to_cstring(job.tool, context.temp_allocator), "--version", nil}
+	out, _, status, ok := _linux_run_process(job, argv[:])
+	major := 0
+	if ok && posix.WIFEXITED(status) && posix.WEXITSTATUS(status) == 0 {
+		s := strings.trim_space(out)
+		if dot := strings.index_byte(s, '.'); dot > 0 do s = s[:dot]
+		if v, pok := strconv.parse_int(s); pok && v > 0 do major = v
+	}
+	if major > 0 do sync.atomic_store(&_linux_zenity_major_cached, major)
+	return major
+}
+
+_linux_write_glob :: proc(b: ^strings.Builder, ext: string) {
+	clean := _dialog_clean_ext(ext)
+	if clean == "" {
+		strings.write_byte(b, '*')
+		return
+	}
+	strings.write_string(b, "*.")
+	strings.write_string(b, clean)
+}
+
+_linux_join_start_path :: proc(dir, name: string, pick_folders: bool) -> string {
+	if pick_folders {
+		if dir == "" do return ""
+		if strings.has_suffix(dir, "/") do return dir
+		return strings.concatenate({dir, "/"}, context.temp_allocator)
+	}
+	if dir != "" && name != "" {
+		if strings.has_suffix(dir, "/") do return strings.concatenate({dir, name}, context.temp_allocator)
+		return strings.concatenate({dir, "/", name}, context.temp_allocator)
+	}
+	if dir != "" {
+		if strings.has_suffix(dir, "/") do return dir
+		return strings.concatenate({dir, "/"}, context.temp_allocator)
+	}
+	return name
+}
+
+_linux_file_exists :: proc(path: string) -> bool {
+	cpath := strings.clone_to_cstring(path, context.temp_allocator)
+	return posix.access(cpath, {}) == .OK
+}
+
+_linux_build_argv :: proc(job: ^LinuxDialogJob, cur_dir, cur_name: string, zenity_major: int) -> [dynamic]cstring {
+	argv := make([dynamic]cstring, context.temp_allocator)
+	push_arg :: proc(argv: ^[dynamic]cstring, s: string) {
+		append(argv, strings.clone_to_cstring(s, context.temp_allocator))
+	}
+
+	if job.is_zenity {
+		push_arg(&argv, job.tool)
+		push_arg(&argv, "--file-selection")
+		if job.pick_folders {
+			push_arg(&argv, "--directory")
+			if job.mode == .OpenMultiple {
+				push_arg(&argv, "--multiple")
+				push_arg(&argv, "--separator=\n")
+			}
+		} else {
+			switch job.mode {
+			case .Open:
+			case .OpenMultiple:
+				push_arg(&argv, "--multiple")
+				push_arg(&argv, "--separator=\n")
+			case .Save:
+				push_arg(&argv, "--save")
+				if !job.skip_overwrite_prompt && zenity_major > 0 && zenity_major < 4 {
+					push_arg(&argv, "--confirm-overwrite")
+				}
+			}
+			for f in job.filters {
+				fb := strings.builder_make(context.temp_allocator)
+				strings.write_string(&fb, "--file-filter=")
+				strings.write_string(&fb, f.name if f.name != "" else "Files")
+				strings.write_string(&fb, " |")
+				if len(f.extensions) == 0 {
+					strings.write_string(&fb, " *")
+				} else {
+					for ext in f.extensions {
+						strings.write_byte(&fb, ' ')
+						_linux_write_glob(&fb, ext)
+					}
+				}
+				push_arg(&argv, strings.to_string(fb))
+			}
+		}
+		if job.title != "" do push_arg(&argv, fmt.tprintf("--title=%s", job.title))
+		start_path := _linux_join_start_path(cur_dir, cur_name, job.pick_folders)
+		if start_path != "" do push_arg(&argv, fmt.tprintf("--filename=%s", start_path))
+	} else {
+		push_arg(&argv, job.tool)
+		if job.pick_folders {
+			push_arg(&argv, "--getexistingdirectory")
+			if cur_dir != "" do push_arg(&argv, cur_dir)
+		} else {
+			switch job.mode {
+			case .Open:
+				push_arg(&argv, "--getopenfilename")
+			case .OpenMultiple:
+				push_arg(&argv, "--getopenfilename")
+				push_arg(&argv, "--multiple")
+				push_arg(&argv, "--separate-output")
+			case .Save:
+				push_arg(&argv, "--getsavefilename")
+			}
+			start_path := _linux_join_start_path(cur_dir, cur_name, false)
+			if start_path != "" || len(job.filters) > 0 {
+				push_arg(&argv, start_path)
+			}
+			if len(job.filters) > 0 {
+				fb := strings.builder_make(context.temp_allocator)
+				for f, fi in job.filters {
+					if fi > 0 do strings.write_byte(&fb, '\n')
+					strings.write_string(&fb, f.name if f.name != "" else "Files")
+					strings.write_string(&fb, " (")
+					if len(f.extensions) == 0 {
+						strings.write_byte(&fb, '*')
+					} else {
+						for ext, ei in f.extensions {
+							if ei > 0 do strings.write_byte(&fb, ' ')
+							_linux_write_glob(&fb, ext)
+						}
+					}
+					strings.write_byte(&fb, ')')
+				}
+				push_arg(&argv, strings.to_string(fb))
+			}
+		}
+		if job.title != "" {
+			push_arg(&argv, "--title")
+			push_arg(&argv, job.title)
+		}
+	}
+	append(&argv, nil)
+	return argv
+}
+
+_linux_confirm_overwrite :: proc(job: ^LinuxDialogJob, path: string) -> (confirmed: bool, ok: bool) {
+	base := path
+	if slash := strings.last_index_byte(base, '/'); slash >= 0 do base = base[slash + 1:]
+	msg := _dialog_overwrite_message(base)
+	argv := make([dynamic]cstring, context.temp_allocator)
+	push_arg :: proc(argv: ^[dynamic]cstring, s: string) {
+		append(argv, strings.clone_to_cstring(s, context.temp_allocator))
+	}
+	push_arg(&argv, job.tool)
+	if job.is_zenity {
+		push_arg(&argv, "--question")
+		push_arg(&argv, "--no-markup")
+		if job.title != "" do push_arg(&argv, fmt.tprintf("--title=%s", job.title))
+		push_arg(&argv, fmt.tprintf("--text=%s", msg))
+	} else {
+		push_arg(&argv, "--warningyesno")
+		push_arg(&argv, msg)
+		if job.title != "" {
+			push_arg(&argv, "--title")
+			push_arg(&argv, job.title)
+		}
+	}
+	append(&argv, nil)
+
+	_, stderr_s, status, run_ok := _linux_run_process(job, argv[:])
+	if sync.atomic_load(&job.cancelled) do return false, true
+	if !run_ok {
+		if _dialog_inbox_is_alive(job.inbox) do log.error("file dialog overwrite prompt did not start or its exit status was lost")
+		return false, false
+	}
+	if !posix.WIFEXITED(status) {
+		if _dialog_inbox_is_alive(job.inbox) do log.errorf("file dialog overwrite prompt terminated abnormally: %s", stderr_s)
+		return false, false
+	}
+	code := posix.WEXITSTATUS(status)
+	if code == 0 do return true, true
+	if code == 1 do return false, true
+	if _dialog_inbox_is_alive(job.inbox) do log.errorf("file dialog overwrite prompt exited with %d: %s", code, stderr_s)
+	return false, false
+}
+
+_linux_dialog_thread :: proc(raw: rawptr) {
+	job := (^LinuxDialogJob)(raw)
+	context.logger = job.logger
+	defer {
+		_dialog_inbox_release(job.inbox)
+		sync.atomic_store(&job.done, true)
+	}
+
+	if sync.atomic_load(&job.cancelled) || _dialog_inbox_is_cancelled(job.inbox) {
+		_dialog_inbox_finish(job.inbox, job.id, nil, .Cancelled)
+		return
+	}
+
+	zenity_major := _linux_zenity_major(job) if job.is_zenity && job.mode == .Save else 0
+	if sync.atomic_load(&job.cancelled) || _dialog_inbox_is_cancelled(job.inbox) {
+		_dialog_inbox_finish(job.inbox, job.id, nil, .Cancelled)
+		return
+	}
+
+	cur_dir := job.directory
+	cur_name := job.file_name
+	for {
+		free_all(context.temp_allocator)
+		argv := _linux_build_argv(job, cur_dir, cur_name, zenity_major)
+		out, stderr_s, status, run_ok := _linux_run_process(job, argv[:])
+
+		if sync.atomic_load(&job.cancelled) || _dialog_inbox_is_cancelled(job.inbox) {
+			_dialog_inbox_finish(job.inbox, job.id, nil, .Cancelled)
+			return
+		}
+		if !run_ok {
+			if _dialog_inbox_is_alive(job.inbox) do log.error("file dialog process did not start or its exit status was lost")
+			_dialog_inbox_finish(job.inbox, job.id, nil, .Failed)
+			return
+		}
+		if !posix.WIFEXITED(status) {
+			if _dialog_inbox_is_alive(job.inbox) do log.errorf("file dialog terminated by signal: %s", stderr_s)
+			_dialog_inbox_finish(job.inbox, job.id, nil, .Failed)
+			return
+		}
+		code := posix.WEXITSTATUS(status)
+		if code == 1 {
+			_dialog_inbox_finish(job.inbox, job.id, nil, .Cancelled)
+			return
+		}
+		if code != 0 {
+			if _dialog_inbox_is_alive(job.inbox) do log.errorf("file dialog exited with code %d: %s", code, stderr_s)
+			_dialog_inbox_finish(job.inbox, job.id, nil, .Failed)
+			return
+		}
+
+		// Strip only the single trailing newline from tool output; preserve spaces
+		raw_out := out
+		if strings.has_suffix(raw_out, "\n") do raw_out = raw_out[:len(raw_out) - 1]
+		if strings.has_suffix(raw_out, "\r") do raw_out = raw_out[:len(raw_out) - 1]
+
+		paths := make([dynamic]string)
+		if job.mode == .OpenMultiple {
+			rest := raw_out
+			for len(rest) > 0 {
+				nl := strings.index_byte(rest, '\n')
+				item := rest if nl < 0 else rest[:nl]
+				if len(item) > 0 do append(&paths, strings.clone(item))
+				if nl < 0 do break
+				rest = rest[nl + 1:]
+			}
+		} else if len(raw_out) > 0 {
+			append(&paths, strings.clone(raw_out))
+		}
+
+		if len(paths) == 0 {
+			if _dialog_inbox_is_alive(job.inbox) do log.error("file dialog succeeded with empty output")
+			_dialog_inbox_finish(job.inbox, job.id, paths, .Failed)
+			return
+		}
+
+		if job.mode == .Save {
+			final_path, added := _dialog_apply_save_ext(paths[0], job.default_ext)
+			delete(paths[0])
+			paths[0] = final_path
+
+			need_confirm := !job.skip_overwrite_prompt && (added || (job.is_zenity && zenity_major == 0)) && _linux_file_exists(final_path)
+			if need_confirm {
+				confirmed, confirm_ok := _linux_confirm_overwrite(job, final_path)
+				if sync.atomic_load(&job.cancelled) || _dialog_inbox_is_cancelled(job.inbox) {
+					_dialog_inbox_finish(job.inbox, job.id, paths, .Cancelled)
+					return
+				}
+				if !confirm_ok {
+					_dialog_inbox_finish(job.inbox, job.id, paths, .Failed)
+					return
+				}
+				if !confirmed {
+					// Keep final_path's dir/name for next iteration in persistent temp copies
+					prev := strings.clone(final_path)
+					_dialog_free_paths(paths)
+					if slash := strings.last_index_byte(prev, '/'); slash >= 0 {
+						delete(job.directory)
+						delete(job.file_name)
+						job.directory = strings.clone(prev[:slash + 1])
+						job.file_name = strings.clone(prev[slash + 1:])
+						cur_dir = job.directory
+						cur_name = job.file_name
+					}
+					delete(prev)
+					continue
+				}
+			}
+		}
+
+		_dialog_inbox_finish(job.inbox, job.id, paths, .Accepted)
+		return
+	}
+}
+
+_linux_search_path :: proc(name: string) -> (path: string, found: bool) {
+	path_env := string(posix.getenv("PATH"))
+	if path_env == "" do path_env = "/usr/bin:/bin:/usr/local/bin"
+	rest := path_env
+	for len(rest) > 0 {
+		colon := strings.index_byte(rest, ':')
+		dir := rest if colon < 0 else rest[:colon]
+		if dir != "" {
+			cand := fmt.tprintf("%s/%s", dir, name)
+			if posix.access(strings.clone_to_cstring(cand, context.temp_allocator), {.X_OK}) == .OK {
+				return strings.clone(cand), true
+			}
+		}
+		if colon < 0 do break
+		rest = rest[colon + 1:]
+	}
+	return "", false
+}
+
+_linux_find_dialog_tool :: proc() -> (tool: string, is_zenity: bool) {
+	if p, ok := _linux_search_path("zenity"); ok do return p, true
+	if p, ok := _linux_search_path("kdialog"); ok do return p, false
+	log.warn("no file dialog backend found (install zenity or kdialog)")
+	return "", false
+}
+
+_linux_clone_filters :: proc(filters: []bridge.FileFilter) -> []LinuxDialogFilter {
+	if len(filters) == 0 do return nil
+	out := make([]LinuxDialogFilter, len(filters))
+	for f, i in filters {
+		exts := make([]string, len(f.extensions))
+		for e, j in f.extensions do exts[j] = strings.clone(e)
+		out[i] = {name = strings.clone(f.name), extensions = exts}
+	}
+	return out
+}
+
+renderer_file_dialog_open :: proc(r: bridge.Renderer, id: u32, req: bridge.FileDialogRequest) -> bool {
+	renderer := cast(^GLRenderer)r
+	if renderer == nil || (req.mode == .Save && req.pick_folders) do return false
+	_linux_sweep_dialog(renderer)
+	tool, is_zenity := _linux_find_dialog_tool()
+	if tool == "" do return false
+	if !_dialog_inbox_try_begin(renderer.dialogs, id) {
+		delete(tool)
+		return false
+	}
+	if renderer.dialog_job != nil {
+		thread.join(renderer.dialog_job.t)
+		thread.destroy(renderer.dialog_job.t)
+		_linux_dialog_job_free(renderer.dialog_job)
+		renderer.dialog_job = nil
+	}
+
+	job := new(LinuxDialogJob)
+	job^ = {
+		inbox = renderer.dialogs,
+		id = id,
+		mode = req.mode,
+		tool = tool,
+		is_zenity = is_zenity,
+		title = strings.clone(req.title),
+		directory = strings.clone(req.directory),
+		file_name = strings.clone(req.file_name),
+		default_ext = strings.clone(_dialog_save_default_ext(req.filters)) if req.mode == .Save else "",
+		filters = _linux_clone_filters(req.filters) if !req.pick_folders else nil,
+		pick_folders = req.pick_folders,
+		skip_overwrite_prompt = req.skip_overwrite_prompt,
+		logger = renderer.ctx.logger,
+	}
+	t := thread.create_and_start_with_data(job, _linux_dialog_thread)
+	if t == nil {
+		_dialog_inbox_abort(job.inbox)
+		_linux_dialog_job_free(job)
+		return false
+	}
+	job.t = t
+	renderer.dialog_job = job
+
+	if renderer.editing do renderer_set_keyboard_focus(r, false)
+	renderer.held_keys = {}
+	if renderer.window != 0 {
+		xlib.UndefineCursor(renderer.display, renderer.window)
+		xlib.Flush(renderer.display)
+	}
+	if renderer.input != nil do bridge.input_push(renderer.input, bridge.FocusLostEvent{})
+	return true
+}
+
+renderer_file_dialog_poll :: proc(r: bridge.Renderer, alloc: mem.Allocator) -> (id: u32, paths: []string, status: bridge.FileDialogStatus, ok: bool) {
+	renderer := cast(^GLRenderer)r
+	if renderer == nil do return 0, nil, {}, false
+	_linux_sweep_dialog(renderer)
+	return _dialog_inbox_poll(renderer.dialogs, alloc)
+}
+
+renderer_file_dialog_active :: proc(r: bridge.Renderer) -> bool {
+	renderer := cast(^GLRenderer)r
+	if renderer == nil do return false
+	_linux_sweep_dialog(renderer)
+	return _dialog_inbox_is_active(renderer.dialogs)
+}
+
+renderer_file_drop_poll :: proc(r: bridge.Renderer, alloc: mem.Allocator) -> (paths: []string, pos: bridge.Vec2f, ok: bool) {
+	renderer := cast(^GLRenderer)r
+	if renderer == nil do return nil, {}, false
+	return _drop_queue_poll(&renderer.drops, alloc)
 }
 
 @(private="file")

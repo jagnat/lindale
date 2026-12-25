@@ -6,10 +6,15 @@ import "core:fmt"
 import "core:math"
 import "core:mem"
 import "core:log"
+import "core:strings"
 import "core:testing"
 import b "../bridge"
 
 Cursor :: b.Cursor
+FileFilter :: b.FileFilter
+FileDialogMode :: b.FileDialogMode
+FileDialogStatus :: b.FileDialogStatus
+FileDialogRequest :: b.FileDialogRequest
 
 TextRole :: enum { Body, Small, Caption, Title, Value }
 
@@ -498,6 +503,12 @@ SavedLastWidget :: struct {
 	sig: Signal,
 }
 
+UIDialogResult :: struct {
+	id: u32,
+	paths: []string,
+	status: FileDialogStatus,
+}
+
 UIContext :: struct {
 	// First chunk inline so small UIs and unit tests do zero allocations; overflows spill to frame_allocator
 	first_chunk: UIComponentChunk,
@@ -542,6 +553,11 @@ UIContext :: struct {
 	drag_dropped: bool,
 	requested_cursor: Cursor,
 	applied_cursor: Cursor,
+	dialog_results: [dynamic]UIDialogResult,
+	drop_paths: []string,
+	drop_pos: Vec2f,
+	drop_hit_id: Id,
+	drop_pending: bool,
 	last_signal: Signal,
 	last_comp: ^Component, // of last_signal, hit regions attach to it
 	raw_mouse: MouseState, // unzoomed, drained from plugin.input
@@ -856,6 +872,84 @@ ui_clipboard_set :: proc(ctx: ^UIContext, text: string) {
 	fn := ctx.plugin.host.platform.clipboard_set
 	if fn == nil do return
 	fn(ctx.plugin.host.renderer, text)
+}
+
+_ui_clear_held_input :: proc(ctx: ^UIContext) {
+	ui_keyboard_release(ctx)
+	_ui_edit_end_all(ctx)
+	ctx.active_id = 0
+	ctx.hovered_id = 0
+	ctx.hit_id = 0
+	ctx.scroll_target = {}
+	ctx.glide_active_group = 0
+	ctx.glide_prev_id = 0
+	ctx.glide_entered_id = 0
+	ctx.drag_source_id = 0
+	ctx.drag_active = false
+	ctx.drag_dropped = false
+	ctx.drag_payload = {}
+	ctx.open_popup_count = 0
+	ctx.raw_mouse = {pos = ctx.raw_mouse.pos}
+	ctx.mouse = {pos = ctx.mouse.pos}
+	ctx.drop_paths = nil
+	ctx.drop_hit_id = 0
+	ctx.drop_pending = false
+	if ctx.plugin != nil {
+		ctx.plugin.keys = {}
+		ctx.plugin.input = {}
+	}
+	ctx.keys = {}
+}
+
+ui_file_dialog_open :: proc(ctx: ^UIContext, id: u32, req: FileDialogRequest) -> (opened: bool) {
+	if req.mode == .Save && req.pick_folders do return false
+	if ctx.plugin == nil || ctx.plugin.host == nil || ctx.plugin.host.platform == nil do return false
+	fn := ctx.plugin.host.platform.file_dialog_open
+	if fn == nil do return false
+	if !fn(ctx.plugin.host.renderer, id, req) do return false
+	for res, i in ctx.dialog_results {
+		if res.id == id {
+			sess := _ui_session_alloc(ctx)
+			for p in res.paths do delete(p, sess)
+			delete(res.paths, sess)
+			ordered_remove(&ctx.dialog_results, i)
+			break
+		}
+	}
+	_ui_clear_held_input(ctx)
+	return true
+}
+
+ui_file_dialog :: proc(ctx: ^UIContext, id: u32) -> (paths: []string, status: FileDialogStatus, done: bool) {
+	for res, i in ctx.dialog_results {
+		if res.id == id {
+			alloc := ui_frame_allocator(ctx)
+			sess := _ui_session_alloc(ctx)
+			status = res.status
+			if status == .Accepted && len(res.paths) > 0 {
+				paths = make([]string, len(res.paths), alloc)
+				for p, j in res.paths {
+					paths[j] = strings.clone(p, alloc)
+					delete(p, sess)
+				}
+			} else {
+				for p in res.paths do delete(p, sess)
+			}
+			delete(res.paths, sess)
+			ordered_remove(&ctx.dialog_results, i)
+			return paths, status, true
+		}
+	}
+	return nil, {}, false
+}
+
+ui_file_drop :: proc(ctx: ^UIContext) -> (paths: []string, dropped: bool) {
+	comp := ctx.last_comp
+	if !ctx.drop_pending || comp == nil || comp.disabled do return nil, false
+	if ctx.drop_hit_id == 0 do return nil, false
+	if ctx.drop_hit_id != comp.id && !_ui_is_descendant(ctx, ctx.drop_hit_id, comp.id) do return nil, false
+	ctx.drop_pending = false
+	return ctx.drop_paths, true
 }
 
 ui_frame_dt :: proc(ctx: ^UIContext) -> f32 {
@@ -1267,19 +1361,64 @@ _ui_drain_input :: proc(q: ^b.InputQueue, mouse: ^MouseState, keys: ^KeyState) {
 }
 
 ui_frame_begin :: proc(ctx: ^UIContext) {
-	_ui_drain_input(&ctx.plugin.input, &ctx.raw_mouse, &ctx.plugin.keys)
 	zoom := view_zoom(ctx.plugin)
-	ctx.mouse = ctx.raw_mouse
-	ctx.mouse.pos /= zoom
-	ctx.mouse.scroll_delta /= zoom
-	ctx.keys = ctx.plugin.keys
+	dialog_open := false
+	has_plat := ctx.plugin != nil && ctx.plugin.host != nil && ctx.plugin.host.platform != nil
+	if has_plat {
+		plat := ctx.plugin.host.platform
+		rend := ctx.plugin.host.renderer
+		if plat.file_dialog_poll != nil {
+			sess := _ui_session_alloc(ctx)
+			for {
+				id, paths, status, ok := plat.file_dialog_poll(rend, sess)
+				if !ok do break
+				if ctx.dialog_results.allocator.procedure == nil {
+					ctx.dialog_results.allocator = sess
+				}
+				append(&ctx.dialog_results, UIDialogResult{id = id, paths = paths, status = status})
+			}
+		}
+		if plat.file_dialog_active != nil {
+			dialog_open = plat.file_dialog_active(rend)
+		}
+	}
+
+	ctx.drop_paths = nil
+	ctx.drop_hit_id = 0
+	ctx.drop_pending = false
 	ctx.now += f64(ui_frame_dt(ctx))
 	_ui_edit_expire(ctx)
-	_ui_update_wheel_lock(ctx)
-	_ui_hit_test(ctx)
-	_ui_update_drag(ctx)
-	_ui_update_edit(ctx)
-	_ui_update_popups(ctx)
+	if dialog_open {
+		_ui_clear_held_input(ctx)
+		_ui_update_wheel_lock(ctx)
+		if has_plat && ctx.plugin.host.platform.file_drop_poll != nil {
+			alloc := ui_frame_allocator(ctx)
+			for {
+				_, _, ok := ctx.plugin.host.platform.file_drop_poll(ctx.plugin.host.renderer, alloc)
+				if !ok do break
+			}
+		}
+	} else {
+		_ui_drain_input(&ctx.plugin.input, &ctx.raw_mouse, &ctx.plugin.keys)
+		ctx.mouse = ctx.raw_mouse
+		ctx.mouse.pos /= zoom
+		ctx.mouse.scroll_delta /= zoom
+		ctx.keys = ctx.plugin.keys
+		_ui_update_wheel_lock(ctx)
+		_ui_hit_test(ctx)
+		_ui_update_drag(ctx)
+		_ui_update_edit(ctx)
+		_ui_update_popups(ctx)
+		if has_plat && ctx.plugin.host.platform.file_drop_poll != nil {
+			alloc := ui_frame_allocator(ctx)
+			if paths, pos, ok := ctx.plugin.host.platform.file_drop_poll(ctx.plugin.host.renderer, alloc); ok {
+				ctx.drop_paths = paths
+				ctx.drop_pos = pos / zoom
+				ctx.drop_hit_id = _ui_hit_test_point(ctx, ctx.drop_pos)
+				ctx.drop_pending = true
+			}
+		}
+	}
 	ctx.first_chunk.count = 0
 	ctx.first_chunk.next = nil
 	ctx.current_chunk = &ctx.first_chunk
@@ -1332,6 +1471,25 @@ ui_frame_end :: proc(ctx: ^UIContext) {
 		}
 	}
 	ctx.current_component = nil
+}
+
+_ui_hit_test_point :: proc(ctx: ^UIContext, pos: Vec2f) -> Id {
+	top: u32
+	hit: Id
+	for ch := ctx.retained_chunks; ch != nil; ch = ch.next do for &r in ch.pool[:ch.count] {
+		if r.z == 0 || r.clip.w <= 0 || r.clip.h <= 0 do continue
+		if !rect_contains(r.rect, pos) || !rect_contains(r.clip, pos) do continue
+		if r.circle {
+			rad := r.rect.w * 0.5
+			d := pos - Vec2f{r.rect.x + rad, r.rect.y + rad}
+			if d.x * d.x + d.y * d.y > rad * rad do continue
+		}
+		if (r.blocks || r.interactive) && r.z > top {
+			top = r.z
+			hit = r.key
+		}
+	}
+	return hit
 }
 
 // Last frame's rects against this frame's mouse, topmost wins
@@ -2442,4 +2600,214 @@ test_drag_source_and_drop_target :: proc(t: ^testing.T) {
 	// Next frame clears drag state
 	dragging, hovered, dropped, _ = frame(&ctx, {pos = {55, 15}}, &val)
 	testing.expect(t, !dragging && !hovered && !dropped, "drag state cleared after drop frame")
+}
+
+@(test)
+test_file_dialog_persists_until_claimed :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	FakePoll :: struct {
+		step: int,
+	}
+	fake: FakePoll
+	poll_proc :: proc(r: b.Renderer, alloc: mem.Allocator) -> (u32, []string, b.FileDialogStatus, bool) {
+		f := (^FakePoll)(r)
+		switch f.step {
+		case 0:
+			f.step = 1
+			p := make([]string, 1, alloc)
+			p[0] = strings.clone("/tmp/kick.wav", alloc)
+			return 7, p, .Accepted, true
+		case 1:
+			f.step = 2
+			return 8, nil, .Cancelled, true
+		case 2:
+			f.step = 3
+			return 9, nil, .Failed, true
+		}
+		return 0, nil, {}, false
+	}
+	get_size_proc :: proc(r: b.Renderer) -> b.RendererSize {
+		return {logical_width = 200, logical_height = 200, scale_factor = 1, physical_width = 200, physical_height = 200}
+	}
+
+	plat := b.PlatformApi{
+		get_size = get_size_proc,
+		file_dialog_poll = poll_proc,
+		file_dialog_open = proc(r: b.Renderer, id: u32, req: b.FileDialogRequest) -> bool { return true },
+	}
+	host := b.HostContext{
+		platform = &plat,
+		renderer = b.Renderer(&fake),
+		frame_allocator = context.temp_allocator,
+		session_allocator = context.temp_allocator,
+	}
+	plug := PluginController{host = &host}
+	ctx := UIContext{plugin = &plug}
+
+	ui_frame_begin(&ctx)
+	_, _, done_other := ui_file_dialog(&ctx, 99)
+	testing.expect(t, !done_other, "unrelated dialog id does not claim result")
+	ctx.current_component = nil
+
+	ui_frame_begin(&ctx)
+	paths, status, done := ui_file_dialog(&ctx, 7)
+	testing.expect(t, done && status == .Accepted && len(paths) == 1 && paths[0] == "/tmp/kick.wav", "unclaimed dialog result persists across frames")
+	_, _, done2 := ui_file_dialog(&ctx, 7)
+	testing.expect(t, !done2, "claimed result is consumed")
+
+	c_paths, c_status, c_done := ui_file_dialog(&ctx, 8)
+	testing.expect(t, c_done && c_status == .Cancelled && len(c_paths) == 0, "cancelled status arrives with no paths")
+
+	f_paths, f_status, f_done := ui_file_dialog(&ctx, 9)
+	testing.expect(t, f_done && f_status == .Failed && len(f_paths) == 0, "failed status arrives with no paths")
+	ctx.current_component = nil
+
+	fake.step = 0
+	ui_frame_begin(&ctx)
+	testing.expect(t, ui_file_dialog_open(&ctx, 7, {mode = .Open}))
+	_, _, stale := ui_file_dialog(&ctx, 7)
+	testing.expect(t, !stale, "reopening an id drops its unclaimed result")
+	_, _, kept := ui_file_dialog(&ctx, 8)
+	testing.expect(t, kept, "other ids keep their results")
+	ctx.current_component = nil
+}
+
+@(test)
+test_file_dialog_rejects_save_pick_folders :: proc(t: ^testing.T) {
+	opened_called := false
+	open_proc :: proc(r: b.Renderer, id: u32, req: b.FileDialogRequest) -> bool {
+		(^bool)(r)^ = true
+		return true
+	}
+	plat := b.PlatformApi{file_dialog_open = open_proc}
+	host := b.HostContext{platform = &plat, renderer = b.Renderer(&opened_called)}
+	plug := PluginController{host = &host}
+	ctx := UIContext{plugin = &plug}
+
+	ok := ui_file_dialog_open(&ctx, 1, {mode = .Save, pick_folders = true})
+	testing.expect(t, !ok && !opened_called, "Save with pick_folders returns false without opening")
+}
+
+@(test)
+test_file_dialog_blocks_and_clears_input :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	FakeDialog :: struct {
+		active: bool,
+		drop_sent: bool,
+		focus_calls: int,
+		last_focus: bool,
+	}
+	fake: FakeDialog
+	open_proc :: proc(r: b.Renderer, id: u32, req: b.FileDialogRequest) -> bool {
+		f := (^FakeDialog)(r)
+		if f.active do return false
+		f.active = true
+		return true
+	}
+	active_proc :: proc(r: b.Renderer) -> bool {
+		return (^FakeDialog)(r).active
+	}
+	drop_proc :: proc(r: b.Renderer, alloc: mem.Allocator) -> ([]string, Vec2f, bool) {
+		f := (^FakeDialog)(r)
+		if f.drop_sent do return nil, {}, false
+		f.drop_sent = true
+		p := make([]string, 1, alloc)
+		p[0] = strings.clone("/tmp/drop.wav", alloc)
+		return p, {10, 10}, true
+	}
+	focus_proc :: proc(r: b.Renderer, focus: bool) {
+		f := (^FakeDialog)(r)
+		f.focus_calls += 1
+		f.last_focus = focus
+	}
+	get_size_proc :: proc(r: b.Renderer) -> b.RendererSize {
+		return {logical_width = 200, logical_height = 200, scale_factor = 1, physical_width = 200, physical_height = 200}
+	}
+
+	plat := b.PlatformApi{
+		get_size = get_size_proc,
+		set_keyboard_focus = focus_proc,
+		file_dialog_open = open_proc,
+		file_dialog_active = active_proc,
+		file_drop_poll = drop_proc,
+	}
+	host := b.HostContext{
+		platform = &plat,
+		renderer = b.Renderer(&fake),
+		frame_allocator = context.temp_allocator,
+		session_allocator = context.temp_allocator,
+	}
+	plug := PluginController{host = &host}
+	ctx := UIContext{plugin = &plug}
+
+	// Hold mouse, keyboard, drag, popup before opening dialog
+	ctx.raw_mouse.down = {.Left}
+	ctx.active_id = 42
+	ctx.hovered_id = 42
+	ctx.drag_active = true
+	ctx.drag_source_id = 42
+	_ui_popup_open(&ctx, 100)
+	ui_keyboard_grab(&ctx, 77)
+	plug.keys.down = {.A}
+
+	opened := ui_file_dialog_open(&ctx, 1, {mode = .Open})
+	testing.expect(t, opened, "dialog opened")
+	testing.expect(t, !ui_file_dialog_open(&ctx, 2, {mode = .Open}), "second dialog rejected while open")
+	testing.expect(t, ctx.raw_mouse.down == {} && ctx.active_id == 0 && ctx.hovered_id == 0, "mouse and active cleared on open")
+	testing.expect(t, ctx.edit_key == 0 && !fake.last_focus && plug.keys.down == {}, "keyboard released on open")
+	testing.expect(t, !ctx.drag_active && ctx.open_popup_count == 0, "drag and popups cleared on open")
+
+	// Queue mouse, keyboard, text, and drop while dialog is open
+	b.input_push(&plug.input, b.MouseButtonEvent{button = .Left, down = true, pos = {10, 10}})
+	b.input_push(&plug.input, b.KeyEvent{key = .Enter, down = true})
+	b.input_push(&plug.input, b.TextEvent{r = 'x'})
+
+	ui_frame_begin(&ctx)
+	testing.expect(t, ctx.mouse.pressed == {} && ctx.mouse.down == {}, "no mouse input while dialog is open")
+	testing.expect(t, ctx.keys.pressed == {} && ctx.keys.text_len == 0, "no keyboard input while dialog is open")
+	testing.expect(t, !ctx.drop_pending && len(ctx.drop_paths) == 0, "no file drop while dialog is open")
+	testing.expect(t, plug.input.count == 0, "queued input discarded while dialog is open")
+	ctx.current_component = nil
+
+	// After dialog closes, nothing is stuck held down
+	fake.active = false
+	ui_frame_begin(&ctx)
+	testing.expect(t, ctx.mouse.down == {} && ctx.keys.down == {} && ctx.active_id == 0, "nothing stuck held down after dialog closes")
+	ctx.current_component = nil
+}
+
+@(test)
+test_file_drop_respects_z_order :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	plug: PluginController
+	ctx := UIContext{plugin = &plug}
+
+	_test_init_ctx(&ctx)
+	bg := _test_open_comp(&ctx, ui_fixed(100), ui_fixed(100))
+	ui_make_interactive(&ctx, bg)
+	_test_close_comp(&ctx)
+
+	ui_set_next_float(&ctx, {})
+	popup := _test_open_comp(&ctx, ui_fixed(60), ui_fixed(60))
+	popup.blocks_input = true
+	_test_close_comp(&ctx)
+
+	_ui_layout_components(&ctx)
+	_ui_resolve_clips(&ctx)
+	_ui_update_retained(&ctx)
+
+	dropped_paths := []string{"/tmp/sample.wav"}
+
+	ctx.drop_paths = dropped_paths
+	ctx.drop_pos = {30, 30}
+	ctx.drop_hit_id = _ui_hit_test_point(&ctx, ctx.drop_pos)
+	ctx.drop_pending = true
+	ctx.last_comp = bg
+	_, got_bg := ui_file_drop(&ctx)
+	testing.expect(t, !got_bg && ctx.drop_pending, "covered widget does not steal drop through popup")
+
+	ctx.drop_pos = {80, 80}
+	ctx.drop_hit_id = _ui_hit_test_point(&ctx, ctx.drop_pos)
+	paths, got_bg2 := ui_file_drop(&ctx)
+	testing.expect(t, got_bg2 && len(paths) == 1 && !ctx.drop_pending, "uncovered widget receives drop")
 }

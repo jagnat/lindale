@@ -6,6 +6,9 @@ import "core:log"
 import "core:math"
 import "core:mem"
 import "core:math/linalg"
+import "core:strings"
+import "core:sync"
+import "core:time"
 
 import d3d11 "vendor:directx/d3d11"
 import dxgi "vendor:directx/dxgi"
@@ -30,6 +33,27 @@ foreign user32 {
 	EmptyClipboard :: proc() -> win.BOOL ---
 	GetClipboardData :: proc(format: win.UINT) -> win.HANDLE ---
 	SetClipboardData :: proc(format: win.UINT, mem: win.HANDLE) -> win.HANDLE ---
+	GetLastActivePopup :: proc(hWnd: win.HWND) -> win.HWND ---
+	FlashWindowEx :: proc(pfwi: ^FLASHWINFO) -> win.BOOL ---
+}
+
+WIN_HRESULT_CANCELLED :: win.HRESULT(-2147023673) // HRESULT_FROM_WIN32(ERROR_CANCELLED)
+WIN_E_NOTIMPL :: win.HRESULT(-2147467263)
+WIN_E_NOINTERFACE :: win.HRESULT(-2147467262)
+
+_IID_IUnknown := win.GUID{0x00000000, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}
+_IID_IFileDialogEvents := win.GUID{0x973510DB, 0x7D7F, 0x452B, {0x89, 0x75, 0x74, 0xA8, 0x58, 0x28, 0xD3, 0x54}}
+_IID_IOleWindow := win.GUID{0x00000114, 0x0000, 0x0000, {0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x46}}
+
+IOleWindow :: struct #raw_union {
+	#subtype IUnknown: win.IUnknown,
+	using Vtbl: ^IOleWindowVtbl,
+}
+
+IOleWindowVtbl :: struct {
+	using IUnknownVtbl: win.IUnknownVtbl,
+	GetWindow:            proc "system" (this: ^IOleWindow, phwnd: ^win.HWND) -> win.HRESULT,
+	ContextSensitiveHelp: proc "system" (this: ^IOleWindow, fEnterMode: win.BOOL) -> win.HRESULT,
 }
 
 CF_UNICODETEXT :: 13
@@ -94,6 +118,9 @@ DX11Renderer :: struct {
 	buttons: bit_set[bridge.MouseButton], // held, for capture
 	editing: bool, // keys go to the parent otherwise
 	cursor: bridge.Cursor,
+	dialogs: ^FileDialogInbox,
+	drops: FileDropQueue,
+	drop_enabled: bool,
 	prev_focus: win.HWND,
 	high_surrogate: u16,
 	on_repaint: proc "c" (rawptr),
@@ -171,7 +198,7 @@ register_window_class :: proc() {
 	//log.infof("Registered window class, atom: %d", window_class_atom)
 }
 
-renderer_create :: proc(parent: rawptr, width, height: i32) -> bridge.Renderer {
+renderer_create :: proc(parent: rawptr, width, height: i32, dialogs: ^FileDialogInbox) -> bridge.Renderer {
 	//log.infof("renderer_create called: parent=%p, size=%dx%d", parent, width, height)
 
 	if parent == nil do return nil
@@ -213,6 +240,9 @@ renderer_create :: proc(parent: rawptr, width, height: i32) -> bridge.Renderer {
 
 	// Store renderer pointer in window user data so WndProc can find it
 	win.SetWindowLongPtrW(renderer.hwnd, win.GWLP_USERDATA, transmute(win.LONG_PTR)renderer)
+	renderer.dialogs = dialogs
+	win.DragAcceptFiles(renderer.hwnd, true)
+	renderer.drop_enabled = true
 
 	log.infof("Created child HWND: %p, parent: %p, size: %dx%d", renderer.hwnd, parent_hwnd, renderer.physical_width, renderer.physical_height)
 
@@ -397,6 +427,8 @@ renderer_destroy :: proc(r: bridge.Renderer) {
 	renderer := cast(^DX11Renderer)r
 	if renderer == nil do return
 
+	_win_cancel_active_dialog(renderer.dialogs)
+
 	// Restore parent wndproc before destroying child
 	if renderer.parent_hwnd != nil && renderer.parent_old_wnd_proc != nil {
 		win.SetWindowLongPtrW(renderer.parent_hwnd, win.GWLP_WNDPROC, transmute(win.LONG_PTR)renderer.parent_old_wnd_proc)
@@ -406,6 +438,8 @@ renderer_destroy :: proc(r: bridge.Renderer) {
 	if renderer.hwnd != nil {
 		win.DestroyWindow(renderer.hwnd)
 	}
+
+	_drop_queue_destroy(&renderer.drops)
 
 	for &slot in renderer.textures {
 		if slot.in_use {
@@ -444,6 +478,7 @@ renderer_has_keyboard_focus :: proc(r: bridge.Renderer) -> bool {
 renderer_set_keyboard_focus :: proc(r: bridge.Renderer, focus: bool) {
 	renderer := cast(^DX11Renderer)r
 	if renderer == nil do return
+	if focus && _dialog_inbox_is_active(renderer.dialogs) do return
 	renderer.editing = focus // before focus moves, WM_KILLFOCUS checks it
 	if focus {
 		prev := win.SetFocus(renderer.hwnd)
@@ -535,6 +570,16 @@ _wheel_pixels :: proc "contextless" (wParam: win.WPARAM, setting: win.UINT) -> f
 }
 
 DLGC_WANTALLKEYS :: 0x0004
+MA_NOACTIVATEANDEAT :: 4
+FLASHW_CAPTION :: 1
+
+FLASHWINFO :: struct {
+	cbSize: win.UINT,
+	hwnd: win.HWND,
+	dwFlags: win.DWORD,
+	uCount: win.UINT,
+	dwTimeout: win.DWORD,
+}
 
 @(private)
 WM_MOUSEHWHEEL :: 0x020E
@@ -546,23 +591,64 @@ lindale_wndproc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wParam: win.WPA
 		return win.DefWindowProcW(hwnd, msg, wParam, lParam)
 	}
 
+	dialog_open := false
+	if renderer.dialogs != nil {
+		context = renderer.ctx
+		dialog_open = _dialog_inbox_is_active(renderer.dialogs)
+	}
+
 	switch msg {
+	// activating would flash us in front of the dialog
+	case win.WM_MOUSEACTIVATE:
+		if dialog_open {
+			context = renderer.ctx
+			_win_bring_dialog_front(renderer.dialogs)
+			return MA_NOACTIVATEANDEAT
+		}
+
 	case win.WM_MOUSEMOVE:
+		if dialog_open do return 0
 		_send_input(renderer, bridge.MouseMoveEvent{get_mouse_pos(renderer, lParam), get_modifiers()})
 
 	// with CS_DBLCLKS the second press arrives as DBLCLK instead of BUTTONDOWN
-	case win.WM_LBUTTONDOWN, win.WM_LBUTTONDBLCLK: _send_button(renderer, lParam, .Left, true, msg == win.WM_LBUTTONDBLCLK)
-	case win.WM_RBUTTONDOWN, win.WM_RBUTTONDBLCLK: _send_button(renderer, lParam, .Right, true, msg == win.WM_RBUTTONDBLCLK)
-	case win.WM_MBUTTONDOWN, win.WM_MBUTTONDBLCLK: _send_button(renderer, lParam, .Middle, true, msg == win.WM_MBUTTONDBLCLK)
-	case win.WM_LBUTTONUP: _send_button(renderer, lParam, .Left, false)
-	case win.WM_RBUTTONUP: _send_button(renderer, lParam, .Right, false)
-	case win.WM_MBUTTONUP: _send_button(renderer, lParam, .Middle, false)
+	case win.WM_LBUTTONDOWN, win.WM_LBUTTONDBLCLK:
+		if dialog_open {
+			context = renderer.ctx
+			_win_bring_dialog_front(renderer.dialogs)
+			return 0
+		}
+		_send_button(renderer, lParam, .Left, true, msg == win.WM_LBUTTONDBLCLK)
+	case win.WM_RBUTTONDOWN, win.WM_RBUTTONDBLCLK:
+		if dialog_open {
+			context = renderer.ctx
+			_win_bring_dialog_front(renderer.dialogs)
+			return 0
+		}
+		_send_button(renderer, lParam, .Right, true, msg == win.WM_RBUTTONDBLCLK)
+	case win.WM_MBUTTONDOWN, win.WM_MBUTTONDBLCLK:
+		if dialog_open {
+			context = renderer.ctx
+			_win_bring_dialog_front(renderer.dialogs)
+			return 0
+		}
+		_send_button(renderer, lParam, .Middle, true, msg == win.WM_MBUTTONDBLCLK)
+	case win.WM_LBUTTONUP:
+		if dialog_open do return 0
+		_send_button(renderer, lParam, .Left, false)
+	case win.WM_RBUTTONUP:
+		if dialog_open do return 0
+		_send_button(renderer, lParam, .Right, false)
+	case win.WM_MBUTTONUP:
+		if dialog_open do return 0
+		_send_button(renderer, lParam, .Middle, false)
 
 	case win.WM_MOUSEWHEEL:
+		if dialog_open do return 0
 		delta := bridge.Vec2f{0, _wheel_pixels(wParam, win.SPI_GETWHEELSCROLLLINES)}
 		_send_input(renderer, bridge.MouseWheelEvent{delta, _wheel_pos(renderer, lParam), get_modifiers()})
 
 	case WM_MOUSEHWHEEL:
+		if dialog_open do return 0
 		delta := bridge.Vec2f{-_wheel_pixels(wParam, win.SPI_GETWHEELSCROLLCHARS), 0}
 		_send_input(renderer, bridge.MouseWheelEvent{delta, _wheel_pos(renderer, lParam), get_modifiers()})
 
@@ -576,10 +662,11 @@ lindale_wndproc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wParam: win.WPA
 
 	// hosts that use dialog navigation would take arrows and tab
 	case win.WM_GETDLGCODE:
-		if renderer.editing do return DLGC_WANTALLKEYS
+		if !dialog_open && renderer.editing do return DLGC_WANTALLKEYS
 
 	// key up always, or keys stick
 	case win.WM_KEYDOWN, win.WM_SYSKEYDOWN, win.WM_KEYUP, win.WM_SYSKEYUP:
+		if dialog_open do break
 		editing := renderer.editing
 		down := msg == win.WM_KEYDOWN || msg == win.WM_SYSKEYDOWN
 		if down && !editing do break
@@ -591,7 +678,7 @@ lindale_wndproc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wParam: win.WPA
 
 	// surrogate pairs arrive as two messages
 	case win.WM_CHAR:
-		if !renderer.editing do break
+		if dialog_open || !renderer.editing do break
 		c := u16(wParam)
 		if c >= 0xD800 && c < 0xDC00 {
 			renderer.high_surrogate = c
@@ -613,9 +700,32 @@ lindale_wndproc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wParam: win.WPA
 
 	case win.WM_SETCURSOR:
 		if win.LOWORD(u32(lParam)) == win.HTCLIENT {
-			win.SetCursor(_win_cursor(renderer.cursor))
+			win.SetCursor(_win_cursor(.Default if dialog_open else renderer.cursor))
 			return 1
 		}
+
+	case win.WM_DROPFILES:
+		hdrop := win.HDROP(wParam)
+		defer win.DragFinish(hdrop)
+		if dialog_open do return 0
+		context = renderer.ctx
+		pt: win.POINT
+		win.DragQueryPoint(hdrop, &pt)
+		pos := bridge.Vec2f{f32(pt.x), f32(pt.y)} / renderer.scale_factor
+		count := win.DragQueryFileW(hdrop, 0xFFFFFFFF, nil, 0)
+		paths := make([dynamic]string, 0, int(count))
+		for i in 0 ..< count {
+			n := win.DragQueryFileW(hdrop, i, nil, 0)
+			if n == 0 do continue
+			wbuf := make([]u16, n + 1, context.temp_allocator)
+			win.DragQueryFileW(hdrop, i, raw_data(wbuf), n + 1)
+			if s, err := win.wstring_to_utf8(win.wstring(raw_data(wbuf)), int(n), context.allocator); err == nil {
+				append(&paths, s)
+			}
+		}
+		_drop_queue_push(&renderer.drops, paths, pos)
+		if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data)
+		return 0
 	}
 
 	return win.DefWindowProcW(hwnd, msg, wParam, lParam)
@@ -625,6 +735,10 @@ renderer_set_cursor :: proc(r: bridge.Renderer, c: bridge.Cursor) {
 	renderer := cast(^DX11Renderer)r
 	if renderer == nil do return
 	renderer.cursor = c
+	if _dialog_inbox_is_active(renderer.dialogs) {
+		win.SetCursor(_win_cursor(.Default))
+		return
+	}
 	win.SetCursor(_win_cursor(c))
 }
 
@@ -663,6 +777,488 @@ renderer_clipboard_set :: proc(r: bridge.Renderer, text: string) {
 	if SetClipboardData(CF_UNICODETEXT, win.HANDLE(h)) == nil {
 		win.GlobalFree(h)
 	}
+}
+
+WinDialogFilter :: struct {
+	name: string,
+	spec: string,
+	save_ext: string,
+}
+
+WinDialogJob :: struct {
+	inbox: ^FileDialogInbox,
+	id: u32,
+	mode: bridge.FileDialogMode,
+	title: string,
+	directory: string,
+	file_name: string,
+	filters: []WinDialogFilter,
+	pick_folders: bool,
+	skip_overwrite_prompt: bool,
+	hmod: win.HMODULE,
+	logger: runtime.Logger,
+}
+
+WinDialogEvents :: struct {
+	vtbl: ^win.IFileDialogEventsVtbl,
+	inbox: ^FileDialogInbox,
+	job: ^WinDialogJob,
+}
+
+_win_events_qi :: proc "system" (this: ^win.IUnknown, riid: win.REFIID, ppv: ^rawptr) -> win.HRESULT {
+	if ppv == nil do return WIN_E_NOINTERFACE
+	if riid != nil && (riid^ == _IID_IUnknown || riid^ == _IID_IFileDialogEvents) {
+		ppv^ = this
+		return win.S_OK
+	}
+	ppv^ = nil
+	return WIN_E_NOINTERFACE
+}
+
+_win_events_addref :: proc "system" (this: ^win.IUnknown) -> win.ULONG {
+	return 1
+}
+
+_win_events_release :: proc "system" (this: ^win.IUnknown) -> win.ULONG {
+	return 1
+}
+
+_win_events_folder_change :: proc "system" (this: ^win.IFileDialogEvents, pfd: ^win.IFileDialog) -> win.HRESULT {
+	ev := (^WinDialogEvents)(this)
+	if ev == nil || ev.inbox == nil || pfd == nil do return win.S_OK
+	context = runtime.default_context()
+	ole_win: ^IOleWindow
+	if pfd->QueryInterface(&_IID_IOleWindow, (^rawptr)(&ole_win)) >= 0 && ole_win != nil {
+		hwnd: win.HWND
+		if ole_win->GetWindow(&hwnd) >= 0 && hwnd != nil {
+			sync.mutex_lock(&ev.inbox.mu)
+			ev.inbox.win_hwnd = rawptr(hwnd)
+			cancel := ev.inbox.cancel_requested || !ev.inbox.alive
+			sync.mutex_unlock(&ev.inbox.mu)
+			if cancel {
+				pfd->Close(WIN_HRESULT_CANCELLED)
+			}
+		}
+		ole_win->Release()
+	}
+	return win.S_OK
+}
+
+// the dialog's own prompt can ask about a different name than it returns, so ask about ours
+_win_events_file_ok :: proc "system" (this: ^win.IFileDialogEvents, pfd: ^win.IFileDialog) -> win.HRESULT {
+	ev := (^WinDialogEvents)(this)
+	if ev.job.mode != .Save || ev.job.skip_overwrite_prompt do return win.S_OK
+	context = runtime.default_context()
+	path, ok := _win_save_path(pfd, ev.job)
+	if !ok do return win.S_OK // reported after Show
+	defer delete(path)
+	if win.GetFileAttributesW(win.utf8_to_wstring(path, context.temp_allocator)) == win.INVALID_FILE_ATTRIBUTES do return win.S_OK
+
+	sync.mutex_lock(&ev.inbox.mu)
+	hwnd := win.HWND(ev.inbox.win_hwnd)
+	sync.mutex_unlock(&ev.inbox.mu)
+	name := path[strings.last_index_byte(path, '\\') + 1:]
+	msg := _dialog_overwrite_message(name)
+	title := ev.job.title if ev.job.title != "" else name
+	answer := win.MessageBoxW(
+		hwnd,
+		win.utf8_to_wstring(msg, context.temp_allocator),
+		win.utf8_to_wstring(title, context.temp_allocator),
+		win.MB_YESNO | win.MB_ICONWARNING | win.MB_DEFBUTTON2,
+	)
+	return win.S_OK if answer == win.IDYES else win.S_FALSE
+}
+
+_win_events_noop_fd :: proc "system" (this: ^win.IFileDialogEvents, pfd: ^win.IFileDialog) -> win.HRESULT {
+	return WIN_E_NOTIMPL
+}
+
+_win_events_noop_folder :: proc "system" (this: ^win.IFileDialogEvents, pfd: ^win.IFileDialog, psi: ^win.IShellItem) -> win.HRESULT {
+	return WIN_E_NOTIMPL
+}
+
+_win_events_noop_resp :: proc "system" (this: ^win.IFileDialogEvents, pfd: ^win.IFileDialog, psi: ^win.IShellItem, resp: ^win.FDE_SHAREVIOLATION_RESPONSE) -> win.HRESULT {
+	return WIN_E_NOTIMPL
+}
+
+_win_dialog_events_vtbl := win.IFileDialogEventsVtbl{
+	QueryInterface    = _win_events_qi,
+	AddRef            = _win_events_addref,
+	Release           = _win_events_release,
+	OnFileOk          = _win_events_file_ok,
+	OnFolderChanging  = _win_events_noop_folder,
+	OnFolderChange    = _win_events_folder_change,
+	OnSelectionChange = _win_events_noop_fd,
+	OnShareViolation  = _win_events_noop_resp,
+	OnTypeChange      = _win_events_noop_fd,
+	OnOverwrite       = _win_events_noop_resp,
+}
+
+_win_bring_dialog_front :: proc(inbox: ^FileDialogInbox) {
+	if inbox == nil do return
+	sync.mutex_lock(&inbox.mu)
+	hwnd_raw := inbox.win_hwnd
+	sync.mutex_unlock(&inbox.mu)
+	if hwnd_raw == nil do return
+	hwnd := win.HWND(hwnd_raw)
+	if !win.IsWindow(hwnd) do return
+	target := GetLastActivePopup(hwnd)
+	if target == nil || !win.IsWindow(target) do target = hwnd
+	win.SetForegroundWindow(target)
+	// what windows does for a click behind a modal dialog
+	win.MessageBeep(win.MB_OK)
+	FlashWindowEx(&{size_of(FLASHWINFO), target, FLASHW_CAPTION, 6, 60})
+}
+
+_win_cancel_active_dialog :: proc(inbox: ^FileDialogInbox) {
+	active, hwnd_raw := _dialog_inbox_request_cancel(inbox)
+	if !active do return
+	IDCANCEL :: 2
+	IDNO :: 7
+	TDM_CLICK_BUTTON :: 0x0466 // WM_USER + 102, dismisses TaskDialog prompts like Confirm Save As
+	deadline := time.tick_now()
+	for _dialog_inbox_is_active(inbox) {
+		_, hwnd_raw = _dialog_inbox_request_cancel(inbox)
+		if hwnd_raw != nil {
+			hwnd := win.HWND(hwnd_raw)
+			if win.IsWindow(hwnd) {
+				popup := GetLastActivePopup(hwnd)
+				if popup != nil && popup != hwnd && win.IsWindow(popup) {
+					win.PostMessageW(popup, TDM_CLICK_BUTTON, IDNO, 0)
+					win.PostMessageW(popup, TDM_CLICK_BUTTON, IDCANCEL, 0)
+					win.PostMessageW(popup, win.WM_COMMAND, IDNO, 0)
+					win.PostMessageW(popup, win.WM_COMMAND, IDCANCEL, 0)
+					win.PostMessageW(popup, win.WM_CLOSE, 0, 0)
+				}
+				win.PostMessageW(hwnd, win.WM_COMMAND, IDCANCEL, 0)
+				win.PostMessageW(hwnd, win.WM_CLOSE, 0, 0)
+			}
+		}
+		if time.duration_milliseconds(time.tick_since(deadline)) >= 1500 do break
+		time.sleep(15 * time.Millisecond)
+	}
+}
+
+_win_clone_filters :: proc(filters: []bridge.FileFilter) -> []WinDialogFilter {
+	if len(filters) == 0 do return nil
+	out := make([]WinDialogFilter, len(filters))
+	for f, i in filters {
+		b := strings.builder_make(context.temp_allocator)
+		if len(f.extensions) == 0 {
+			strings.write_string(&b, "*.*")
+		} else {
+			for ext, j in f.extensions {
+				if j > 0 do strings.write_byte(&b, ';')
+				clean := _dialog_clean_ext(ext)
+				if clean == "" {
+					strings.write_string(&b, "*.*")
+				} else {
+					strings.write_string(&b, "*.")
+					strings.write_string(&b, clean)
+				}
+			}
+		}
+		spec := strings.to_string(b)
+		label := f.name if f.name != "" else spec
+		out[i] = {
+			name = strings.clone(label),
+			spec = strings.clone(spec),
+			save_ext = strings.clone(_dialog_save_default_ext(filters[i:i + 1])),
+		}
+	}
+	return out
+}
+
+_win_free_job :: proc(job: ^WinDialogJob) {
+	delete(job.title)
+	delete(job.directory)
+	delete(job.file_name)
+	for f in job.filters {
+		delete(f.name)
+		delete(f.spec)
+		delete(f.save_ext)
+	}
+	delete(job.filters)
+	free(job)
+}
+
+_win_shell_item_path :: proc(item: ^win.IShellItem) -> (path: string, ok: bool) {
+	wpath: win.LPWSTR
+	hr := item->GetDisplayName(.FILESYSPATH, &wpath)
+	if hr < 0 || wpath == nil do return "", false
+	defer win.CoTaskMemFree(wpath)
+	s, err := win.wstring_to_utf8(win.wstring(wpath), -1, context.allocator)
+	if err != nil do return "", false
+	return s, true
+}
+
+_win_save_path :: proc(dlg: ^win.IFileDialog, job: ^WinDialogJob) -> (path: string, ok: bool) {
+	item: ^win.IShellItem
+	if dlg->GetResult(&item) < 0 || item == nil do return "", false
+	defer item->Release()
+	typed := _win_shell_item_path(item) or_return
+	defer delete(typed)
+	ext := ""
+	index: win.UINT // from 1
+	if dlg->GetFileTypeIndex(&index) >= 0 && index > 0 && int(index) <= len(job.filters) {
+		ext = job.filters[index - 1].save_ext
+	}
+	path, _ = _dialog_apply_save_ext(typed, ext)
+	return path, true
+}
+
+_win_dialog_run :: proc(job: ^WinDialogJob) {
+	inbox := job.inbox
+	id := job.id
+	defer {
+		_win_free_job(job)
+		_dialog_inbox_release(inbox)
+	}
+
+	if _dialog_inbox_is_cancelled(inbox) {
+		_dialog_inbox_finish(inbox, id, nil, .Cancelled)
+		return
+	}
+
+	com_hr := win.CoInitializeEx(nil, .APARTMENTTHREADED | .DISABLE_OLE1DDE)
+	if com_hr < 0 {
+		if _dialog_inbox_is_alive(inbox) do log.errorf("file dialog CoInitializeEx failed: 0x%08x", u32(com_hr))
+		_dialog_inbox_finish(inbox, id, nil, .Failed)
+		return
+	}
+	defer win.CoUninitialize()
+
+	dlg: ^win.IFileDialog
+	open_dlg: ^win.IFileOpenDialog
+	hr: win.HRESULT
+	if job.mode == .Save {
+		hr = win.CoCreateInstance(win.CLSID_FileSaveDialog, nil, win.CLSCTX_INPROC_SERVER, win.IID_IFileDialog, (^rawptr)(&dlg))
+	} else {
+		hr = win.CoCreateInstance(win.CLSID_FileOpenDialog, nil, win.CLSCTX_INPROC_SERVER, win.IID_IFileOpenDialog, (^rawptr)(&open_dlg))
+		if hr >= 0 && open_dlg != nil do dlg = &open_dlg.IFileDialog
+	}
+	if hr < 0 || dlg == nil {
+		if _dialog_inbox_is_alive(inbox) do log.errorf("file dialog CoCreateInstance failed: 0x%08x", u32(hr))
+		_dialog_inbox_finish(inbox, id, nil, .Failed)
+		return
+	}
+	defer dlg->Release()
+
+	opts: win.FILEOPENDIALOGOPTIONS
+	if hr = dlg->GetOptions(&opts); hr < 0 {
+		if _dialog_inbox_is_alive(inbox) do log.errorf("file dialog GetOptions failed: 0x%08x", u32(hr))
+		_dialog_inbox_finish(inbox, id, nil, .Failed)
+		return
+	}
+	opts |= win.FOS_NOCHANGEDIR | win.FOS_FORCEFILESYSTEM
+	switch job.mode {
+	case .Open:
+		opts |= win.FOS_PATHMUSTEXIST | win.FOS_FILEMUSTEXIST
+		opts &~= win.FOS_ALLOWMULTISELECT
+		if job.pick_folders do opts |= win.FOS_PICKFOLDERS
+	case .OpenMultiple:
+		opts |= win.FOS_PATHMUSTEXIST | win.FOS_FILEMUSTEXIST | win.FOS_ALLOWMULTISELECT
+		if job.pick_folders do opts |= win.FOS_PICKFOLDERS
+	case .Save:
+		opts |= win.FOS_PATHMUSTEXIST
+		opts &~= win.FOS_OVERWRITEPROMPT // see _win_events_file_ok
+	}
+	if hr = dlg->SetOptions(opts); hr < 0 {
+		if _dialog_inbox_is_alive(inbox) do log.errorf("file dialog SetOptions failed: 0x%08x", u32(hr))
+		_dialog_inbox_finish(inbox, id, nil, .Failed)
+		return
+	}
+
+	if job.title != "" {
+		dlg->SetTitle(win.utf8_to_wstring(job.title, context.temp_allocator))
+	}
+	if job.directory != "" {
+		norm, _ := strings.replace_all(job.directory, "/", "\\", context.temp_allocator)
+		wdir := win.utf8_to_wstring(norm, context.temp_allocator)
+		folder: ^win.IShellItem
+		if win.SHCreateItemFromParsingName(wdir, nil, win.IID_IShellItem, (^rawptr)(&folder)) >= 0 && folder != nil {
+			dlg->SetFolder(folder)
+			folder->Release()
+		}
+	}
+	if !job.pick_folders && job.file_name != "" {
+		dlg->SetFileName(win.utf8_to_wstring(job.file_name, context.temp_allocator))
+	}
+	if !job.pick_folders && len(job.filters) > 0 {
+		specs := make([]win.COMDLG_FILTERSPEC, len(job.filters), context.temp_allocator)
+		for f, i in job.filters {
+			specs[i] = {
+				pszName = win.utf8_to_wstring(f.name, context.temp_allocator),
+				pszSpec = win.utf8_to_wstring(f.spec, context.temp_allocator),
+			}
+		}
+		if hr = dlg->SetFileTypes(u32(len(specs)), raw_data(specs)); hr >= 0 {
+			dlg->SetFileTypeIndex(1)
+		}
+	} else if job.mode == .Save {
+		// the type box is blank without this
+		spec := win.COMDLG_FILTERSPEC{pszName = win.L("*.*"), pszSpec = win.L("*.*")}
+		dlg->SetFileTypes(1, &spec)
+	}
+
+	events := WinDialogEvents{
+		vtbl = &_win_dialog_events_vtbl,
+		inbox = inbox,
+		job = job,
+	}
+	cookie: win.DWORD
+	if hr = dlg->Advise((^win.IFileDialogEvents)(&events), &cookie); hr < 0 {
+		if _dialog_inbox_is_alive(inbox) do log.errorf("file dialog Advise failed: 0x%08x", u32(hr))
+		_dialog_inbox_finish(inbox, id, nil, .Failed)
+		return
+	}
+	defer dlg->Unadvise(cookie)
+
+	if _dialog_inbox_is_cancelled(inbox) {
+		_dialog_inbox_finish(inbox, id, nil, .Cancelled)
+		return
+	}
+
+	// nil owner so the DAW is never disabled or cross-thread input-attached
+	show_hr := dlg->Show(nil)
+	if _dialog_inbox_is_cancelled(inbox) || show_hr == WIN_HRESULT_CANCELLED {
+		_dialog_inbox_finish(inbox, id, nil, .Cancelled)
+		return
+	}
+	if show_hr < 0 {
+		if _dialog_inbox_is_alive(inbox) do log.errorf("file dialog Show failed: 0x%08x", u32(show_hr))
+		_dialog_inbox_finish(inbox, id, nil, .Failed)
+		return
+	}
+
+	paths := make([dynamic]string)
+	if job.mode == .OpenMultiple {
+		items: ^win.IShellItemArray
+		if hr = open_dlg->GetResults(&items); hr < 0 || items == nil {
+			if _dialog_inbox_is_alive(inbox) do log.errorf("file dialog GetResults failed: 0x%08x", u32(hr))
+			_dialog_inbox_finish(inbox, id, paths, .Failed)
+			return
+		}
+		defer items->Release()
+		count: win.DWORD
+		if hr = items->GetCount(&count); hr < 0 {
+			if _dialog_inbox_is_alive(inbox) do log.errorf("file dialog GetCount failed: 0x%08x", u32(hr))
+			_dialog_inbox_finish(inbox, id, paths, .Failed)
+			return
+		}
+		for i in 0 ..< count {
+			item: ^win.IShellItem
+			if items->GetItemAt(i, &item) < 0 || item == nil do continue
+			if s, ok := _win_shell_item_path(item); ok do append(&paths, s)
+			item->Release()
+		}
+	} else if job.mode == .Save {
+		path, ok := _win_save_path(dlg, job)
+		if !ok {
+			if _dialog_inbox_is_alive(inbox) do log.error("file dialog failed to read the save path")
+			_dialog_inbox_finish(inbox, id, paths, .Failed)
+			return
+		}
+		append(&paths, path)
+	} else {
+		item: ^win.IShellItem
+		if hr = dlg->GetResult(&item); hr < 0 || item == nil {
+			if _dialog_inbox_is_alive(inbox) do log.errorf("file dialog GetResult failed: 0x%08x", u32(hr))
+			_dialog_inbox_finish(inbox, id, paths, .Failed)
+			return
+		}
+		defer item->Release()
+		if s, ok := _win_shell_item_path(item); ok {
+			append(&paths, s)
+		} else {
+			if _dialog_inbox_is_alive(inbox) do log.error("file dialog failed to read filesystem path")
+			_dialog_inbox_finish(inbox, id, paths, .Failed)
+			return
+		}
+	}
+	_dialog_inbox_finish(inbox, id, paths, .Accepted)
+}
+
+_win_dialog_thread :: proc "system" (raw: rawptr) -> win.DWORD {
+	job := (^WinDialogJob)(raw)
+	hmod := job.hmod
+	{
+		context = runtime.default_context()
+		context.logger = job.logger
+		defer runtime.default_temp_allocator_destroy(&runtime.global_default_temp_allocator_data)
+		defer runtime.run_thread_local_cleaners()
+		_win_dialog_run(job)
+	}
+	if hmod != nil do win.FreeLibraryAndExitThread(hmod, 0)
+	return 0
+}
+
+renderer_file_dialog_open :: proc(r: bridge.Renderer, id: u32, req: bridge.FileDialogRequest) -> bool {
+	renderer := cast(^DX11Renderer)r
+	if renderer == nil || (req.mode == .Save && req.pick_folders) do return false
+	if !_dialog_inbox_try_begin(renderer.dialogs, id) do return false
+
+	// keeps our code mapped while the dialog thread runs
+	hmod: win.HMODULE
+	if !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, win.LPCWSTR(rawptr(&window_class_atom)), &hmod) {
+		_dialog_inbox_abort(renderer.dialogs)
+		return false
+	}
+
+	job := new(WinDialogJob)
+	job^ = {
+		inbox = renderer.dialogs,
+		id = id,
+		mode = req.mode,
+		title = strings.clone(req.title),
+		directory = strings.clone(req.directory),
+		file_name = strings.clone(req.file_name),
+		filters = _win_clone_filters(req.filters) if !req.pick_folders else nil,
+		pick_folders = req.pick_folders,
+		skip_overwrite_prompt = req.skip_overwrite_prompt,
+		hmod = hmod,
+		logger = renderer.ctx.logger,
+	}
+	h := win.CreateThread(nil, 0, _win_dialog_thread, job, 0, nil)
+	if h == nil {
+		_win_free_job(job)
+		_dialog_inbox_abort(renderer.dialogs)
+		win.FreeLibrary(hmod)
+		return false
+	}
+	win.CloseHandle(h)
+
+	if renderer.buttons != {} {
+		renderer.buttons = {}
+		if win.GetCapture() == renderer.hwnd do win.ReleaseCapture()
+	}
+	if renderer.editing do renderer_set_keyboard_focus(r, false)
+	renderer.high_surrogate = 0
+	if renderer.drop_enabled {
+		win.DragAcceptFiles(renderer.hwnd, false)
+		renderer.drop_enabled = false
+	}
+	win.SetCursor(_win_cursor(.Default))
+	if renderer.input != nil do bridge.input_push(renderer.input, bridge.FocusLostEvent{})
+	return true
+}
+
+renderer_file_dialog_poll :: proc(r: bridge.Renderer, alloc: mem.Allocator) -> (id: u32, paths: []string, status: bridge.FileDialogStatus, ok: bool) {
+	renderer := cast(^DX11Renderer)r
+	if renderer == nil do return 0, nil, {}, false
+	return _dialog_inbox_poll(renderer.dialogs, alloc)
+}
+
+renderer_file_dialog_active :: proc(r: bridge.Renderer) -> bool {
+	renderer := cast(^DX11Renderer)r
+	if renderer == nil do return false
+	return _dialog_inbox_is_active(renderer.dialogs)
+}
+
+renderer_file_drop_poll :: proc(r: bridge.Renderer, alloc: mem.Allocator) -> (paths: []string, pos: bridge.Vec2f, ok: bool) {
+	renderer := cast(^DX11Renderer)r
+	if renderer == nil do return nil, {}, false
+	return _drop_queue_poll(&renderer.drops, alloc)
 }
 
 renderer_resize :: proc(r: bridge.Renderer, width, height: i32) {
@@ -836,6 +1432,12 @@ renderer_get_white_texture :: proc(r: bridge.Renderer) -> bridge.TextureHandle {
 renderer_poll :: proc(r: bridge.Renderer) {
 	renderer := cast(^DX11Renderer)r
 	if renderer == nil do return
+
+	want_drop := !_dialog_inbox_is_active(renderer.dialogs)
+	if want_drop != renderer.drop_enabled {
+		win.DragAcceptFiles(renderer.hwnd, win.BOOL(want_drop))
+		renderer.drop_enabled = want_drop
+	}
 
 	parent_rect: win.RECT
 	win.GetClientRect(renderer.parent_hwnd, &parent_rect)
