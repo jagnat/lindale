@@ -453,7 +453,11 @@ exec :: proc(args: []string, ps: ^os.Process_State = nil) -> (err: os.Error) {
 	os.flush(os.stdout)
 	p := os.process_start(desc) or_return
 	state :=  os.process_wait(p) or_return
-	if ps != nil do ps^ = state
+	if ps != nil {
+		ps^ = state
+		// odin always sets success to true on windows
+		ps.success = state.exit_code == 0
+	}
 
 	return nil
 }
