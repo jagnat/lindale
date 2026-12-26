@@ -132,7 +132,7 @@ GLRenderer :: struct {
 	dialogs: ^FileDialogInbox,
 	dialog_job: ^LinuxDialogJob,
 	drops: FileDropQueue,
-	on_repaint: proc "c" (rawptr),
+	on_repaint: proc "c" (data: rawptr, force: bool),
 	on_repaint_data: rawptr,
 	ctx: runtime.Context,
 }
@@ -464,7 +464,7 @@ renderer_connection_fd :: proc(r: bridge.Renderer) -> i32 {
 }
 
 // Stored but not called yet, input is drained in renderer_poll
-renderer_set_repaint_callback :: proc(r: bridge.Renderer, callback: proc "c" (rawptr), data: rawptr) {
+renderer_set_repaint_callback :: proc(r: bridge.Renderer, callback: proc "c" (data: rawptr, force: bool), data: rawptr) {
 	renderer := cast(^GLRenderer)r
 	if renderer == nil do return
 	renderer.on_repaint = callback

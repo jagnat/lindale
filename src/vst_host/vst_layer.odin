@@ -21,7 +21,6 @@ import "base:runtime"
 import "base:builtin"
 import "base:intrinsics"
 import "core:log"
-import "core:time"
 import "core:crypto/hash"
 
 import "../thirdparty/vst3"
@@ -1443,7 +1442,7 @@ LindaleView :: struct {
 	frame: ^vst3.IPlugFrame,
 	timer: ^plat.Timer,
 
-	// Linux has no UI thread timer, so platform timers are polled from the host's run loop
+	// Linux has no UI thread timer, so the host's run loop calls timer_proc
 	run_loop: ^vst3.Linux_IRunLoop,
 	timer_handler: vst3.Linux_ITimerHandler,
 	timer_handler_vtable: vst3.Linux_ITimerHandlerVtbl,
@@ -1454,20 +1453,18 @@ LindaleView :: struct {
 
 timer_proc :: proc (timer: ^plat.Timer) {
 	view := cast(^LindaleView)timer.data
-	if view.controller.rt.renderer == nil do return
-
-	// Only draw if enough time has passed since last draw (avoid fighting with input callback)
-	MIN_FRAME_INTERVAL :: hs.MS_PER_FRAME * time.Millisecond
-	elapsed := time.tick_since(view.plugin.last_draw_time)
-	if elapsed < MIN_FRAME_INTERVAL do return
-
-	hs.controller_runtime_frame(&view.controller.rt, view.controller.processor_link != nil)
+	hs.controller_runtime_tick(&view.controller.rt, view.controller.processor_link != nil)
 }
 
-repaint_callback :: proc "c" (data: rawptr) {
+repaint_callback :: proc "c" (data: rawptr, force: bool) {
 	view := cast(^LindaleView)data
 	context = view.ctx
-	hs.controller_runtime_frame(&view.controller.rt, view.controller.processor_link != nil)
+	has_state := view.controller.processor_link != nil
+	if force {
+		hs.controller_runtime_frame(&view.controller.rt, has_state)
+	} else {
+		hs.controller_runtime_input(&view.controller.rt, has_state)
+	}
 }
 
 create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> vst3.TResult {
@@ -1661,7 +1658,7 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 		}
 		// TODO: surrogate pairs
 		if !shortcut && (key < 0xD800 || key >= 0xE000) do bridge.input_push(input, bridge.TextEvent{rune(key)})
-		repaint_callback(view)
+		repaint_callback(view, false)
 		return vst3.kResultTrue
 	}
 	lv_onKeyUp :: proc "system" (this: rawptr, key: u16, keyCode: i16, modifiers: i16) -> vst3.TResult {
@@ -1757,9 +1754,7 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 	th_onTimer :: proc "system" (this: rawptr) {
 		view := container_of(cast(^vst3.Linux_ITimerHandler)this, LindaleView, "timer_handler")
 		context = view.ctx
-		when ODIN_OS == .Linux {
-			plat.timer_poll()
-		}
+		timer_proc(view.timer)
 	}
 	lv_canResize :: proc "system" (this: rawptr) -> vst3.TResult {
 		view := container_of(cast(^vst3.IPlugView)this, LindaleView, "plugin_view")

@@ -136,7 +136,7 @@ DX11Renderer :: struct {
 	ole_ready: bool,
 	prev_focus: win.HWND,
 	high_surrogate: u16,
-	on_repaint: proc "c" (rawptr),
+	on_repaint: proc "c" (data: rawptr, force: bool),
 	on_repaint_data: rawptr,
 	parent_old_wnd_proc: win.WNDPROC,
 	ctx: runtime.Context,
@@ -153,7 +153,7 @@ parent_wndproc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wParam: win.WPAR
 	}
 
 	if msg == win.WM_SIZE {
-		if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data)
+		if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data, true)
 	}
 
 	return win.CallWindowProcW(renderer.parent_old_wnd_proc, hwnd, msg, wParam, lParam)
@@ -504,7 +504,7 @@ renderer_set_keyboard_focus :: proc(r: bridge.Renderer, focus: bool) {
 	}
 }
 
-renderer_set_repaint_callback :: proc(r: bridge.Renderer, callback: proc "c" (rawptr), data: rawptr) {
+renderer_set_repaint_callback :: proc(r: bridge.Renderer, callback: proc "c" (data: rawptr, force: bool), data: rawptr) {
 	renderer := cast(^DX11Renderer)r
 	if renderer == nil do return
 	renderer.on_repaint = callback
@@ -552,7 +552,7 @@ _vk_to_key :: proc "contextless" (vk: win.WPARAM) -> (bridge.Key, bool) {
 
 _send_input :: proc "contextless" (renderer: ^DX11Renderer, e: bridge.InputEvent) {
 	bridge.input_push(renderer.input, e)
-	if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data)
+	if renderer.on_repaint != nil do renderer.on_repaint(renderer.on_repaint_data, false)
 }
 
 _send_button :: proc "contextless" (renderer: ^DX11Renderer, lParam: win.LPARAM, button: bridge.MouseButton, down: bool, double := false) {
@@ -1384,7 +1384,7 @@ _win_drop_drop :: proc "system" (this: ^WinDropTarget, data: ^IDataObject, keys:
 	allowed := effect^
 	_win_drop_hover(this, pt, effect)
 	// a fresh answer for where it was dropped
-	if r.on_repaint != nil do r.on_repaint(r.on_repaint_data)
+	if r.on_repaint != nil do r.on_repaint(r.on_repaint_data, true)
 	effect^ = allowed
 	_win_drop_hover(this, pt, effect)
 	r.drops.hovering = false
@@ -1414,7 +1414,7 @@ _win_drop_drop :: proc "system" (this: ^WinDropTarget, data: ^IDataObject, keys:
 		return win.S_OK
 	}
 	_drop_queue_push(&r.drops, paths, r.drops.hover_pos)
-	if r.on_repaint != nil do r.on_repaint(r.on_repaint_data)
+	if r.on_repaint != nil do r.on_repaint(r.on_repaint_data, false)
 	return win.S_OK
 }
 
@@ -1507,7 +1507,7 @@ test_win_drop_target :: proc(t: ^testing.T) {
 
 	r.drops.accept = false
 	r.on_repaint_data = &r
-	r.on_repaint = proc "c" (data: rawptr) {
+	r.on_repaint = proc "c" (data: rawptr, force: bool) {
 		(^DX11Renderer)(data).drops.accept = true
 	}
 	effect = DROPEFFECT_COPY

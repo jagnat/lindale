@@ -11,7 +11,10 @@ import "../bridge"
 import plat "../platform_specific"
 import "../sdk"
 
-MS_PER_FRAME :: 16
+// windows timers fire every ~15.6ms, so asking for 16 often waits two ticks
+MS_PER_FRAME :: 15
+// under the timer period so an early tick still draws
+MIN_TICK_MS :: 12
 PEER_SLOTS :: 2
 
 // Processor session state read by the controller during draw
@@ -190,6 +193,7 @@ ControllerRuntime :: struct {
 	session_arena: vm.Arena,
 	last_generation: u64,
 	in_frame: bool, // a resize can repaint from inside a frame
+	input_seen: int, // events the last frame left queued
 }
 
 controller_runtime_set_peer :: proc(rt: ^ControllerRuntime, proc_rt: ^ProcessorRuntime) {
@@ -266,7 +270,7 @@ controller_runtime_destroy :: proc(rt: ^ControllerRuntime) {
 controller_runtime_attach_view :: proc(
 	rt: ^ControllerRuntime,
 	parent: rawptr,
-	repaint_cb: proc "c" (rawptr),
+	repaint_cb: proc "c" (data: rawptr, force: bool),
 	repaint_data: rawptr,
 	has_state: bool,
 ) -> bool {
@@ -353,19 +357,51 @@ controller_runtime_frame :: proc(rt: ^ControllerRuntime, has_state: bool) {
 	mod.api.draw(&rt.plugin)
 	rt.plugin.peer_state = nil
 	free_all(rt.host_ctx.frame_allocator)
+	rt.input_seen = rt.plugin.input.count
 }
 
-// Input wakeups draw at most once per frame interval, the timer draws the rest
+controller_runtime_tick :: proc(rt: ^ControllerRuntime, has_state: bool) {
+	if time.tick_since(rt.plugin.last_draw_time) < MIN_TICK_MS * time.Millisecond do return
+	controller_runtime_frame(rt, has_state)
+}
+
+_has_click_or_key :: proc(q: ^bridge.InputQueue, seen: int) -> bool {
+	for i in seen ..< q.count {
+		#partial switch _ in q.events[(q.head + i) % len(q.events)] {
+		case bridge.MouseMoveEvent, bridge.MouseWheelEvent:
+		case: return true
+		}
+	}
+	return false
+}
+
+// Clicks and keys draw right away, moves and wheel at most once per frame interval
 controller_runtime_input :: proc(rt: ^ControllerRuntime, has_state: bool) {
 	if rt.renderer == nil || rt.in_frame do return
 	if time.tick_since(rt.plugin.last_draw_time) < MS_PER_FRAME * time.Millisecond {
 		plat.renderer_poll(rt.renderer)
-		return
+		if !_has_click_or_key(&rt.plugin.input, rt.input_seen) do return
 	}
 	controller_runtime_frame(rt, has_state)
 }
 
 // Tests
+
+@(test)
+test_has_click_or_key :: proc(t: ^testing.T) {
+	q: bridge.InputQueue
+	q.head = len(q.events) - 1
+	testing.expect(t, !_has_click_or_key(&q, 0))
+	bridge.input_push(&q, bridge.MouseMoveEvent{})
+	bridge.input_push(&q, bridge.MouseWheelEvent{})
+	testing.expect(t, !_has_click_or_key(&q, 0))
+	bridge.input_push(&q, bridge.MouseButtonEvent{down = true})
+	bridge.input_push(&q, bridge.MouseMoveEvent{})
+	testing.expect(t, _has_click_or_key(&q, 0))
+	testing.expect(t, !_has_click_or_key(&q, 3), "already offered to a frame")
+	bridge.input_push(&q, bridge.KeyEvent{key = .A, down = true})
+	testing.expect(t, _has_click_or_key(&q, 4))
+}
 
 @(test)
 test_peer_state_reloads :: proc(t: ^testing.T) {

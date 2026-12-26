@@ -140,7 +140,7 @@ LindaleMetalViewVar :: struct {
 	dialogs: ^FileDialogInbox,
 	editing: bool, // keys go to the host otherwise
 	cursor: bridge.Cursor,
-	on_repaint: proc "c" (rawptr),
+	on_repaint: proc "c" (data: rawptr, force: bool),
 	on_repaint_data: rawptr,
 }
 
@@ -192,7 +192,7 @@ LindaleMetalView_resignFirstResponder :: proc (self: ^LindaleMetalView) -> F.BOO
 _send_input :: proc (self: ^LindaleMetalView, e: bridge.InputEvent) {
 	if self.input == nil do return
 	bridge.input_push(self.input, e)
-	if self.on_repaint != nil do self.on_repaint(self.on_repaint_data)
+	if self.on_repaint != nil do self.on_repaint(self.on_repaint_data, false)
 }
 
 _view_super_event :: proc (self: ^LindaleMetalView, sel: ^intrinsics.objc_selector, event: ^F.Event) {
@@ -241,7 +241,7 @@ LindaleMetalView_keyDown :: proc (self: ^LindaleMetalView, event: ^F.Event) {
 			if r < 0xF700 || r > 0xF8FF do bridge.input_push(self.input, bridge.TextEvent{r})
 		}
 	}
-	if self.on_repaint != nil do self.on_repaint(self.on_repaint_data)
+	if self.on_repaint != nil do self.on_repaint(self.on_repaint_data, false)
 }
 
 // always clear down or keys stick
@@ -319,7 +319,7 @@ LindaleMetalView_performDragOperation :: proc (self: ^LindaleMetalView, sender: 
 	if self.drops == nil do return false
 	_mac_drag_hover(self, sender)
 	// a fresh answer for where it was dropped
-	if self.on_repaint != nil do self.on_repaint(self.on_repaint_data)
+	if self.on_repaint != nil do self.on_repaint(self.on_repaint_data, true)
 	accepted := _mac_drag_hover(self, sender) != 0
 	self.drops.hovering = false
 	if !accepted do return false
@@ -345,7 +345,7 @@ LindaleMetalView_performDragOperation :: proc (self: ^LindaleMetalView, sender: 
 		return false
 	}
 	_drop_queue_push(self.drops, paths, self.drops.hover_pos)
-	if self.on_repaint != nil do self.on_repaint(self.on_repaint_data)
+	if self.on_repaint != nil do self.on_repaint(self.on_repaint_data, false)
 	return true
 }
 
@@ -440,7 +440,7 @@ LindaleMetalView_setFrameSize :: proc (self: ^LindaleMetalView, new_size: F.Size
 		layer->setDrawableSize(F.Size{new_size.width * scale, new_size.height * scale})
 	}
 
-	if self.on_repaint != nil do self.on_repaint(self.on_repaint_data)
+	if self.on_repaint != nil do self.on_repaint(self.on_repaint_data, true)
 }
 
 @(objc_type=LindaleMetalView, objc_implement, objc_selector="updateTrackingAreas")
@@ -652,7 +652,7 @@ renderer_set_keyboard_focus :: proc(r: bridge.Renderer, focus: bool) {
 	}
 }
 
-renderer_set_repaint_callback :: proc(r: bridge.Renderer, callback: proc "c" (rawptr), data: rawptr) {
+renderer_set_repaint_callback :: proc(r: bridge.Renderer, callback: proc "c" (data: rawptr, force: bool), data: rawptr) {
 	renderer := cast(^MetalRenderer)r
 	if renderer == nil do return
 	renderer.view.on_repaint = callback

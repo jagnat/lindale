@@ -173,18 +173,17 @@ sa_request_resize :: proc(ctx: bridge.HostHandle, width, height: i32) -> bool {
 
 sa_timer_proc :: proc(timer: ^plat.Timer) {
 	host := cast(^StandaloneHost)timer.data
-
-	// avoid fighting with input callback
-	MIN_FRAME_INTERVAL :: hs.MS_PER_FRAME * time.Millisecond
-	if time.tick_since(host.ctrl_rt.plugin.last_draw_time) < MIN_FRAME_INTERVAL do return
-
-	hs.controller_runtime_frame(&host.ctrl_rt, true)
+	hs.controller_runtime_tick(&host.ctrl_rt, true)
 }
 
-sa_repaint_callback :: proc "c" (data: rawptr) {
+sa_repaint_callback :: proc "c" (data: rawptr, force: bool) {
 	host := cast(^StandaloneHost)data
 	context = host.controller_ctx
-	hs.controller_runtime_frame(&host.ctrl_rt, true)
+	if force {
+		hs.controller_runtime_frame(&host.ctrl_rt, true)
+	} else {
+		hs.controller_runtime_input(&host.ctrl_rt, true)
+	}
 }
 
 // audio driver is null for now, calls w/ empty buffer
