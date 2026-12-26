@@ -249,6 +249,10 @@ build_hotloaded :: proc() {
 		fmt.tprintf("-out:out/hot/%sHot.%s", plugin, dynlib.LIBRARY_FILE_EXTENSION),
 		opts.release ? "-o:speed" : "-debug")
 	append(&args, ..identity_defines[:])
+	when ODIN_OS == .Darwin {
+		// other exports would share globals with the host
+		append(&args, "-extra-linker-flags:-Wl,-exported_symbol,_get_plugin_api")
+	}
 	ps: os.Process_State
 	exec(args[:], ps = &ps)
 	if !ps.success do os.exit(1)

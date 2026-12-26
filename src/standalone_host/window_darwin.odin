@@ -2,6 +2,7 @@ package standalone_host
 
 import "base:runtime"
 import "base:intrinsics"
+import "core:strings"
 import F "vendor:darwin/AppKit"
 
 import "../bridge"
@@ -59,6 +60,8 @@ window_create :: proc(title: string, cfg: sdk.ViewConfig) -> PlatformWindow {
 	delegate.ctx = context
 	intrinsics.objc_send(nil, window, "setDelegate:", delegate)
 
+	_window_create_menu(app, window, title)
+
 	window->makeKeyAndOrderFront(nil)
 	app->activateIgnoringOtherApps(true)
 
@@ -66,6 +69,20 @@ window_create :: proc(title: string, cfg: sdk.ViewConfig) -> PlatformWindow {
 		window = window,
 		parent_view = window->contentView(),
 	}
+}
+
+_window_create_menu :: proc(app: ^F.Application, window: ^F.Window, title: string) {
+	quit_title := F.String.alloc()->initWithOdinString(strings.concatenate({"Quit ", title}, context.temp_allocator))
+	// terminate: skips our shutdown
+	quit := F.MenuItem.alloc()->initWithTitle(quit_title, intrinsics.objc_find_selector("performClose:"), F.AT("q"))
+	intrinsics.objc_send(nil, quit, "setTarget:", window)
+	app_menu := F.Menu.alloc()->init()
+	app_menu->addItem(quit)
+	app_item := F.MenuItem.alloc()->init()
+	app_item->setSubmenu(app_menu)
+	main_menu := F.Menu.alloc()->init()
+	main_menu->addItem(app_item)
+	app->setMainMenu(main_menu)
 }
 
 window_set_size :: proc(w: ^PlatformWindow, width, height: i32) {

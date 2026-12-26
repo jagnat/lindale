@@ -37,6 +37,7 @@ foreign user32 {
 	SetClipboardData :: proc(format: win.UINT, mem: win.HANDLE) -> win.HANDLE ---
 	GetLastActivePopup :: proc(hWnd: win.HWND) -> win.HWND ---
 	FlashWindowEx :: proc(pfwi: ^FLASHWINFO) -> win.BOOL ---
+	GetAncestor :: proc(hwnd: win.HWND, flags: win.UINT) -> win.HWND ---
 }
 
 @(default_calling_convention="system")
@@ -139,6 +140,7 @@ DX11Renderer :: struct {
 	on_repaint: proc "c" (data: rawptr, force: bool),
 	on_repaint_data: rawptr,
 	parent_old_wnd_proc: win.WNDPROC,
+	key_hook: win.HHOOK,
 	ctx: runtime.Context,
 }
 
@@ -432,6 +434,7 @@ renderer_create :: proc(parent: rawptr, width, height: i32, dialogs: ^FileDialog
 	resize_internal(renderer, width, height, renderer.scale_factor)
 	_win_drop_register(renderer)
 
+	renderer.key_hook = win.SetWindowsHookExW(win.WH_GETMESSAGE, _win_key_hook, nil, win.GetCurrentThreadId())
 	return bridge.Renderer(renderer)
 }
 
@@ -439,6 +442,7 @@ renderer_destroy :: proc(r: bridge.Renderer) {
 	renderer := cast(^DX11Renderer)r
 	if renderer == nil do return
 
+	if renderer.key_hook != nil do win.UnhookWindowsHookEx(renderer.key_hook)
 	_win_cancel_active_dialog(renderer.dialogs)
 
 	// Restore parent wndproc before destroying child
@@ -548,6 +552,63 @@ _vk_to_key :: proc "contextless" (vk: win.WPARAM) -> (bridge.Key, bool) {
 	// lowercase letters are other keys here, 0x61 is numpad 1
 	if vk >= 'A' && vk <= 'Z' do return bridge.letter_key(rune(vk))
 	return {}, false
+}
+
+_win_renderer_of :: proc "contextless" (hwnd: win.HWND) -> ^DX11Renderer {
+	if hwnd == nil || win.ATOM(win.GetClassLongPtrW(hwnd, win.GCW_ATOM)) != window_class_atom do return nil
+	return transmute(^DX11Renderer)win.GetWindowLongPtrW(hwnd, win.GWLP_USERDATA)
+}
+
+// runs before the host can take Space and Escape as shortcuts
+_win_key_hook :: proc "system" (code: i32, wParam: win.WPARAM, lParam: win.LPARAM) -> win.LRESULT {
+	if code == win.HC_ACTION && wParam == win.WPARAM(win.PM_REMOVE) {
+		msg := (^win.MSG)(uintptr(lParam))
+		if _win_take_key(msg^) do msg^ = {message = win.WM_NULL}
+	}
+	return win.CallNextHookEx(nil, code, wParam, lParam)
+}
+
+_win_take_key :: proc "contextless" (m: win.MSG) -> bool {
+	is_key := m.message == win.WM_KEYDOWN || m.message == win.WM_KEYUP
+	if !is_key && m.message != win.WM_CHAR && m.message != win.WM_DEADCHAR do return false
+
+	if renderer := _win_renderer_of(m.hwnd); renderer != nil && renderer.editing {
+		context = renderer.ctx
+		if _dialog_inbox_is_active(renderer.dialogs) do return false
+		if is_key && !_win_is_edit_key(m.wParam, get_modifiers()) do return false
+		msg := m
+		win.TranslateMessage(&msg) // WM_CHAR comes back through the hook
+		win.DispatchMessageW(&msg)
+		return true
+	}
+
+	if m.message != win.WM_KEYDOWN || m.wParam != win.VK_ESCAPE do return false
+	GA_ROOT :: 2
+	root := GetAncestor(m.hwnd, GA_ROOT)
+	if root == nil do return false
+	found: ^DX11Renderer
+	win.EnumChildWindows(root, proc "system" (hwnd: win.HWND, lParam: win.LPARAM) -> win.BOOL {
+		r := _win_renderer_of(hwnd)
+		if r == nil || r.input == nil || !r.input.wants_escape do return true
+		(^^DX11Renderer)(uintptr(lParam))^ = r
+		return false
+	}, win.LPARAM(uintptr(&found)))
+	if found == nil do return false
+	context = found.ctx
+	if _dialog_inbox_is_active(found.dialogs) do return false
+	bridge.input_push(found.input, bridge.KeyEvent{key = .Escape, down = true})
+	_send_input(found, bridge.KeyEvent{key = .Escape})
+	return true
+}
+
+// Ctrl+Alt is AltGr
+_win_is_edit_key :: proc "contextless" (vk: win.WPARAM, mods: bridge.KeyModifierSet) -> bool {
+	if .Super in mods do return false
+	if .Ctrl not_in mods || .Alt in mods do return true
+	switch vk {
+	case 'A', 'C', 'V', 'X', 'Y', 'Z': return true
+	}
+	return false
 }
 
 _send_input :: proc "contextless" (renderer: ^DX11Renderer, e: bridge.InputEvent) {

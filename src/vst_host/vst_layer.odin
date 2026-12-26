@@ -1639,6 +1639,10 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 	lv_onKeyDown :: proc "system" (this: rawptr, key: u16, keyCode: i16, modifiers: i16) -> vst3.TResult {
 		view := container_of(cast(^vst3.IPlugView)this, LindaleView, "plugin_view")
 		context = view.ctx
+		// REAPER uses keys we refuse as shortcuts, Windows has a hook for this
+		when ODIN_OS != .Windows {
+			if plat.renderer_take_host_key(view.controller.rt.renderer, vst3.VirtualKeyCodes(keyCode) == .Escape) do return vst3.kResultTrue
+		}
 		// the native view gets the same key when it has focus
 		if !view.plugin.keys.editing || plat.renderer_has_keyboard_focus(view.controller.rt.renderer) do return vst3.kResultFalse
 		when ODIN_OS == .Darwin {

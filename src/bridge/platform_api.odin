@@ -53,7 +53,7 @@ FileDialogRequest :: struct {
 	file_name: string, // suggested name
 	filters: []FileFilter, // empty = all files
 	pick_folders: bool, // folders instead of files, not for Save
-	skip_overwrite_prompt: bool, // Save only
+	skip_overwrite_prompt: bool, // Save only, macOS always asks
 }
 
 MouseState :: struct {
@@ -149,6 +149,7 @@ InputQueue :: struct {
 	events: [128]InputEvent, // ring
 	head, count: int,
 	dropped: int, // events lost to a full queue, may include releases
+	wants_escape: bool, // even without keyboard focus
 }
 
 // merges runs of moves and wheels so fast mice don't fill the queue

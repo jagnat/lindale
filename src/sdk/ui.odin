@@ -816,6 +816,8 @@ _DRAG_THRESHOLD_PX :: f32(4)
 _ui_update_drag :: proc(ctx: ^UIContext) {
 	ctx.drag_targets[.Widget] = nil
 	if ctx.drag_dropped || ctx.keys.focus_lost || (.Escape in ctx.keys.pressed && ctx.edit_key == 0) {
+		// or a held button starts the drag again
+		if ctx.drag_active && ctx.active_id == ctx.drag_source_id do ctx.active_id = 0
 		ctx.drag_active = false
 		ctx.drag_dropped = false
 		ctx.drag_source_id = 0
@@ -1464,6 +1466,7 @@ ui_frame_end :: proc(ctx: ^UIContext) {
 		ctx.theme = ctx.pending_theme^
 		ctx.pending_theme = nil
 	}
+	if ctx.plugin != nil do ctx.plugin.input.wants_escape = ctx.open_popup_count > 0 || ctx.drag_active
 	if ctx.requested_cursor != ctx.applied_cursor {
 		ctx.applied_cursor = ctx.requested_cursor
 		if ctx.plugin != nil && ctx.plugin.host != nil && ctx.plugin.host.platform != nil && ctx.plugin.host.platform.set_cursor != nil {
@@ -2624,6 +2627,18 @@ test_drag_source_and_drop_target :: proc(t: ^testing.T) {
 	// Next frame clears drag state
 	dragging, hovered, dropped, _ = frame(&ctx, {pos = {55, 15}}, &val)
 	testing.expect(t, !dragging && !hovered && !dropped, "drag state cleared after drop frame")
+
+	frame(&ctx, {pos = {10, 15}, down = {.Left}, pressed = {.Left}}, &val)
+	dragging, _, _, _ = frame(&ctx, {pos = {55, 15}, down = {.Left}}, &val)
+	testing.expect(t, dragging, "second drag starts")
+	ctx.keys.pressed = {.Escape}
+	dragging, _, _, _ = frame(&ctx, {pos = {55, 15}, down = {.Left}}, &val)
+	testing.expect(t, !dragging, "Escape cancels the drag")
+	ctx.keys.pressed = {}
+	dragging, _, _, _ = frame(&ctx, {pos = {60, 15}, down = {.Left}}, &val)
+	testing.expect(t, !dragging, "still holding the mouse does not restart it")
+	_, _, dropped, _ = frame(&ctx, {pos = {60, 15}, released = {.Left}}, &val)
+	testing.expect(t, !dropped, "release after Escape drops nothing")
 }
 
 @(test)

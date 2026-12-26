@@ -438,6 +438,19 @@ try_set_focus :: proc(display: ^xlib.Display, window: xlib.Window) -> (serial: u
 	return serial, _x_guard_end(display)
 }
 
+_x_take_escape :: proc(renderer: ^GLRenderer) -> bool {
+	if renderer.input == nil || renderer.editing || !renderer.input.wants_escape do return false
+	bridge.input_push(renderer.input, bridge.KeyEvent{key = .Escape, down = true})
+	bridge.input_push(renderer.input, bridge.KeyEvent{key = .Escape})
+	return true
+}
+
+renderer_take_host_key :: proc(r: bridge.Renderer, escape: bool) -> bool {
+	renderer := cast(^GLRenderer)r
+	if renderer == nil || !escape || _dialog_inbox_is_active(renderer.dialogs) do return false
+	return _x_take_escape(renderer)
+}
+
 renderer_set_keyboard_focus :: proc(r: bridge.Renderer, focus: bool) {
 	renderer := cast(^GLRenderer)r
 	if renderer == nil do return
@@ -572,6 +585,8 @@ process_events :: proc(renderer: ^GLRenderer) {
 				}
 				continue
 			}
+			// keys arrive without focus when the mouse is over us
+			if key == .Escape && is_key && _x_take_escape(renderer) do continue
 			if !renderer.editing do continue
 			if is_key {
 				bridge.input_push(input, bridge.KeyEvent{key, true, key in renderer.held_keys, mods})

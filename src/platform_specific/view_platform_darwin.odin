@@ -139,6 +139,7 @@ LindaleMetalViewVar :: struct {
 	drops: ^FileDropQueue,
 	dialogs: ^FileDialogInbox,
 	editing: bool, // keys go to the host otherwise
+	host_key_time: F.TimeInterval,
 	cursor: bridge.Cursor,
 	on_repaint: proc "c" (data: rawptr, force: bool),
 	on_repaint_data: rawptr,
@@ -154,6 +155,7 @@ lindale_metal_view_init_with_frame_and_context :: proc "c" (self: ^LindaleMetalV
 	self.ctx = ctx
 	self.input = nil
 	self.editing = false
+	self.host_key_time = 0
 	self.on_repaint = nil
 	self.on_repaint_data = nil
 	return self
@@ -173,6 +175,7 @@ _mac_bring_panel_front :: proc(self: ^LindaleMetalView) {
 	sync.mutex_unlock(&self.dialogs.mu)
 	if panel != nil {
 		intrinsics.objc_send(nil, panel, "makeKeyAndOrderFront:", rawptr(nil))
+		F.Beep()
 		intrinsics.objc_send(nil, panel, "release")
 	}
 }
@@ -180,6 +183,11 @@ _mac_bring_panel_front :: proc(self: ^LindaleMetalView) {
 @(objc_type=LindaleMetalView, objc_implement)
 LindaleMetalView_acceptsFirstResponder :: proc (self: ^LindaleMetalView) -> F.BOOL {
 	return self.editing && !_mac_dialog_open(self)
+}
+
+@(objc_type=LindaleMetalView, objc_implement, objc_selector="acceptsFirstMouse:")
+LindaleMetalView_acceptsFirstMouse :: proc (self: ^LindaleMetalView, event: ^F.Event) -> F.BOOL {
+	return true
 }
 
 @(objc_type=LindaleMetalView, objc_implement)
@@ -198,7 +206,8 @@ _send_input :: proc (self: ^LindaleMetalView, e: bridge.InputEvent) {
 _view_super_event :: proc (self: ^LindaleMetalView, sel: ^intrinsics.objc_selector, event: ^F.Event) {
 	cls := intrinsics.objc_send(^intrinsics.objc_class, self, "class")
 	sup := ObjCSuper{auto_cast self, cls}
-	objc_msgSendSuper2(&sup, sel, event)
+	// a variadic call passes arguments wrong on arm64
+	(proc "c" (^ObjCSuper, ^intrinsics.objc_selector, ^F.Event))(objc_msgSendSuper2)(&sup, sel, event)
 }
 
 _mac_key :: proc (event: ^F.Event) -> (bridge.Key, bool) {
@@ -224,9 +233,14 @@ _mac_key :: proc (event: ^F.Event) -> (bridge.Key, bool) {
 	return {}, false
 }
 
+_mac_took_host_key :: proc (self: ^LindaleMetalView, event: ^F.Event) -> bool {
+	return self.host_key_time != 0 && event->timestamp() == self.host_key_time
+}
+
 // to the host unless editing
 @(objc_type=LindaleMetalView, objc_implement, objc_selector="keyDown:")
 LindaleMetalView_keyDown :: proc (self: ^LindaleMetalView, event: ^F.Event) {
+	if _mac_took_host_key(self, event) do return
 	// command shortcuts stay with the menus
 	if self.input == nil || !self.editing || _mac_dialog_open(self) || .Command in event->modifierFlags() {
 		_view_super_event(self, intrinsics.objc_find_selector("keyDown:"), event)
@@ -242,6 +256,26 @@ LindaleMetalView_keyDown :: proc (self: ^LindaleMetalView, event: ^F.Event) {
 		}
 	}
 	if self.on_repaint != nil do self.on_repaint(self.on_repaint_data, false)
+}
+
+// called without focus too
+@(objc_type=LindaleMetalView, objc_implement, objc_selector="performKeyEquivalent:")
+LindaleMetalView_performKeyEquivalent :: proc (self: ^LindaleMetalView, event: ^F.Event) -> F.BOOL {
+	if self.input == nil || _mac_dialog_open(self) || event->type() != .KeyDown do return false
+	if _mac_took_host_key(self, event) do return true
+	key, ok := _mac_key(event)
+	if !ok do return false
+	mods := view_get_modifiers(event)
+	take: bool
+	#partial switch key {
+	case .Escape: take = !self.editing && self.input.wants_escape
+	case .A, .C, .V, .X, .Z: take = self.editing && (mods == {.Super} || mods == {.Super, .Shift})
+	}
+	if !take do return false
+	bridge.input_push(self.input, bridge.KeyEvent{key, true, event->isARepeat(), mods})
+	// no key up arrives while command is held
+	_send_input(self, bridge.KeyEvent{key = key, mods = mods})
+	return true
 }
 
 // always clear down or keys stick
@@ -394,6 +428,12 @@ LindaleMetalView_mouseMoved :: proc (self: ^LindaleMetalView, event: ^F.Event) {
 	_send_input(self, bridge.MouseMoveEvent{view_get_mouse_pos(self, event), view_get_modifiers(event)})
 }
 
+@(objc_type=LindaleMetalView, objc_implement, objc_selector="mouseExited:")
+LindaleMetalView_mouseExited :: proc (self: ^LindaleMetalView, event: ^F.Event) {
+	if _mac_dialog_open(self) do return
+	_send_input(self, bridge.MouseMoveEvent{{-1, -1}, view_get_modifiers(event)})
+}
+
 @(objc_type=LindaleMetalView, objc_implement, objc_selector="rightMouseDown:")
 LindaleMetalView_rightMouseDown :: proc (self: ^LindaleMetalView, event: ^F.Event) {
 	if _mac_dialog_open(self) {
@@ -407,6 +447,45 @@ LindaleMetalView_rightMouseDown :: proc (self: ^LindaleMetalView, event: ^F.Even
 LindaleMetalView_rightMouseUp :: proc (self: ^LindaleMetalView, event: ^F.Event) {
 	if _mac_dialog_open(self) do return
 	_send_input(self, bridge.MouseButtonEvent{.Right, false, false, view_get_mouse_pos(self, event), view_get_modifiers(event)})
+}
+
+@(objc_type=LindaleMetalView, objc_implement, objc_selector="rightMouseDragged:")
+LindaleMetalView_rightMouseDragged :: proc (self: ^LindaleMetalView, event: ^F.Event) {
+	if _mac_dialog_open(self) do return
+	_send_input(self, bridge.MouseMoveEvent{view_get_mouse_pos(self, event), view_get_modifiers(event)})
+}
+
+_mac_is_middle :: proc (event: ^F.Event) -> bool {
+	return event->buttonNumber() == 2
+}
+
+@(objc_type=LindaleMetalView, objc_implement, objc_selector="otherMouseDown:")
+LindaleMetalView_otherMouseDown :: proc (self: ^LindaleMetalView, event: ^F.Event) {
+	if !_mac_is_middle(event) {
+		_view_super_event(self, intrinsics.objc_find_selector("otherMouseDown:"), event)
+		return
+	}
+	if _mac_dialog_open(self) {
+		_mac_bring_panel_front(self)
+		return
+	}
+	_send_input(self, bridge.MouseButtonEvent{.Middle, true, event->clickCount() >= 2, view_get_mouse_pos(self, event), view_get_modifiers(event)})
+}
+
+@(objc_type=LindaleMetalView, objc_implement, objc_selector="otherMouseUp:")
+LindaleMetalView_otherMouseUp :: proc (self: ^LindaleMetalView, event: ^F.Event) {
+	if !_mac_is_middle(event) {
+		_view_super_event(self, intrinsics.objc_find_selector("otherMouseUp:"), event)
+		return
+	}
+	if _mac_dialog_open(self) do return
+	_send_input(self, bridge.MouseButtonEvent{.Middle, false, false, view_get_mouse_pos(self, event), view_get_modifiers(event)})
+}
+
+@(objc_type=LindaleMetalView, objc_implement, objc_selector="otherMouseDragged:")
+LindaleMetalView_otherMouseDragged :: proc (self: ^LindaleMetalView, event: ^F.Event) {
+	if _mac_dialog_open(self) do return
+	_send_input(self, bridge.MouseMoveEvent{view_get_mouse_pos(self, event), view_get_modifiers(event)})
 }
 
 @(objc_type=LindaleMetalView, objc_implement, objc_selector="scrollWheel:")
@@ -425,7 +504,7 @@ LindaleMetalView_setFrameSize :: proc (self: ^LindaleMetalView, new_size: F.Size
 	cls := intrinsics.objc_send(^intrinsics.objc_class, self, "class")
 	sup := ObjCSuper{auto_cast self, cls}
 	sel := intrinsics.objc_find_selector("setFrameSize:")
-	objc_msgSendSuper2(&sup, sel, new_size)
+	(proc "c" (^ObjCSuper, ^intrinsics.objc_selector, F.Size))(objc_msgSendSuper2)(&sup, sel, new_size)
 
 	// Keep the drawable in lock-step with the view; otherwise the
 	// logical bounds and drawable pixels disagree for a frame
@@ -454,12 +533,13 @@ LindaleMetalView_updateTrackingAreas :: proc (self: ^LindaleMetalView) {
 	}
 
 	bounds := intrinsics.objc_send(F.Rect, self, "bounds")
-	// NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingActiveAlways
-	options := F.UInteger(0x01 | 0x02 | 0x20)
+	// NSTrackingMouseEnteredAndExited | NSTrackingMouseMoved | NSTrackingCursorUpdate | NSTrackingActiveAlways
+	options := F.UInteger(0x01 | 0x02 | 0x04 | 0x80)
 	area := intrinsics.objc_send(^NSTrackingArea, NSTrackingArea, "alloc")
 	tracking_area := intrinsics.objc_send(^NSTrackingArea, area,
 		"initWithRect:options:owner:userInfo:", bounds, options, self, rawptr(nil))
 	intrinsics.objc_send(nil, self, "addTrackingArea:", tracking_area)
+	intrinsics.objc_send(nil, tracking_area, "release")
 }
 
 @(objc_type=LindaleMetalView, objc_implement=false, objc_is_class_method=true)
@@ -493,6 +573,8 @@ renderer_create :: proc(parent: rawptr, width, height: i32, dialogs: ^FileDialog
 
 	view := LindaleMetalView.alloc()->initWithFrameAndContext(frame, context)
 	intrinsics.objc_send(nil, view, "setWantsLayer:", bool(true))
+	// NSViewLayerContentsPlacementTopLeft, or old frames shift during resize
+	intrinsics.objc_send(nil, view, "setLayerContentsPlacement:", F.Integer(11))
 
 	// Get the CAMetalLayer created by makeBackingLayer
 	layer := cast(^CA.MetalLayer)view->layer()
@@ -626,6 +708,23 @@ renderer_has_keyboard_focus :: proc(r: bridge.Renderer) -> bool {
 	if renderer == nil do return false
 	window := intrinsics.objc_send(^F.Window, renderer.view, "window")
 	return window != nil && window->firstResponder() == cast(^F.Responder)renderer.view
+}
+
+// the view may get the same key again
+renderer_take_host_key :: proc(r: bridge.Renderer, escape: bool) -> bool {
+	renderer := cast(^MetalRenderer)r
+	if renderer == nil || _mac_dialog_open(renderer.view) do return false
+	view := renderer.view
+	event := F.Application.sharedApplication()->currentEvent()
+	if event == nil || event->type() != .KeyDown do return false
+	if _mac_took_host_key(view, event) do return true
+	if view.editing && renderer_has_keyboard_focus(r) && .Command not_in event->modifierFlags() {
+		LindaleMetalView_keyDown(view, event)
+	} else if !LindaleMetalView_performKeyEquivalent(view, event) {
+		return false
+	}
+	view.host_key_time = event->timestamp()
+	return true
 }
 
 renderer_set_keyboard_focus :: proc(r: bridge.Renderer, focus: bool) {
@@ -869,6 +968,7 @@ renderer_file_dialog_open :: proc(r: bridge.Renderer, id: u32, req: bridge.FileD
 		if ns_title != nil {
 			defer ns_title->release()
 			intrinsics.objc_send(nil, panel, "setTitle:", ns_title)
+			if req.mode != .Save do intrinsics.objc_send(nil, panel, "setMessage:", ns_title)
 		}
 	}
 	if req.directory != "" {
@@ -914,6 +1014,9 @@ renderer_file_dialog_open :: proc(r: bridge.Renderer, id: u32, req: bridge.FileD
 		panel = panel,
 		logger = renderer.logger,
 	}
+	intrinsics.objc_send(nil, panel, "setLevel:", F.Integer(8)) // NSModalPanelWindowLevel, above other apps too
+	app := F.Application.sharedApplication()
+	if app->isActive() do intrinsics.objc_send(nil, panel, "setHidesOnDeactivate:", F.BOOL(true))
 	intrinsics.objc_send(nil, panel, "beginWithCompletionHandler:", rawptr(&block))
 	_dialog_inbox_release(renderer.dialogs)
 	return true
