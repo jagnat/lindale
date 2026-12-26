@@ -140,6 +140,7 @@ LindaleMetalViewVar :: struct {
 	dialogs: ^FileDialogInbox,
 	editing: bool, // keys go to the host otherwise
 	host_key_time: F.TimeInterval,
+	taken_key: i32, // key code of the last press if we took it, or -1
 	cursor: bridge.Cursor,
 	on_repaint: proc "c" (data: rawptr, force: bool),
 	on_repaint_data: rawptr,
@@ -156,6 +157,7 @@ lindale_metal_view_init_with_frame_and_context :: proc "c" (self: ^LindaleMetalV
 	self.input = nil
 	self.editing = false
 	self.host_key_time = 0
+	self.taken_key = -1
 	self.on_repaint = nil
 	self.on_repaint_data = nil
 	return self
@@ -237,24 +239,38 @@ _mac_took_host_key :: proc (self: ^LindaleMetalView, event: ^F.Event) -> bool {
 	return self.host_key_time != 0 && event->timestamp() == self.host_key_time
 }
 
+// repeats of a key that ended the edit or closed a popup would reach the host
+_mac_is_leftover_repeat :: proc (self: ^LindaleMetalView, event: ^F.Event) -> bool {
+	return !self.editing && event->isARepeat() && self.taken_key == i32(event->keyCode())
+}
+
+// held since before the edit
+_mac_is_host_repeat :: proc (self: ^LindaleMetalView, event: ^F.Event) -> bool {
+	return event->isARepeat() && self.taken_key != i32(event->keyCode())
+}
+
 // to the host unless editing
 @(objc_type=LindaleMetalView, objc_implement, objc_selector="keyDown:")
 LindaleMetalView_keyDown :: proc (self: ^LindaleMetalView, event: ^F.Event) {
-	if _mac_took_host_key(self, event) do return
+	if _mac_took_host_key(self, event) || _mac_is_leftover_repeat(self, event) do return
 	// command shortcuts stay with the menus
-	if self.input == nil || !self.editing || _mac_dialog_open(self) || .Command in event->modifierFlags() {
+	if self.input == nil || !self.editing || _mac_dialog_open(self) || .Command in event->modifierFlags() || _mac_is_host_repeat(self, event) {
 		_view_super_event(self, intrinsics.objc_find_selector("keyDown:"), event)
 		return
 	}
-	if key, ok := _mac_key(event); ok {
-		bridge.input_push(self.input, bridge.KeyEvent{key, true, event->isARepeat(), view_get_modifiers(event)})
-	}
-	// function keys arrive as private use characters
-	if chars := event->characters(); chars != nil {
-		for r in chars->odinString() {
-			if r < 0xF700 || r > 0xF8FF do bridge.input_push(self.input, bridge.TextEvent{r})
+	key, ok := _mac_key(event)
+	chars := event->characters()
+	text := chars->odinString() if chars != nil else ""
+	is_function_key :: proc(r: rune) -> bool { return r >= 0xF700 && r <= 0xF8FF }
+	if !ok {
+		for r in text do if is_function_key(r) {
+			_view_super_event(self, intrinsics.objc_find_selector("keyDown:"), event)
+			return
 		}
 	}
+	self.taken_key = i32(event->keyCode())
+	if ok do bridge.input_push(self.input, bridge.KeyEvent{key, true, event->isARepeat(), view_get_modifiers(event)})
+	for r in text do if !is_function_key(r) do bridge.input_push(self.input, bridge.TextEvent{r})
 	if self.on_repaint != nil do self.on_repaint(self.on_repaint_data, false)
 }
 
@@ -262,16 +278,18 @@ LindaleMetalView_keyDown :: proc (self: ^LindaleMetalView, event: ^F.Event) {
 @(objc_type=LindaleMetalView, objc_implement, objc_selector="performKeyEquivalent:")
 LindaleMetalView_performKeyEquivalent :: proc (self: ^LindaleMetalView, event: ^F.Event) -> F.BOOL {
 	if self.input == nil || _mac_dialog_open(self) || event->type() != .KeyDown do return false
-	if _mac_took_host_key(self, event) do return true
+	if _mac_took_host_key(self, event) || _mac_is_leftover_repeat(self, event) do return true
+	if !event->isARepeat() do self.taken_key = -1
 	key, ok := _mac_key(event)
 	if !ok do return false
 	mods := view_get_modifiers(event)
 	take: bool
 	#partial switch key {
-	case .Escape: take = !self.editing && self.input.wants_escape
-	case .A, .C, .V, .X, .Z: take = self.editing && (mods == {.Super} || mods == {.Super, .Shift})
+	case .Escape: take = !self.editing && self.input.wants_escape && !event->isARepeat()
+	case .A, .C, .V, .X, .Z, .Left, .Right, .Up, .Down, .Backspace, .Delete: take = self.editing && (mods == {.Super} || mods == {.Super, .Shift})
 	}
 	if !take do return false
+	self.taken_key = i32(event->keyCode())
 	bridge.input_push(self.input, bridge.KeyEvent{key, true, event->isARepeat(), mods})
 	// no key up arrives while command is held
 	_send_input(self, bridge.KeyEvent{key = key, mods = mods})
@@ -287,7 +305,7 @@ LindaleMetalView_keyUp :: proc (self: ^LindaleMetalView, event: ^F.Event) {
 	}
 	editing := self.editing
 	if key, ok := _mac_key(event); ok do _send_input(self, bridge.KeyEvent{key = key, mods = view_get_modifiers(event)})
-	if !editing do _view_super_event(self, intrinsics.objc_find_selector("keyUp:"), event)
+	if !editing || self.taken_key != i32(event->keyCode()) do _view_super_event(self, intrinsics.objc_find_selector("keyUp:"), event)
 }
 
 @(objc_type=LindaleMetalView, objc_implement)
@@ -718,6 +736,7 @@ renderer_take_host_key :: proc(r: bridge.Renderer, escape: bool) -> bool {
 	event := F.Application.sharedApplication()->currentEvent()
 	if event == nil || event->type() != .KeyDown do return false
 	if _mac_took_host_key(view, event) do return true
+	if view.editing && _mac_is_host_repeat(view, event) do return false
 	if view.editing && renderer_has_keyboard_focus(r) && .Command not_in event->modifierFlags() {
 		LindaleMetalView_keyDown(view, event)
 	} else if !LindaleMetalView_performKeyEquivalent(view, event) {
@@ -735,6 +754,7 @@ renderer_set_keyboard_focus :: proc(r: bridge.Renderer, focus: bool) {
 	window := intrinsics.objc_send(^F.Window, renderer.view, "window")
 	view := cast(^F.Responder)renderer.view
 	if focus {
+		renderer.view.taken_key = -1
 		if window == nil do return
 		prev := window->firstResponder()
 		if prev != view && window->makeFirstResponder(view) {

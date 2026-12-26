@@ -1425,7 +1425,10 @@ _vst_key :: proc "contextless" (char: u16, code: i16) -> (bridge.Key, bool) {
 	case .PageDown, .Next: return .PageDown, true
 	}
 	FIRST_ASCII :: i16(vst3.VirtualKeyCodes.FirstAscii)
-	return bridge.letter_key(rune(code - FIRST_ASCII) if code >= FIRST_ASCII else rune(char))
+	if code < FIRST_ASCII do return bridge.letter_key(rune(char))
+	// some hosts count from '0', some use plain ASCII
+	c := rune(code - FIRST_ASCII)
+	return bridge.letter_key(c + '0' if c <= 'Z' - '0' else c)
 }
 
 LindaleView :: struct {
@@ -1639,7 +1642,7 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 	lv_onKeyDown :: proc "system" (this: rawptr, key: u16, keyCode: i16, modifiers: i16) -> vst3.TResult {
 		view := container_of(cast(^vst3.IPlugView)this, LindaleView, "plugin_view")
 		context = view.ctx
-		// REAPER uses keys we refuse as shortcuts, Windows has a hook for this
+		// some hosts use keys we refuse as shortcuts, Windows has a hook for this
 		when ODIN_OS != .Windows {
 			if plat.renderer_take_host_key(view.controller.rt.renderer, vst3.VirtualKeyCodes(keyCode) == .Escape) do return vst3.kResultTrue
 		}
@@ -1660,8 +1663,10 @@ create_lindale_view :: proc(view: ^LindaleView, plug: ^sdk.PluginController) -> 
 		} else {
 			shortcut := modifiers & (2 | 4 | 8) != 0
 		}
+		// some hosts send Space without a character
+		char := ' ' if key == 0 && vst3.VirtualKeyCodes(keyCode) == .Space else rune(key)
 		// TODO: surrogate pairs
-		if !shortcut && (key < 0xD800 || key >= 0xE000) do bridge.input_push(input, bridge.TextEvent{rune(key)})
+		if !shortcut && (key < 0xD800 || key >= 0xE000) do bridge.input_push(input, bridge.TextEvent{char})
 		repaint_callback(view, false)
 		return vst3.kResultTrue
 	}
@@ -2098,6 +2103,21 @@ register_test_plugin :: proc() {
 			return {plugin_type = .Effect, max_channels = 2}
 		},
 	})
+}
+
+@(test)
+test_vst_key :: proc(t: ^testing.T) {
+	for c, i in ([?]i16{'A', 'C', 'V', 'X', 'Y', 'Z'}) {
+		want := bridge.Key(int(bridge.Key.A) + i)
+		for code in ([?]i16{128 + c, 128 + c - '0', 0}) {
+			key, ok := _vst_key(u16(c) if code == 0 else 0, code)
+			testing.expect(t, ok && key == want)
+		}
+	}
+	_, digit := _vst_key(0, 128 + 7)
+	testing.expect(t, !digit)
+	key, ok := _vst_key(0, i16(vst3.VirtualKeyCodes.Escape))
+	testing.expect(t, ok && key == .Escape)
 }
 
 @(test)

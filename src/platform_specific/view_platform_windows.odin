@@ -6,6 +6,7 @@ import "core:log"
 import "core:math"
 import "core:mem"
 import "core:math/linalg"
+import "core:slice"
 import "core:strings"
 import "core:sync"
 import "core:testing"
@@ -38,6 +39,8 @@ foreign user32 {
 	GetLastActivePopup :: proc(hWnd: win.HWND) -> win.HWND ---
 	FlashWindowEx :: proc(pfwi: ^FLASHWINFO) -> win.BOOL ---
 	GetAncestor :: proc(hwnd: win.HWND, flags: win.UINT) -> win.HWND ---
+	SendNotifyMessageW :: proc(hWnd: win.HWND, msg: win.UINT, wParam: win.WPARAM, lParam: win.LPARAM) -> win.BOOL ---
+	SetKeyboardState :: proc(lpKeyState: win.PBYTE) -> win.BOOL ---
 }
 
 @(default_calling_convention="system")
@@ -555,7 +558,9 @@ _vk_to_key :: proc "contextless" (vk: win.WPARAM) -> (bridge.Key, bool) {
 }
 
 _win_renderer_of :: proc "contextless" (hwnd: win.HWND) -> ^DX11Renderer {
-	if hwnd == nil || win.ATOM(win.GetClassLongPtrW(hwnd, win.GCW_ATOM)) != window_class_atom do return nil
+	// other processes can share our class
+	if hwnd == nil || win.GetWindowThreadProcessId(hwnd, nil) != win.GetCurrentThreadId() do return nil
+	if win.ATOM(win.GetClassLongPtrW(hwnd, win.GCW_ATOM)) != window_class_atom do return nil
 	return transmute(^DX11Renderer)win.GetWindowLongPtrW(hwnd, win.GWLP_USERDATA)
 }
 
@@ -568,21 +573,47 @@ _win_key_hook :: proc "system" (code: i32, wParam: win.WPARAM, lParam: win.LPARA
 	return win.CallNextHookEx(nil, code, wParam, lParam)
 }
 
-_win_take_key :: proc "contextless" (m: win.MSG) -> bool {
-	is_key := m.message == win.WM_KEYDOWN || m.message == win.WM_KEYUP
-	if !is_key && m.message != win.WM_CHAR && m.message != win.WM_DEADCHAR do return false
+_win_taken_keys: [256]bool
+_win_host_key: win.WPARAM // last key down, if it went to the host
 
-	if renderer := _win_renderer_of(m.hwnd); renderer != nil && renderer.editing {
-		context = renderer.ctx
-		if _dialog_inbox_is_active(renderer.dialogs) do return false
-		if is_key && !_win_is_edit_key(m.wParam, get_modifiers()) do return false
-		msg := m
-		win.TranslateMessage(&msg) // WM_CHAR comes back through the hook
-		win.DispatchMessageW(&msg)
+_win_take_key :: proc "contextless" (m: win.MSG) -> bool {
+	renderer := _win_renderer_of(m.hwnd)
+	switch m.message {
+	case win.WM_CHAR, win.WM_DEADCHAR:
+		if renderer == nil do return false
+		// some hosts beep on leftover characters
+		if renderer.editing do lindale_wndproc(m.hwnd, m.message, m.wParam, m.lParam)
+		return true
+
+	case win.WM_KEYDOWN, win.WM_KEYUP:
+		taken := &_win_taken_keys[m.wParam & 0xFF]
+		down := m.message == win.WM_KEYDOWN
+		if down && m.lParam & (1 << 30) == 0 do taken^ = _win_wants_key(m)
+		if down do _win_host_key = 0 if taken^ else m.wParam
+		if !taken^ do return false
+		if renderer != nil && renderer.editing {
+			msg := m
+			win.TranslateMessage(&msg)
+			// hosts can subclass our window and eat dispatched keys
+			lindale_wndproc(m.hwnd, m.message, m.wParam, m.lParam)
+			// characters can get past the hook
+			for win.PeekMessageW(&msg, m.hwnd, win.WM_CHAR, win.WM_DEADCHAR, win.PM_REMOVE) {
+				if msg.message != win.WM_NULL do lindale_wndproc(msg.hwnd, msg.message, msg.wParam, msg.lParam)
+			}
+		}
+		if !down do taken^ = false
 		return true
 	}
+	return false
+}
 
-	if m.message != win.WM_KEYDOWN || m.wParam != win.VK_ESCAPE do return false
+_win_wants_key :: proc "contextless" (m: win.MSG) -> bool {
+	if renderer := _win_renderer_of(m.hwnd); renderer != nil && renderer.editing {
+		context = renderer.ctx
+		return !_dialog_inbox_is_active(renderer.dialogs) && _win_is_edit_key(m.wParam, get_modifiers())
+	}
+
+	if m.wParam != win.VK_ESCAPE do return false
 	GA_ROOT :: 2
 	root := GetAncestor(m.hwnd, GA_ROOT)
 	if root == nil do return false
@@ -601,12 +632,16 @@ _win_take_key :: proc "contextless" (m: win.MSG) -> bool {
 	return true
 }
 
-// Ctrl+Alt is AltGr
 _win_is_edit_key :: proc "contextless" (vk: win.WPARAM, mods: bridge.KeyModifierSet) -> bool {
+	switch vk {
+	case win.VK_F1 ..= win.VK_F24, win.VK_BROWSER_BACK ..= win.VK_LAUNCH_APP2: return false
+	}
 	if .Super in mods do return false
+	// Ctrl+Alt is AltGr
 	if .Ctrl not_in mods || .Alt in mods do return true
 	switch vk {
 	case 'A', 'C', 'V', 'X', 'Y', 'Z': return true
+	case win.VK_LEFT, win.VK_RIGHT, win.VK_UP, win.VK_DOWN, win.VK_HOME, win.VK_END, win.VK_BACK, win.VK_DELETE: return true
 	}
 	return false
 }
@@ -741,18 +776,23 @@ lindale_wndproc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wParam: win.WPA
 	// key up always, or keys stick
 	case win.WM_KEYDOWN, win.WM_SYSKEYDOWN, win.WM_KEYUP, win.WM_SYSKEYUP:
 		if dialog_open do break
-		editing := renderer.editing
 		down := msg == win.WM_KEYDOWN || msg == win.WM_SYSKEYDOWN
-		if down && !editing do break
+		sys := msg == win.WM_SYSKEYDOWN || msg == win.WM_SYSKEYUP
 		key, ok := _vk_to_key(wParam)
 		// Alt and a letter is a menu shortcut
 		if msg == win.WM_SYSKEYDOWN && wParam >= 'A' && wParam <= 'Z' do ok = false
-		if ok do _send_input(renderer, bridge.KeyEvent{key, down, down && lParam & (1 << 30) != 0, get_modifiers()})
-		if editing && (ok || msg == win.WM_KEYDOWN || msg == win.WM_KEYUP) do return 0
+		host_repeat := lParam & (1 << 30) != 0 && wParam == _win_host_key
+		take := _win_taken_keys[wParam & 0xFF] || (down && !host_repeat && renderer.editing && (ok || !sys) && _win_is_edit_key(wParam, get_modifiers()))
+		if ok && (take || !down) do _send_input(renderer, bridge.KeyEvent{key, down, down && lParam & (1 << 30) != 0, get_modifiers()})
+		if take do return 0
+		// posting makes some hosts beep
+		if !sys do SendNotifyMessageW(renderer.parent_hwnd, msg, wParam, lParam)
 
 	// surrogate pairs arrive as two messages
 	case win.WM_CHAR:
 		if dialog_open || !renderer.editing do break
+		repeat := lParam & (1 << 30) != 0 && lParam & (1 << 31) == 0
+		if repeat && _win_host_key != 0 do return 0
 		c := u16(wParam)
 		if c >= 0xD800 && c < 0xDC00 {
 			renderer.high_surrogate = c
@@ -1517,6 +1557,178 @@ _win_drop_unregister :: proc(renderer: ^DX11Renderer) {
 	}
 	if renderer.ole_ready do OleUninitialize()
 	renderer.ole_ready = false
+}
+
+HostLoopKind :: enum {
+	Plain,
+	Dialog, // Escape closes it, characters skip the hook
+	Subclass, // takes keys sent to our window
+}
+
+@(test)
+test_win_keys_in_hosts :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	Host :: struct {
+		kind: HostLoopKind,
+		parent, child: win.HWND,
+		child_proc: win.WNDPROC,
+		seen: [dynamic]int, // ups are negative
+		chars: int,
+		cancels: int,
+		ui: ^FakeUI,
+		hook: win.HHOOK,
+	}
+	FakeUI :: struct {
+		renderer: DX11Renderer,
+		input: bridge.InputQueue,
+		log: [dynamic]string,
+	}
+	see :: proc "contextless" (h: ^Host, msg: win.UINT, wParam: win.WPARAM) {
+		context = h.ui.renderer.ctx
+		switch msg {
+		case win.WM_KEYDOWN: append(&h.seen, int(wParam))
+		case win.WM_KEYUP: append(&h.seen, -int(wParam))
+		case win.WM_COMMAND: if wParam == win.WPARAM(win.IDCANCEL) do h.cancels += 1
+		}
+	}
+	host_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wParam: win.WPARAM, lParam: win.LPARAM) -> win.LRESULT {
+		if h := (^Host)(win.GetPropW(hwnd, win.L("TestHost"))); h != nil do see(h, msg, wParam)
+		return win.DefWindowProcW(hwnd, msg, wParam, lParam)
+	}
+	subclass_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wParam: win.WPARAM, lParam: win.LPARAM) -> win.LRESULT {
+		h := (^Host)(win.GetPropW(hwnd, win.L("TestHost")))
+		if msg == win.WM_KEYDOWN || msg == win.WM_KEYUP {
+			see(h, msg, wParam)
+			return 0
+		}
+		return win.CallWindowProcW(h.child_proc, hwnd, msg, wParam, lParam)
+	}
+	fake_frame :: proc "c" (data: rawptr, force: bool) {
+		ui := (^FakeUI)(data)
+		context = ui.renderer.ctx
+		for ui.input.count > 0 {
+			e := ui.input.events[ui.input.head]
+			ui.input.head = (ui.input.head + 1) % len(ui.input.events)
+			ui.input.count -= 1
+			#partial switch v in e {
+			case bridge.TextEvent: append(&ui.log, fmt.tprintf("%q", v.r))
+			case bridge.KeyEvent:
+				append(&ui.log, fmt.tprintf("%v %s", v.key, "down" if v.down else "up"))
+				if v.down && (v.key == .Escape || v.key == .Enter) {
+					ui.renderer.editing = false
+					ui.input.wants_escape = false
+				}
+			}
+		}
+	}
+	post :: proc(h: ^Host, to: win.HWND, vk: win.WPARAM, down: bool, repeat := false) {
+		l := win.LPARAM(win.MapVirtualKeyW(u32(vk), 0) << 16 | 1)
+		if repeat || !down do l |= 1 << 30
+		if !down do l |= 1 << 31
+		win.PostMessageW(to, win.WM_KEYDOWN if down else win.WM_KEYUP, vk, l)
+		msg: win.MSG
+		for win.PeekMessageW(&msg, nil, 0, 0, win.PM_REMOVE) {
+			if msg.message == win.WM_CHAR do h.chars += 1
+			if h.kind != .Dialog {
+				win.TranslateMessage(&msg)
+				win.DispatchMessageW(&msg)
+				continue
+			}
+			win.TranslateMessage(&msg)
+			win.UnhookWindowsHookEx(h.hook)
+			char: win.MSG
+			for win.PeekMessageW(&char, nil, win.WM_CHAR, win.WM_CHAR, win.PM_REMOVE) {
+				h.chars += 1
+				if char.hwnd == h.child do win.DispatchMessageW(&char)
+			}
+			h.hook = win.SetWindowsHookExW(win.WH_GETMESSAGE, _win_key_hook, nil, win.GetCurrentThreadId())
+			if msg.message == win.WM_KEYDOWN && msg.wParam == win.VK_ESCAPE do h.cancels += 1
+			win.DispatchMessageW(&msg)
+		}
+	}
+	press :: proc(h: ^Host, to: win.HWND, vk: win.WPARAM) {
+		post(h, to, vk, true)
+		post(h, to, vk, false)
+	}
+	expect :: proc(t: ^testing.T, h: ^Host, what: string, ui: []string, host: []int = {}, loc := #caller_location) {
+		testing.expectf(t, slice.equal(h.ui.log[:], ui), "%v, %s: plugin got %v, want %v", h.kind, what, h.ui.log, ui, loc = loc)
+		testing.expectf(t, slice.equal(h.seen[:], host), "%v, %s: host got %v, want %v", h.kind, what, h.seen, host, loc = loc)
+		testing.expectf(t, h.chars == 0 && h.cancels == 0, "%v, %s: host got %d chars and %d cancels", h.kind, what, h.chars, h.cancels, loc = loc)
+		clear(&h.ui.log)
+		clear(&h.seen)
+		h.chars, h.cancels = 0, 0
+	}
+
+	register_window_class()
+	wc := win.WNDCLASSEXW{cbSize = size_of(win.WNDCLASSEXW), lpfnWndProc = host_proc, hInstance = self_module(), lpszClassName = win.L("LindaleTestHost")}
+	win.RegisterClassExW(&wc)
+	for kind in HostLoopKind {
+		ui: FakeUI
+		ui.log.allocator = context.temp_allocator
+		h := Host{kind = kind, ui = &ui}
+		h.seen.allocator = context.temp_allocator
+		h.hook = win.SetWindowsHookExW(win.WH_GETMESSAGE, _win_key_hook, nil, win.GetCurrentThreadId())
+		defer win.UnhookWindowsHookEx(h.hook)
+		h.parent = win.CreateWindowExW(0, wc.lpszClassName, nil, win.WS_OVERLAPPED, 0, 0, 10, 10, nil, nil, wc.hInstance, nil)
+		h.child = win.CreateWindowExW(0, transmute(win.LPCWSTR)uintptr(window_class_atom), nil, win.WS_CHILD, 0, 0, 10, 10, h.parent, nil, wc.hInstance, nil)
+		defer win.DestroyWindow(h.parent)
+		ui.renderer = {hwnd = h.child, parent_hwnd = h.parent, input = &ui.input, on_repaint = fake_frame, on_repaint_data = &ui, ctx = context}
+		win.SetWindowLongPtrW(h.child, win.GWLP_USERDATA, transmute(win.LONG_PTR)&ui.renderer)
+		win.SetPropW(h.parent, win.L("TestHost"), win.HANDLE(&h))
+		win.SetPropW(h.child, win.L("TestHost"), win.HANDLE(&h))
+		h.child_proc = lindale_wndproc
+		if kind == .Subclass do win.SetWindowLongPtrW(h.child, win.GWLP_WNDPROC, transmute(win.LONG_PTR)win.WNDPROC(subclass_proc))
+
+		keys: [256]win.BYTE
+		SetKeyboardState(&keys[0])
+		ui.renderer.editing = true
+		press(&h, h.child, 'A')
+		expect(t, &h, "letter", {"A down", "'a'", "A up"})
+		press(&h, h.child, win.VK_SPACE)
+		expect(t, &h, "Space", {"' '"})
+		press(&h, h.child, win.VK_LEFT)
+		expect(t, &h, "Left", {"Left down", "Left up"})
+		press(&h, h.child, win.VK_F5)
+		expect(t, &h, "F5 while editing", {}, {win.VK_F5, -win.VK_F5})
+
+		press(&h, h.child, win.VK_RETURN)
+		expect(t, &h, "Enter ends the edit", {"Enter down"})
+
+		ui.renderer.editing = true
+		post(&h, h.child, win.VK_ESCAPE, true)
+		post(&h, h.parent, win.VK_ESCAPE, true, repeat = true)
+		post(&h, h.parent, win.VK_ESCAPE, true, repeat = true)
+		post(&h, h.parent, win.VK_ESCAPE, false)
+		expect(t, &h, "holding Escape ends the edit only", {"Escape down"})
+
+		ui.input.wants_escape = true
+		post(&h, h.parent, win.VK_ESCAPE, true)
+		post(&h, h.parent, win.VK_ESCAPE, true, repeat = true)
+		post(&h, h.parent, win.VK_ESCAPE, false)
+		expect(t, &h, "holding Escape closes one popup only", {"Escape down", "Escape up"})
+
+		ui.renderer.editing = false
+		post(&h, h.parent, 'Q', true)
+		ui.renderer.editing = true
+		post(&h, h.child, 'Q', true, repeat = true)
+		post(&h, h.child, 'Q', true, repeat = true)
+		post(&h, h.child, 'Q', false)
+		testing.expectf(t, h.chars <= 3, "%v: host got %d chars from 3 key downs", kind, h.chars)
+		h.chars = 0
+		expect(t, &h, "key held before the edit stays with the host", {}, {'Q', 'Q', 'Q', -'Q'})
+		post(&h, h.child, 'Q', true)
+		post(&h, h.child, 'Q', true, repeat = true)
+		post(&h, h.child, 'Q', false)
+		expect(t, &h, "our own key repeats", {"'q'", "'q'"})
+
+		keys[win.VK_CONTROL] = 0x80
+		SetKeyboardState(&keys[0])
+		press(&h, h.child, win.VK_LEFT)
+		expect(t, &h, "Ctrl+Left", {"Left down", "Left up"})
+		press(&h, h.child, 'S')
+		h.chars = 0
+		expect(t, &h, "Ctrl+S while editing", {}, {'S', -'S'})
+	}
 }
 
 @(test)

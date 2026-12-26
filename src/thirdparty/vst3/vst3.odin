@@ -225,7 +225,7 @@ VirtualKeyCodes :: enum i16 {
 	MediaPlay, MediaStop, MediaPrev, MediaNext, VolumeUp, VolumeDown,
 	F13, F14, F15, F16, F17, F18, F19, F20, F21, F22, F23, F24,
 	Super,
-	FirstAscii = 128, // plus ASCII for 0-9 and A-Z
+	FirstAscii = 128, // 0-9 and A-Z
 }
 
 BusInfo :: struct {

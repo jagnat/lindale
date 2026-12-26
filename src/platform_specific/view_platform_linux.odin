@@ -101,6 +101,7 @@ GLRenderer :: struct {
 	input: ^bridge.InputQueue,
 	editing: bool, // keys go to the host otherwise
 	held_keys: bit_set[bridge.Key], // pushed as down
+	host_keys: [32]u8, // key codes held since before the edit, one bit each
 	prev_focus: xlib.Window,
 	focus_serial: uint,
 	last_click_time: xlib.Time,
@@ -457,6 +458,7 @@ renderer_set_keyboard_focus :: proc(r: bridge.Renderer, focus: bool) {
 	if focus && _dialog_inbox_is_active(renderer.dialogs) do return
 	renderer.editing = focus
 	if focus {
+		xlib.QueryKeymap(renderer.display, &renderer.host_keys)
 		if renderer.prev_focus == 0 {
 			revert: xlib.FocusRevert
 			xlib.GetInputFocus(renderer.display, &renderer.prev_focus, &revert)
@@ -578,7 +580,9 @@ process_events :: proc(renderer: ^GLRenderer) {
 			sym: xlib.KeySym
 			n := xlib.LookupString(ev, &buf[0], len(buf), &sym, nil)
 			key, is_key := _x_keysym_to_key(sym)
+			host_byte, host_bit := &renderer.host_keys[(ev.keycode >> 3) & 31], u8(1) << (ev.keycode & 7)
 			if event.type == .KeyRelease {
+				host_byte^ &~= host_bit
 				if is_key && key in renderer.held_keys {
 					renderer.held_keys -= {key}
 					bridge.input_push(input, bridge.KeyEvent{key = key, mods = mods})
@@ -587,7 +591,7 @@ process_events :: proc(renderer: ^GLRenderer) {
 			}
 			// keys arrive without focus when the mouse is over us
 			if key == .Escape && is_key && _x_take_escape(renderer) do continue
-			if !renderer.editing do continue
+			if !renderer.editing || host_byte^ & host_bit != 0 do continue
 			if is_key {
 				bridge.input_push(input, bridge.KeyEvent{key, true, key in renderer.held_keys, mods})
 				renderer.held_keys += {key}
